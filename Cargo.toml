@@ -1,0 +1,34 @@
+[package]
+name = "sezoy-creator"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SEZOY Bootstrap Creator — tao phan vung/USB boot cho nhieu firmware, tich hop SaaS"
+publish = false
+
+[dependencies]
+# Sinh khoa + X.509. Dung `rcgen` cho cert self-signed (CSPRNG that, khong
+# deterministic — xem OD-110 muc 5). `rsa`/`sha2` de ki + fingerprint.
+rcgen = "0.13"
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+hex = "0.4"
+
+[[bin]]
+name = "sezoy-creator"
+path = "src/main.rs"
+
+[lib]
+name = "sezoy_creator"
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = true

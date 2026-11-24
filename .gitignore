@@ -1,1 +1,6 @@
 createKey_sezoy_creator.py
+
+# Private key KHONG BAO GIO commit (OD-110 muc 5)
+*.pem
+private_key*
+!tests/*.der

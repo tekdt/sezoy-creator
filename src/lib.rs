@@ -1,0 +1,46 @@
+//! `sezoy_creator` — Bootstrap Creator (lib).
+//!
+//! Repo: `github.com/tekdt/sezoy-creator` (private). Thu tu owner chot:
+//! **kien truc → module core + test → SaaS → GUI** (`OD-107`/`OD-108`).
+//!
+//! Module hien co:
+//!   * [`mok`] — sinh/kiem `.cer` cho MOK, dung xuyen suot du an (`OD-110`).
+//!
+//! ## Nguyen tac an ninh (bat buoc, `OD-110` muc 5)
+//!
+//! 1. **Khong hardcode mat khau/khoa** trong ma nguon.
+//! 2. Sinh khoa bang **CSPRNG that** — voi khoa MOK, tinh tai tao la LO HONG.
+//! 3. Repo chi chua **public key** (`.cer`/`.pem`).
+//! 4. Nguoi dung **xac nhan fingerprint** truoc khi enroll.
+
+pub mod mok;
+
+/// The build variant the Creator targets (owner: da moi truong, bat buoc —
+/// `OD-014`, `OD-108` D2/D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArch {
+    X86_64,
+    I386,
+    Aarch64,
+}
+
+impl TargetArch {
+    /// Ten thu muc EFI cho arch nay (`EFI/BOOT/BOOT<arch>.EFI`).
+    pub fn efi_boot_name(&self) -> &'static str {
+        match self {
+            TargetArch::X86_64 => "BOOTX64.EFI",
+            TargetArch::I386 => "BOOTIA32.EFI",
+            TargetArch::Aarch64 => "BOOTAA64.EFI",
+        }
+    }
+
+    /// Ten MokManager tuong ung (`shim.h:151`: `\\mm` EFI_ARCH `.efi`).
+    pub fn mok_manager_name(&self) -> Option<&'static str> {
+        match self {
+            // iPXE phat hanh mmx64/mmaa64; KHONG co cho i386 (OD-105[2]).
+            TargetArch::X86_64 => Some("mmx64.efi"),
+            TargetArch::Aarch64 => Some("mmaa64.efi"),
+            TargetArch::I386 => None,
+        }
+    }
+}
