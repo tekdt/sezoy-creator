@@ -123,8 +123,12 @@ fn exec_action(
     rep: &mut Report,
 ) -> Result<(), ExecError> {
     match a {
-        WriteAction::Diskpart { disk_number, label } => {
-            let text = render_diskpart_script(*disk_number, label);
+        WriteAction::Diskpart {
+            disk_number,
+            label,
+            assign,
+        } => {
+            let text = render_diskpart_script(*disk_number, label, *assign);
             // Ghi script ra file tạm rồi `diskpart /s <file>`; `diskpart` không
             // nhận lệnh qua stdin theo cách ổn định.
             let path = diskpart_script_path(script);
@@ -172,7 +176,10 @@ fn exec_action(
 ///
 /// `clean` xoá sạch bảng phân vùng — lệnh phá huỷ nhất trong quy trình, và nó
 /// chỉ được sinh từ đường `WholeDevice`.
-pub fn render_diskpart_script(disk_number: u32, label: &str) -> String {
+///
+/// `assign` ghim **chữ cái ổ** để tầng trên biết chép `.iso` vào đâu; `None`
+/// ⇒ `assign` trần, Windows tự chọn (rồi phải đi dò lại — đường vòng).
+pub fn render_diskpart_script(disk_number: u32, label: &str, assign: Option<char>) -> String {
     // `label` chỉ cho phép chữ/số/gạch — nhãn FAT không nhận ký tự khác, và
     // đây cũng là chỗ chặn nhãn do người dùng nhập lọt vào script.
     let safe: String = label
@@ -180,14 +187,59 @@ pub fn render_diskpart_script(disk_number: u32, label: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(11)
         .collect();
+    let assign_line = match assign {
+        Some(c) if c.is_ascii_alphabetic() => {
+            format!("assign letter={}", c.to_ascii_uppercase())
+        }
+        _ => "assign".to_string(),
+    };
     format!(
         "select disk {disk_number}\n\
          clean\n\
          create partition primary\n\
-         format fs=fat16 quick label=\"{safe}\"\n\
+         format fs={} quick label=\"{safe}\"\n\
          active\n\
-         assign\n"
+         {assign_line}\n",
+        FAT16_TOKEN
     )
+}
+
+/// Token `diskpart` để tạo **FAT16** trên Windows.
+///
+/// ## Vì sao KHÔNG phải `fat16` (đã ĐO, không đoán — `OD-130`)
+///
+/// `format fs=fat16` **luôn** lỗi trên Windows 11 26100:
+///
+/// ```text
+/// Virtual Disk Service error: The file system is incompatible.
+/// ```
+///
+/// Đã cô lập bằng thực nghiệm có kiểm soát trên VHD ảo — **chỉ `fat16` hỏng**;
+/// `ntfs`, `fat`, `fat32` đều thành công, ở mọi kích thước thử (256 MB →
+/// 2048 MB), có/không `select partition 1`. Đây là hạn chế của Windows, không
+/// phải lỗi cú pháp của ta.
+///
+/// `fs=fat` **cho ra đúng FAT16**: đọc thẳng boot sector (trường `0x36`) sau
+/// khi format cho `FAT16` ở cả 256/1024/2048/4096 MB, với 65 196–65 499 cluster
+/// — sát trần 65 524 của FAT16. Trần ~4 GB cũng khớp FAT16.
+///
+/// ⚠️ **Hệ quả cần biết:** vì `fat` là "để Windows tự chọn", nó chọn theo DUNG
+/// LƯỢNG. Trên đĩa nhỏ nó sẽ ra FAT12/FAT32 — **không** khớp bố cục FAT16 mà
+/// `mkmedia::build_fat16` sinh ra. Vì vậy tầng gọi **phải** kiểm `fat_bytes`
+/// nằm trong dải mà `fat` cho ra FAT16 (xem [`fat16_token_is_safe_for`]).
+pub const FAT16_TOKEN: &str = "fat";
+
+/// Dải byte mà `fs=fat` chắc chắn cho ra **FAT16**.
+///
+/// Đo được (`OD-130`): 256 MB → 4096 MB đều ra FAT16. Lấy **256 MB** làm cận
+/// dưới và **4 GB** làm cận trên; ngoài dải này Windows có thể chọn FAT12
+/// (nhỏ hơn) hoặc từ chối (lớn hơn), cả hai đều không khớp `build_fat16`.
+pub const FAT16_SAFE_MIN: u64 = 256 * 1024 * 1024;
+pub const FAT16_SAFE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Kích thước này có an toàn để `fs=fat` cho ra FAT16 không.
+pub fn fat16_token_is_safe_for(partition_bytes: u64) -> bool {
+    (FAT16_SAFE_MIN..=FAT16_SAFE_MAX).contains(&partition_bytes)
 }
 
 /// Đường dẫn file script `diskpart` tạm cho một lần ghi.
@@ -397,11 +449,28 @@ mod tests {
 
     #[test]
     fn diskpart_script_targets_the_given_disk() {
-        let t = render_diskpart_script(3, "SEZOY");
+        let t = render_diskpart_script(3, "SEZOY", Some('E'));
         assert!(t.contains("select disk 3"), "{t}");
         assert!(t.contains("clean"), "{t}");
-        assert!(t.contains("format fs=fat16"), "{t}");
+        assert!(t.contains("format fs=fat"), "{t}");
+        // KHONG duoc dung token `fat16` (Windows tu choi — OD-130).
+        assert!(
+            !t.contains("fs=fat16"),
+            "token fat16 hong tren Windows: {t}"
+        );
         assert!(t.contains("active"), "{t}");
+        assert!(t.contains("assign letter=E"), "phai ghim chu cai: {t}");
+    }
+
+    /// Do dai ma `fs=fat` cho ra FAT16 (do o OD-130).
+    #[test]
+    fn fat16_safe_range_matches_measurement() {
+        assert!(fat16_token_is_safe_for(256 * 1024 * 1024));
+        assert!(fat16_token_is_safe_for(1024 * 1024 * 1024));
+        assert!(fat16_token_is_safe_for(4 * 1024 * 1024 * 1024));
+        // Ngoai dai => KHONG an toan (Windows co the chon FAT12/FAT32).
+        assert!(!fat16_token_is_safe_for(64 * 1024 * 1024));
+        assert!(!fat16_token_is_safe_for(8 * 1024 * 1024 * 1024));
     }
 
     /// Nhãn do người dùng nhập không được lọt ký tự lạ vào script — script này
@@ -414,8 +483,8 @@ mod tests {
     /// lệnh trong script **không tăng** so với nhãn sạch.
     #[test]
     fn diskpart_label_is_sanitized() {
-        let clean = render_diskpart_script(1, "SEZOY");
-        let evil = render_diskpart_script(1, "a\"b\nclean\nc");
+        let clean = render_diskpart_script(1, "SEZOY", None);
+        let evil = render_diskpart_script(1, "a\"b\nclean\nc", None);
 
         // 1. Cung so dong ⇒ nhãn độc KHÔNG chèn được lệnh mới.
         assert_eq!(

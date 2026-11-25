@@ -45,7 +45,16 @@ use crate::device::{self, Device, Intent, Refusal, Step, WritePlan};
 pub enum WriteAction {
     /// Dựng và chạy script `diskpart` để tạo một phân vùng FAT16 active.
     /// Chứa **số đĩa** đã suy từ đường dẫn đã xác minh.
-    Diskpart { disk_number: u32, label: String },
+    Diskpart {
+        disk_number: u32,
+        label: String,
+        /// Chữ cái ổ để `assign`, hoặc `None` để Windows tự chọn.
+        ///
+        /// Có trường này vì sau khi format, tầng trên **phải biết chữ cái** mới
+        /// chép được `.iso` vào. Để Windows tự gán rồi đi dò lại là đường vòng
+        /// và có khoảng đua (đĩa khác chen vào).
+        assign: Option<char>,
+    },
     /// Chép một file lên điểm gắn kết, **giữ nguyên byte**.
     CopyFile {
         name: String,
@@ -80,32 +89,20 @@ pub struct WriteScript {
     pub warnings: Vec<String>,
 }
 
-/// Dựng **nội dung script `diskpart`** để tạo một phân vùng FAT16 active.
+/// Suy chữ cái ổ từ điểm gắn kết `X:\`. `None` khi không khớp dạng.
 ///
-/// Vì sao sinh **text** chứ không gọi `diskpart` trực tiếp: script là thứ người
-/// dùng **đọc được trước khi chạy**. Với thao tác xoá phân vùng, "xem đúng cái
-/// sắp chạy" quan trọng hơn "ít dòng code".
-///
-/// ⚠️ `diskpart` **chọn đĩa theo SỐ**, nên số phải lấy từ thiết bị đã xác minh
-/// định danh (`device::verify_identity`) — không được truyền số thô từ giao
-/// diện. Hàm này chỉ *định dạng*, không kiểm; việc kiểm nằm ở [`final_gate`].
-///
-/// Trả `Err` khi `disk_number` không suy được từ đường dẫn.
-pub fn render_diskpart_script(device_path: &str) -> Result<String, WriteError> {
-    let n = physical_drive_number(device_path).ok_or(WriteError::Unsupported(
-        "khong suy duoc so dia vat ly tu duong dan (chi ho tro Windows)",
-    ))?;
-    // `clean` xoá sạch bảng phân vùng — đây là lệnh phá huỷ nhất trong cả quy
-    // trình, và nó CHỈ xuất hiện ở đường `WholeDevice` (caller quyết định).
-    Ok(format!(
-        "# sezoy-creator: tao phan vung FAT16 active\n\
-         select disk {n}\n\
-         clean\n\
-         create partition primary\n\
-         format fs=fat16 quick label=\"SEZOY\"\n\
-         active\n\
-         assign\n"
-    ))
+/// Dùng để `diskpart` gán **đúng** chữ cái mà tầng trên sẽ chép file vào —
+/// tránh phải đi dò lại sau khi `assign` trần (vừa đường vòng vừa có khoảng đua).
+pub fn assign_letter_of(mount: &str) -> Option<char> {
+    let mut ch = mount.chars();
+    let c = ch.next()?;
+    if !c.is_ascii_alphabetic() {
+        return None;
+    }
+    match ch.next() {
+        Some(':') => Some(c.to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// Suy số đĩa vật lý từ `\\.\PhysicalDriveN`. `None` khi không khớp dạng.
@@ -205,6 +202,7 @@ pub fn build_script(
                 pre.push(WriteAction::Diskpart {
                     disk_number: n,
                     label: "SEZOY".to_string(),
+                    assign: assign_letter_of(mount),
                 });
             }
             Step::AddBootEntry => {
@@ -511,6 +509,16 @@ mod tests {
     // ---------------- Script diskpart ----------------
 
     #[test]
+    fn assign_letter_parses_drive_roots() {
+        assert_eq!(assign_letter_of("E:\\"), Some('E'));
+        assert_eq!(assign_letter_of("z:"), Some('Z'));
+        // Duong dan khong phai o dia ⇒ None (de Windows tu chon).
+        assert_eq!(assign_letter_of(""), None);
+        assert_eq!(assign_letter_of("/mnt/x"), None);
+        assert_eq!(assign_letter_of("E"), None);
+    }
+
+    #[test]
     fn physical_drive_number_parses_and_rejects_other_paths() {
         assert_eq!(physical_drive_number(r"\\.\PhysicalDrive2"), Some(2));
         assert_eq!(physical_drive_number(r"\\.\PhysicalDrive0"), Some(0));
@@ -518,32 +526,5 @@ mod tests {
         assert_eq!(physical_drive_number("/dev/sdb"), None);
         assert_eq!(physical_drive_number(r"\\.\PhysicalDriveX"), None);
         assert_eq!(physical_drive_number(""), None);
-    }
-
-    #[test]
-    fn diskpart_script_selects_the_right_disk() {
-        let s = render_diskpart_script(r"\\.\PhysicalDrive2").expect("phai dung duoc");
-        assert!(s.contains("select disk 2"), "{s}");
-        assert!(s.contains("clean"), "{s}");
-        assert!(s.contains("format fs=fat16"), "{s}");
-    }
-
-    #[test]
-    fn diskpart_script_refuses_non_windows_path() {
-        assert!(render_diskpart_script("/dev/sdb").is_err());
-    }
-
-    /// `select disk` lấy số từ ĐƯỜNG DẪN ĐÃ XÁC MINH. Nếu số này sai, `clean`
-    /// xoá nhầm đĩa — nên test phải ghim rằng số đúng theo đường dẫn.
-    #[test]
-    fn diskpart_number_follows_the_verified_path() {
-        for n in [0u32, 1, 7] {
-            let p = format!(r"\\.\PhysicalDrive{n}");
-            let s = render_diskpart_script(&p).unwrap();
-            assert!(
-                s.contains(&format!("select disk {n}")),
-                "duong dan {p} phai chon disk {n}: {s}"
-            );
-        }
     }
 }
