@@ -4,3 +4,4 @@ createKey_sezoy_creator.py
 *.pem
 private_key*
 !tests/*.der
+/target
