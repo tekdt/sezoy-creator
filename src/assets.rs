@@ -1,0 +1,403 @@
+//! `assets.rs` — quản lý **asset boot** (iPXE, shim, GRUB2 module) theo đúng
+//! pattern `ui/utils/tool_manager.py` của production (`OD-107` PHẦN 4).
+//!
+//! ## Nguyên tắc owner đặt ra
+//!
+//! > *"…cần có module tự tải, tương tự module `ui/utils/tool_manager.py` của
+//! > production, để bootstrap creator có thể tự tải nếu phát hiện chưa có,
+//! > nhưng **mặc định sẽ vẫn luôn đóng gói chúng lại** để người dùng có thể tải
+//! > bootstrap creator rồi dùng ngay."*
+//!
+//! ⇒ **Đóng gói sẵn là mặc định.** Mạng chỉ là đường dự phòng; người dùng không
+//! có mạng vẫn phải tạo được media.
+//!
+//! ## Bốn hàm, bám đúng bốn hàm production
+//!
+//! | Production (`tool_manager.py`) | Module này |
+//! |---|---|
+//! | `_shim_vendor_present(distro)` (`:403`) | [`asset_present`] |
+//! | `_stamp_due(name, ttl)` (`:287`) | [`refresh_due`] |
+//! | `_SHIM_SOURCES` + `_download_*` | [`source_for`] |
+//! | `_security_refresh_due(force)` (`:310`) | [`refresh_due`] |
+//!
+//! ## Hai bất biến an ninh (không được nới)
+//!
+//! 1. **Không tin mirror.** Mọi file tải về **phải** khớp `sha256` đã ghim;
+//!    sai ⇒ **không dùng** ([`verify_download`]). Đây là chỗ production còn
+//!    thiếu (nó chỉ kiểm kích thước khác 0, xem `_shim_vendor_present:422`).
+//! 2. **Không tải khi TTL còn hạn.** Tránh gọi mạng mỗi lần khởi động; TTL
+//!    theo giờ, giống `_SHIM_REFRESH_TTL_HOURS = 48`.
+//!
+//! ## Vì sao hash nằm trong mã nguồn, không trong file cấu hình
+//!
+//! Nếu hash đọc từ file cấu hình bên cạnh, kẻ sửa được asset cũng sửa được
+//! hash ⇒ kiểm tra vô nghĩa. Ghim trong binary thì phải build lại mới đổi được.
+
+use sha2::{Digest, Sha256};
+
+/// Loại asset Creator cần.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind {
+    /// `shim` của iPXE — **Microsoft** ký, qua `db` mặc định.
+    IpxeShim,
+    /// `IPXE.EFI` — `iPXE Secure Boot CA` ký, được shim ở trên tin.
+    IpxeBinary,
+    /// `shim` GRUB2 (ví dụ Canonical) — Microsoft ký.
+    GrubShim,
+    /// GRUB2 core đã ký của distro.
+    GrubCore,
+    /// Shim + binary cho **aarch64** (bộ riêng, không dùng chung với x86_64).
+    IpxeShimAa64,
+    IpxeBinaryAa64,
+}
+
+/// Một asset đã **ghim** hash. Không có biến thể "chưa biết hash".
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedAsset {
+    pub kind: AssetKind,
+    /// Tên file trên đĩa (tên Creator dùng, không nhất thiết tên upstream).
+    pub file_name: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+    /// Nguồn dự phòng, **thứ tự ưu tiên**. Rỗng ⇒ phải đóng gói sẵn.
+    pub sources: &'static [&'static str],
+}
+
+/// Bảng asset ghim — lấy **hash của file thật** đang có trong `Tools/Bootloaders`
+/// của SEZOY (không bịa). Đây là bộ sẽ đóng gói vào Creator.
+///
+/// * `ipxe_x86_64-sb/ipxe-shim.efi` — 1 038 920 B, `83ad71c7…`
+/// * `ipxe_x86_64-sb/ipxe.efi` — 397 160 B, `6558e378…` (khớp bản dùng ở `OD-111`)
+/// * `ipxe_arm64-sb/shimaa64.efi` — 1 050 192 B, `8c13ca90…`
+/// * `ipxe_arm64-sb/ipxe.efi` — 438 120 B, `01b2438e…`
+pub const PINNED: &[PinnedAsset] = &[
+    PinnedAsset {
+        kind: AssetKind::IpxeShim,
+        file_name: "ipxe-shim.efi",
+        sha256: "83ad71c7d4f2cf328b75b653d09bf3bea5f29bee2e67ca058f37d83c07133885",
+        size: 1_038_920,
+        sources: &[],
+    },
+    PinnedAsset {
+        kind: AssetKind::IpxeBinary,
+        file_name: "ipxe.efi",
+        sha256: "6558e37887516b246d6a97122e8d18bedfe4197b7ba7f67bf1bf102a16678d33",
+        size: 397_160,
+        sources: &[],
+    },
+    PinnedAsset {
+        kind: AssetKind::IpxeShimAa64,
+        file_name: "shimaa64.efi",
+        sha256: "8c13ca9078279c4012dc26dbd095bbebd54553db88af0b67a76b1641cf7b1a87",
+        size: 1_050_192,
+        sources: &[],
+    },
+    PinnedAsset {
+        kind: AssetKind::IpxeBinaryAa64,
+        file_name: "ipxe.efi",
+        sha256: "01b2438e6dc354c343590c308f1d4f000bc098be4d2237540432023abdbddcb8",
+        size: 438_120,
+        sources: &[],
+    },
+    // GRUB2: hash phu thuoc phien ban distro ⇒ de trong cho toi khi chon ban.
+    // Ghi RO la chua ghim, khong gia vo da co (luat L2).
+    PinnedAsset {
+        kind: AssetKind::GrubShim,
+        file_name: "shimx64.efi",
+        sha256: "",
+        size: 0,
+        sources: &[],
+    },
+    PinnedAsset {
+        kind: AssetKind::GrubCore,
+        file_name: "grubx64.efi",
+        sha256: "",
+        size: 0,
+        sources: &[],
+    },
+];
+
+/// TTL mặc định cho từng loại (giờ). Bám `tool_manager.py:258-259`
+/// (`_SHIM_REFRESH_TTL_HOURS = 48`).
+pub const DEFAULT_TTL_HOURS: f64 = 48.0;
+
+/// Tra asset đã ghim theo loại. `None` ⇒ loại chưa ghim hash (không dùng được).
+pub fn pinned(kind: AssetKind) -> Option<&'static PinnedAsset> {
+    PINNED.iter().find(|a| a.kind == kind)
+}
+
+/// Kết quả kiểm một asset trên đĩa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Presence {
+    /// Không có file.
+    Missing,
+    /// Có file nhưng hash **không khớp** ⇒ phải coi như không có (an ninh).
+    Corrupt { actual_sha256: String },
+    /// Có và khớp hash ghim.
+    Good,
+    /// Loại này **chưa ghim hash** ⇒ chưa dùng được (không đoán).
+    NotPinned,
+}
+
+/// `asset_present` — bám `_shim_vendor_present` nhưng **chặt hơn**: kiểm
+/// `sha256`, không chỉ kích thước.
+///
+/// `read` là hàm đọc file (truyền vào để test không cần đĩa thật).
+pub fn asset_present<F>(kind: AssetKind, read: F) -> Presence
+where
+    F: FnOnce() -> Option<Vec<u8>>,
+{
+    let Some(pin) = pinned(kind) else {
+        return Presence::NotPinned;
+    };
+    if pin.sha256.is_empty() {
+        return Presence::NotPinned;
+    }
+    let Some(bytes) = read() else {
+        return Presence::Missing;
+    };
+    if bytes.len() as u64 != pin.size {
+        return Presence::Corrupt {
+            actual_sha256: sha256_hex(&bytes),
+        };
+    }
+    let actual = sha256_hex(&bytes);
+    if actual != pin.sha256 {
+        return Presence::Corrupt {
+            actual_sha256: actual,
+        };
+    }
+    Presence::Good
+}
+
+/// `verify_download` — kiểm file vừa tải. **Sai hash ⇒ không dùng**;
+/// trả `Err` kèm hash thực để người dùng đối chiếu.
+pub fn verify_download(kind: AssetKind, bytes: &[u8]) -> Result<&'static PinnedAsset, String> {
+    let Some(pin) = pinned(kind) else {
+        return Err(format!("{kind:?}: chua ghim hash, khong dung duoc"));
+    };
+    if pin.sha256.is_empty() {
+        return Err(format!(
+            "{kind:?}: chua ghim hash (L2: ung vien, khong phai su that)"
+        ));
+    }
+    if bytes.len() as u64 != pin.size {
+        return Err(format!(
+            "{kind:?}: kich thuoc {} != {} ghim",
+            bytes.len(),
+            pin.size
+        ));
+    }
+    let actual = sha256_hex(bytes);
+    if actual != pin.sha256 {
+        return Err(format!(
+            "{kind:?}: sha256 KHONG khop\n  ghim:  {}\n  thuc:  {}\n=> KHONG dung file nay",
+            pin.sha256, actual
+        ));
+    }
+    Ok(pin)
+}
+
+/// `refresh_due` — bám `_stamp_due`. `age_hours = None` ⇒ chưa có dấu thời gian
+/// ⇒ cần làm. `force` bỏ qua TTL.
+pub fn refresh_due(age_hours: Option<f64>, ttl_hours: f64, force: bool) -> bool {
+    if force {
+        return true;
+    }
+    match age_hours {
+        None => true,
+        Some(a) => a >= ttl_hours,
+    }
+}
+
+/// `source_for` — bám `_SHIM_SOURCES`. Trả danh sách mirror **theo thứ tự ưu
+/// tiên**; rỗng ⇒ asset này phải có sẵn (không có đường tải).
+pub fn source_for(kind: AssetKind) -> &'static [&'static str] {
+    pinned(kind).map(|p| p.sources).unwrap_or(&[])
+}
+
+/// Danh sách asset **bắt buộc** cho một phương án boot (từ `bootplan`).
+///
+/// Đây là điểm nối giữa hai module: `BootPlan` nói cần gì, module này nói có
+/// hay không.
+pub fn required_for(plan: &crate::bootplan::BootPlan, arch: crate::TargetArch) -> Vec<AssetKind> {
+    use crate::bootplan::{IpxeFlavor, ShimNeed};
+    use crate::TargetArch;
+
+    let mut v = Vec::new();
+    if plan.shim_for_ipxe == ShimNeed::Required {
+        v.push(match arch {
+            TargetArch::Aarch64 => AssetKind::IpxeShimAa64,
+            _ => AssetKind::IpxeShim,
+        });
+    }
+    v.push(match plan.ipxe {
+        IpxeFlavor::EfiAa64 => AssetKind::IpxeBinaryAa64,
+        // Lkrn (BIOS) van can binary iPXE; dung ban x86_64.
+        IpxeFlavor::Lkrn | IpxeFlavor::Efi64 | IpxeFlavor::Efi32 => AssetKind::IpxeBinary,
+    });
+    if plan.shim_for_grub == ShimNeed::Required {
+        v.push(AssetKind::GrubShim);
+        v.push(AssetKind::GrubCore);
+    } else if plan.grub != crate::bootplan::GrubFlavor::I386Pc {
+        v.push(AssetKind::GrubCore);
+    }
+    v
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b);
+    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootplan::*;
+    use crate::TargetArch;
+
+    fn t(arch: TargetArch, fw: Firmware, sb: SecureBoot) -> Target {
+        Target::new(arch, fw, sb)
+    }
+
+    #[test]
+    fn pinned_table_has_no_half_declared_entry() {
+        // Luat L2: hoac ghim day du (hash + size), hoac de trong CA HAI va biet
+        // la chua ghim. Khong duoc co hash ma size=0 (hoac nguoc lai).
+        for p in PINNED {
+            let has_hash = !p.sha256.is_empty();
+            let has_size = p.size > 0;
+            assert_eq!(
+                has_hash, has_size,
+                "{:?}: hash va size phai cung co hoac cung trong",
+                p.kind
+            );
+            if has_hash {
+                assert_eq!(p.sha256.len(), 64, "{:?}: sha256 phai 64 hex", p.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn unpinned_asset_reports_not_pinned() {
+        // GrubShim/GrubCore chua ghim => phai noi that, khong gia vo "missing".
+        assert_eq!(
+            asset_present(AssetKind::GrubShim, || None),
+            Presence::NotPinned
+        );
+        assert!(verify_download(AssetKind::GrubShim, &[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn missing_file_is_missing_not_corrupt() {
+        assert_eq!(
+            asset_present(AssetKind::IpxeBinary, || None),
+            Presence::Missing
+        );
+    }
+
+    #[test]
+    fn wrong_bytes_are_corrupt() {
+        // Cung kich thuoc nhung noi dung sai => phai la Corrupt, khong Good.
+        let pin = pinned(AssetKind::IpxeBinary).unwrap();
+        let mut fake = vec![0u8; pin.size as usize];
+        fake[0] = 0xFF;
+        match asset_present(AssetKind::IpxeBinary, || Some(fake)) {
+            Presence::Corrupt { actual_sha256 } => assert_eq!(actual_sha256.len(), 64),
+            other => panic!("phai la Corrupt, nhan duoc {other:?}"),
+        }
+    }
+
+    #[test]
+    fn right_size_wrong_hash_is_caught() {
+        // Day la lo hong cua production (_shim_vendor_present chi kiem size>0).
+        let pin = pinned(AssetKind::IpxeBinary).unwrap();
+        let bytes = vec![0x41u8; pin.size as usize];
+        let e = verify_download(AssetKind::IpxeBinary, &bytes).unwrap_err();
+        assert!(e.contains("KHONG khop"), "phai noi ro khong khop: {e}");
+        assert!(e.contains(pin.sha256), "phai in hash ghim de doi chieu");
+    }
+
+    #[test]
+    fn refresh_due_follows_ttl_and_force() {
+        assert!(refresh_due(None, 48.0, false), "chua co dau => can lam");
+        assert!(!refresh_due(Some(1.0), 48.0, false), "moi => khong can");
+        assert!(refresh_due(Some(49.0), 48.0, false), "qua TTL => can");
+        assert!(
+            refresh_due(Some(1.0), 48.0, true),
+            "force => can bat ke TTL"
+        );
+        assert!(refresh_due(Some(48.0), 48.0, false), "dung nguong => can");
+    }
+
+    #[test]
+    fn required_assets_for_secure_boot_on_x86_64() {
+        let p = plan(&t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::On)).unwrap();
+        let need = required_for(&p, TargetArch::X86_64);
+        assert!(
+            need.contains(&AssetKind::IpxeShim),
+            "SB ON phai can shim iPXE"
+        );
+        assert!(need.contains(&AssetKind::IpxeBinary));
+        assert!(
+            need.contains(&AssetKind::GrubShim),
+            "SB ON phai can shim GRUB2"
+        );
+    }
+
+    #[test]
+    fn required_assets_secure_boot_off_needs_no_shim() {
+        let p = plan(&t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off)).unwrap();
+        let need = required_for(&p, TargetArch::X86_64);
+        assert!(!need.contains(&AssetKind::IpxeShim));
+        assert!(!need.contains(&AssetKind::GrubShim));
+        assert!(need.contains(&AssetKind::IpxeBinary));
+    }
+
+    #[test]
+    fn required_assets_arch_specific_ipxe() {
+        let a = plan(&t(TargetArch::Aarch64, Firmware::Uefi, SecureBoot::On)).unwrap();
+        let need = required_for(&a, TargetArch::Aarch64);
+        assert!(
+            need.contains(&AssetKind::IpxeShimAa64),
+            "arm64 dung bo rieng"
+        );
+        assert!(need.contains(&AssetKind::IpxeBinaryAa64));
+        assert!(
+            !need.contains(&AssetKind::IpxeShim),
+            "khong lay shim x86_64"
+        );
+    }
+
+    #[test]
+    fn required_assets_bios_has_no_shim_but_needs_ipxe() {
+        let p = plan(&t(
+            TargetArch::X86_64,
+            Firmware::Bios,
+            SecureBoot::NotApplicable,
+        ))
+        .unwrap();
+        let need = required_for(&p, TargetArch::X86_64);
+        assert!(!need.contains(&AssetKind::IpxeShim));
+        assert!(!need.contains(&AssetKind::GrubShim));
+        assert!(need.contains(&AssetKind::IpxeBinary));
+    }
+
+    #[test]
+    fn bundled_assets_have_no_download_sources() {
+        // "Mac dinh dong goi san": asset da co trong Tools/Bootloaders thi
+        // khong khai mirror => refresh chi de kiem hash, khong goi mang.
+        for k in [
+            AssetKind::IpxeShim,
+            AssetKind::IpxeBinary,
+            AssetKind::IpxeShimAa64,
+            AssetKind::IpxeBinaryAa64,
+        ] {
+            assert!(
+                source_for(k).is_empty(),
+                "{k:?} phai dong goi san, khong mirror"
+            );
+        }
+    }
+}
