@@ -48,8 +48,10 @@
 pub struct SaasAuth {
     /// Gốc URL của SaaS, KHÔNG có `/` cuối. Ví dụ `https://saas.tekdt.org`.
     pub saas_base: String,
-    /// **Token công khai** của người dùng cuối (child token id). Secret nằm
-    /// server-side (plan §2771: "không lưu raw bootstrap token").
+    /// **Token công khai** của người dùng cuối (child token id) — ĐÃ ĐO: nằm
+    /// trong URL là **chấp nhận được** vì lớp bảo vệ thật là **UUID bo mạch**
+    /// (owner `OD-125`, plan §1696). Token lộ trong log ⇒ kẻ khác **vẫn không
+    /// dùng được** trên máy khác khi machine-binding đang BẬT.
     pub child_token_id: String,
     /// Đường dẫn endpoint xác thực trên SaaS. Mặc định [`DEFAULT_AUTH_PATH`].
     pub auth_path: String,
@@ -67,10 +69,19 @@ impl SaasAuth {
         }
     }
 
-    /// URL đầy đủ mà iPXE sẽ `chain` ở pha 1.
+    /// URL đầy đủ mà iPXE sẽ `chain` ở pha 1, **kèm UUID bo mạch** dạng tham số
+    /// truy vấn.
+    ///
+    /// ĐÃ ĐO (`OD-125`): iPXE cung cấp `${uuid}` = UUID bo mạch (SMBIOS, qua
+    /// `smbios --type 1`). `SERIAL` **rỗng** trên QEMU ⇒ **không** dùng serial
+    /// làm khoá (plan §1696: chỉ dùng UUID bo mạch, vì người dùng thay linh kiện).
+    ///
+    /// Đặt UUID trong **truy vấn** để SaaS `chain` được (iPXE tầng này không gửi
+    /// header tuỳ ý — `AGENTS.md` mục 9). SaaS dùng nó để: lần đầu **gắn**, các
+    /// lần sau **kiểm khớp** (`OD-125`, plan §1696).
     pub fn auth_url(&self) -> String {
         format!(
-            "{}{}/{}",
+            "{}{}/{}?uuid=${{uuid}}&arch=${{buildarch}}&platform=${{platform}}",
             self.saas_base.trim_end_matches('/'),
             self.auth_path,
             self.child_token_id
@@ -179,10 +190,40 @@ mod tests {
 
     #[test]
     fn auth_url_is_well_formed() {
-        assert_eq!(auth().auth_url(), "https://saas.tekdt.org/auth/PUBTOKEN123");
+        let u = auth().auth_url();
+        assert!(
+            u.starts_with("https://saas.tekdt.org/auth/PUBTOKEN123?"),
+            "{u}"
+        );
+        assert!(u.contains("uuid=${uuid}"), "phai gui UUID bo mach: {u}");
         // Base co '/' cuoi khong sinh '//'.
         let a = SaasAuth::new("https://saas.tekdt.org/", "T");
-        assert_eq!(a.auth_url(), "https://saas.tekdt.org/auth/T");
+        assert!(
+            a.auth_url().starts_with("https://saas.tekdt.org/auth/T?"),
+            "{}",
+            a.auth_url()
+        );
+    }
+
+    /// OD-125: URL pha 1 phai mang DU thong tin SaaS can de (a) gan/kiem UUID
+    /// bo mach, (b) chon SEZOY binary dung arch.
+    #[test]
+    fn auth_url_carries_uuid_and_arch() {
+        let u = auth().auth_url();
+        for need in ["uuid=${uuid}", "arch=${buildarch}", "platform=${platform}"] {
+            assert!(u.contains(need), "thieu {need} trong {u}");
+        }
+    }
+
+    /// KHONG duoc dung serial lam khoa — do that tren QEMU cho SERIAL rong, va
+    /// plan §1696 noi chi dung UUID bo mach (nguoi dung thay linh kien).
+    #[test]
+    fn auth_url_does_not_use_serial() {
+        let u = auth().auth_url();
+        assert!(
+            !u.contains("serial"),
+            "khong duoc dung serial lam khoa: {u}"
+        );
     }
 
     #[test]
