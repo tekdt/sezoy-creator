@@ -49,11 +49,16 @@ fn main() -> ExitCode {
 /// UEFI). KHONG in private key ra man hinh.
 fn cmd_mok_gen(args: &[String]) -> ExitCode {
     let mut out_dir = None;
+    let mut cn = String::from("SEZOY Bootstrap Creator MOK");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--out-dir" if i + 1 < args.len() => {
                 out_dir = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cn" if i + 1 < args.len() => {
+                cn = args[i + 1].clone();
                 i += 2;
             }
             other => {
@@ -66,12 +71,53 @@ fn cmd_mok_gen(args: &[String]) -> ExitCode {
         eprintln!("thieu --out-dir");
         return ExitCode::from(2);
     };
-    // Giai doan CORE: sinh that se bat trong don vi ke tiep (can `rcgen` + CSPRNG).
-    // Ghi ro de KHONG bit nguoi dung rang da sinh duoc.
-    eprintln!("[mok-gen] chua bat: dang o giai doan thiet ke kien truc (OD-110).");
-    eprintln!("          out_dir={dir}");
-    eprintln!("          private key se KHONG BAO GIO duoc in ra hay commit.");
-    ExitCode::from(3)
+    let kp = match sezoy_creator::mok::MokKeypair::generate(&cn) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("[mok-gen] that bai: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    // Tao thu muc neu chua co.
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[mok-gen] khong tao duoc thu muc {dir}: {e}");
+        return ExitCode::from(1);
+    }
+    let p_priv = format!("{dir}/private_key.pem");
+    let p_cer = format!("{dir}/mok.cer");
+    let p_esl = format!("{dir}/mok.esl");
+    // Ghi private key TRUOC, va neu that bai thi KHONG ghi cert (tranh trang thai
+    // nua voi: co cert ma mat khoa).
+    if let Err(e) = std::fs::write(&p_priv, kp.private_pem.as_bytes()) {
+        eprintln!("[mok-gen] khong ghi duoc private key: {e}");
+        return ExitCode::from(1);
+    }
+    if let Err(e) = std::fs::write(&p_cer, kp.cer_bytes()) {
+        eprintln!("[mok-gen] khong ghi duoc {p_cer}: {e}");
+        return ExitCode::from(1);
+    }
+    let esl = kp.esl();
+    if let Err(e) = std::fs::write(&p_esl, &esl) {
+        eprintln!("[mok-gen] khong ghi duoc {p_esl}: {e}");
+        return ExitCode::from(1);
+    }
+    // Chi in TEN FILE + fingerprint. KHONG in private key, khong in PEM.
+    println!("da sinh:");
+    println!("  {p_priv}   <- KHOA RIENG: giu ky, KHONG commit, KHONG gui ai");
+    println!(
+        "  {p_cer}    {} byte  <- dua vao MokManager de enroll",
+        kp.cer_bytes().len()
+    );
+    println!(
+        "  {p_esl}    {} byte  <- duong ghi bien UEFI MokList",
+        esl.len()
+    );
+    println!();
+    println!("CN = {cn}");
+    println!("fingerprint (SHA-256 DER) = {}", kp.fingerprint);
+    println!();
+    println!("=> Doi chieu fingerprint tren voi kenh chinh thuc cua owner TRUOC khi enroll.");
+    ExitCode::SUCCESS
 }
 
 /// `mok-check <file>` — doc `.cer` (DER tran hoac ESL) va in fingerprint.
@@ -93,14 +139,24 @@ fn cmd_mok_check(args: &[String]) -> ExitCode {
         Ok(certs) => {
             println!("dang: EFI_SIGNATURE_LIST, {} cert", certs.len());
             for (n, c) in certs.iter().enumerate() {
-                println!("  [{n}] {} byte  sha256={}", c.len(), sezoy_creator::mok::fingerprint(c));
+                println!(
+                    "  [{n}] {} byte  sha256={}",
+                    c.len(),
+                    sezoy_creator::mok::fingerprint(c)
+                );
             }
         }
         Err(_) => {
             println!("dang: DER X.509 tran (khong phai ESL)");
-            println!("  {} byte  sha256={}", raw.len(), sezoy_creator::mok::fingerprint(&raw));
+            println!(
+                "  {} byte  sha256={}",
+                raw.len(),
+                sezoy_creator::mok::fingerprint(&raw)
+            );
             println!();
-            println!("=> Doi chieu fingerprint nay voi kenh chinh thuc cua owner TRUOC khi enroll.");
+            println!(
+                "=> Doi chieu fingerprint nay voi kenh chinh thuc cua owner TRUOC khi enroll."
+            );
         }
     }
     ExitCode::SUCCESS

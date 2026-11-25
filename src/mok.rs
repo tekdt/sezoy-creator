@@ -62,6 +62,55 @@ pub struct MokKeypair {
 }
 
 impl MokKeypair {
+    /// Sinh cặp khoá MOK **mới** bằng CSPRNG thật (`rcgen` → `ring`).
+    ///
+    /// ## Vì sao KHÔNG được deterministic (`OD-110` mục 5)
+    ///
+    /// Bản khoá cũ (`createKey_sezoy_creator.py`) sinh khoá **tất định** từ một
+    /// mật khẩu hardcode; đã chứng minh tái tạo được ⇒ **giả mạo được**. Với khoá
+    /// MOK, tính tái tạo là **lỗ hổng**, không phải tính năng.
+    ///
+    /// Nguồn ngẫu nhiên đi qua `ring::rand::SystemRandom` — trên Windows là
+    /// `BCryptGenRandom`, **không** phải PRNG tự chế từ hash. Hai lần gọi trong
+    /// cùng tiến trình **bắt buộc** ra hai khoá khác nhau (có test ghim).
+    ///
+    /// ECDSA P-256 (mặc định `rcgen`) thay vì RSA: shim so khớp cert MOK bằng
+    /// *public key*, không phụ thuộc thuật toán; P-256 cho DER nhỏ (~400 B so với
+    /// ~800 B) và ký nhanh hơn nhiều — quan trọng vì Creator chạy trên máy người
+    /// dùng, không phải server, và có thể sinh nhiều cert trong một phiên.
+    pub fn generate(cn: &str) -> Result<Self, String> {
+        if cn.trim().is_empty() {
+            return Err("CN rong: can ten de nguoi dung doi chieu fingerprint".into());
+        }
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
+            .map_err(|e| format!("tao params that bai: {e}"))?;
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name = {
+            let mut dn = rcgen::DistinguishedName::new();
+            dn.push(rcgen::DnType::CommonName, cn);
+            dn
+        };
+        let key = rcgen::KeyPair::generate().map_err(|e| format!("sinh khoa that bai: {e}"))?;
+        let cer_der = params
+            .self_signed(&key)
+            .map_err(|e| format!("tu ky cert that bai: {e}"))?
+            .der()
+            .to_vec();
+        let private_pem = key.serialize_pem();
+        let fp = fingerprint(&cer_der);
+        Ok(MokKeypair {
+            private_pem,
+            cer_der,
+            fingerprint: fp,
+        })
+    }
+
+    /// `.esl` — cert bọc trong `EFI_SIGNATURE_LIST` (đường ghi biến UEFI
+    /// `MokList` trực tiếp, không qua MokManager UI).
+    pub fn esl(&self) -> Vec<u8> {
+        wrap_efi_signature_list(&self.cer_der, &SHIM_LOCK_GUID)
+    }
+
     /// Nội dung file `.cer` để người dùng chọn trong MokManager.
     ///
     /// Là **DER trần** (không bọc PEM/base64) — định dạng MokManager nhận.
@@ -121,9 +170,8 @@ pub fn parse_efi_signature_list(buf: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if ty != EFI_CERT_X509_GUID {
         return Err(format!("SignatureType khong phai X509: {}", hex16(ty)));
     }
-    let rd32 = |o: usize| -> u32 {
-        u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
-    };
+    let rd32 =
+        |o: usize| -> u32 { u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) };
     let list_size = rd32(16) as usize;
     let hdr_size = rd32(20) as usize;
     let sig_size = rd32(24) as usize;
@@ -203,7 +251,11 @@ mod tests {
         assert_eq!(rd(16) as usize, blob.len(), "SignatureListSize");
         assert_eq!(rd(20), 0, "SignatureHeaderSize phai 0");
         assert_eq!(rd(24) as usize, 16 + 64, "SignatureSize = owner + cert");
-        assert_eq!(&blob[28..44], &SHIM_LOCK_GUID, "SignatureOwner = SHIM_LOCK_GUID");
+        assert_eq!(
+            &blob[28..44],
+            &SHIM_LOCK_GUID,
+            "SignatureOwner = SHIM_LOCK_GUID"
+        );
     }
 
     #[test]
@@ -300,7 +352,10 @@ mod realdata_tests {
         let esl = wrap_efi_signature_list(REAL_IPXE_CERT, &SHIM_LOCK_GUID);
         let back = parse_efi_signature_list(&esl).expect("phai doc lai duoc");
         assert_eq!(back.len(), 1);
-        assert_eq!(back[0], REAL_IPXE_CERT, "cert that phai nguyen ven sau khi boc");
+        assert_eq!(
+            back[0], REAL_IPXE_CERT,
+            "cert that phai nguyen ven sau khi boc"
+        );
     }
 
     #[test]
@@ -312,5 +367,80 @@ mod realdata_tests {
         // tu kiem: cung du lieu => cung ket qua (khong phu thuoc thu tu)
         assert_eq!(fp, fingerprint(REAL_IPXE_CERT));
         assert!(fingerprint_matches(REAL_IPXE_CERT, &fp));
+    }
+}
+
+/// Test cho `MokKeypair::generate` — ghim các bất biến AN NINH (`OD-110` mục 5).
+///
+/// Đây là phần quan trọng nhất của module: nếu ai đó đổi sang sinh khoá tất định
+/// (như bản Python cũ), test `generate_is_not_deterministic` phải ĐỎ.
+#[cfg(test)]
+mod generate_tests {
+    use super::*;
+
+    #[test]
+    fn generate_is_not_deterministic() {
+        // Goi NHANH trong cung tien trinh — van phai ra khoa khac nhau.
+        // Neu ai thay CSPRNG bang hash(mat_khau) thi test nay do ngay.
+        let a = MokKeypair::generate("SEZOY MOK A").unwrap();
+        let b = MokKeypair::generate("SEZOY MOK A").unwrap();
+        assert_ne!(a.cer_der, b.cer_der, "cert phai khac nhau moi lan sinh");
+        assert_ne!(a.private_pem, b.private_pem, "private key phai khac nhau");
+        assert_ne!(a.fingerprint, b.fingerprint, "fingerprint phai khac");
+    }
+
+    #[test]
+    fn generated_cert_is_valid_x509_der() {
+        let k = MokKeypair::generate("SEZOY Test MOK").unwrap();
+        // DER SEQUENCE: 30 82 <len hi> <len lo>
+        assert_eq!(k.cer_der[0], 0x30, "phai la DER SEQUENCE");
+        assert_eq!(k.cer_der[1], 0x82, "do dai dang 2 byte");
+        let declared = u16::from_be_bytes([k.cer_der[2], k.cer_der[3]]) as usize;
+        assert_eq!(declared + 4, k.cer_der.len(), "do dai DER tu khai khop");
+        // P-256 -> cert nho hon 700 B (ghim de bat neu ai doi sang RSA ma quen bao)
+        assert!(
+            k.cer_der.len() < 700,
+            "cert {} B qua lon cho P-256",
+            k.cer_der.len()
+        );
+    }
+
+    #[test]
+    fn generated_cer_roundtrips_through_esl() {
+        let k = MokKeypair::generate("SEZOY ESL MOK").unwrap();
+        let esl = k.esl();
+        let back = parse_efi_signature_list(&esl).expect("ESL doc lai duoc");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0], k.cer_der, "cert nguyen ven qua ESL");
+        assert_eq!(&esl[28..44], &SHIM_LOCK_GUID, "SignatureOwner = shim GUID");
+    }
+
+    #[test]
+    fn private_pem_is_pkcs8_and_never_in_cer() {
+        let k = MokKeypair::generate("SEZOY PEM MOK").unwrap();
+        assert!(k.private_pem.contains("BEGIN PRIVATE KEY"), "PKCS#8 PEM");
+        // Cert TUYET DOI khong duoc chua private key (lo hong nghiem trong).
+        let cer_txt = String::from_utf8_lossy(&k.cer_der);
+        assert!(
+            !cer_txt.contains("PRIVATE KEY"),
+            "cert khong duoc chua khoa rieng"
+        );
+    }
+
+    #[test]
+    fn empty_cn_is_rejected() {
+        assert!(MokKeypair::generate("").is_err());
+        assert!(MokKeypair::generate("   ").is_err());
+    }
+
+    #[test]
+    fn pem_wraps_der_exactly() {
+        let k = MokKeypair::generate("SEZOY PEM WRAP").unwrap();
+        let pem = k.cer_pem();
+        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("base64 hop le");
+        assert_eq!(decoded, k.cer_der, "PEM giai ma ra dung DER");
     }
 }
