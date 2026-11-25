@@ -202,9 +202,14 @@ fn render_one(plan: &BootPlan, iso: &str) -> String {
 /// Cần thiết vì `$prefix` nhúng trong binary: nếu file ở đó không tồn tại, GRUB2
 /// rơi vào prompt `grub>` **dù chuỗi đã qua Secure Boot** (`OD-111`).
 pub fn render_prefix_entry(goto: &str) -> String {
+    // Dung `search` thay vi dua vao `$root`: `$root` la phan vung firmware nap,
+    // va no CO THE doi khi chainloader/loopback chay. Do that (OD-123): ban dau
+    // dung `($root)` va In ra "khong nap duoc /boot/grub/grub.cfg" du file co.
     format!(
         "# {goto} — diem vao ma binary GRUB2 da ky tim ($prefix).\n\
-         # Sinh boi sezoy-creator; xem OD-111.\n\
+         # Sinh boi sezoy-creator; xem OD-111. Luu y: `search` chu khong dung\n\
+         # `$root` (OD-123: `$root` doi sau chainloader/loopback).\n\
+         search --no-floppy --set=root --file {goto}\n\
          set prefix=($root)/boot/grub\n\
          source ($root){goto}\n\
          # Neu source that bai, bao ro thay vi im lang roi vao prompt.\n\
@@ -367,6 +372,16 @@ mod tests {
         let e = render_prefix_entry(LOOPBACK_CFG);
         assert!(e.contains("source ($root)/boot/grub/grub.cfg"), "{e}");
         assert!(e.contains("set prefix=($root)/boot/grub"), "{e}");
+    }
+
+    #[test]
+    fn prefix_entry_searches_instead_of_trusting_root() {
+        // OD-123: `$root` doi sau chainloader/loopback => phai `search`.
+        let e = render_prefix_entry(LOOPBACK_CFG);
+        assert!(
+            e.contains("search --no-floppy --set=root --file /boot/grub/grub.cfg"),
+            "phai search thay vi tin $root: {e}"
+        );
     }
 
     #[test]
