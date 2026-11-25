@@ -13,6 +13,7 @@
 //! 3. Repo chi chua **public key** (`.cer`/`.pem`).
 //! 4. Nguoi dung **xac nhan fingerprint** truoc khi enroll.
 
+pub mod bootplan;
 pub mod mok;
 
 /// The build variant the Creator targets (owner: da moi truong, bat buoc —
