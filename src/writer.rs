@@ -34,11 +34,35 @@
 
 use crate::device::{self, Device, Intent, Refusal, Step, WritePlan};
 
+/// Một bước ghi **có kiểu**, không phải chuỗi lệnh.
+///
+/// Vì sao có kiểu chứ không phải `Vec<String>`: tầng thực thi phải *diễn giải*
+/// bước (dựng script `diskpart`, chép byte, gọi `bcdedit`). Nếu để dạng chuỗi
+/// thì tầng thực thi phải **phân tích cú pháp chuỗi do chính mình vừa sinh** —
+/// vừa thừa vừa dễ sai. Kiểu dữ liệu cũng khiến "bước không hợp lệ ở chế độ
+/// này" thành lỗi **biên dịch**, không phải lỗi lúc chạy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteAction {
+    /// Dựng và chạy script `diskpart` để tạo một phân vùng FAT16 active.
+    /// Chứa **số đĩa** đã suy từ đường dẫn đã xác minh.
+    Diskpart { disk_number: u32, label: String },
+    /// Chép một file lên điểm gắn kết, **giữ nguyên byte**.
+    CopyFile {
+        name: String,
+        bytes: u64,
+        /// Đích: điểm gắn kết (`E:\` cho USB, `C:\` cho ghi ké), hoặc điểm gắn
+        /// tạm sau khi tạo phân vùng.
+        dest: String,
+    },
+    /// Thêm một entry boot UEFI trỏ tới shim GRUB2 (`bcdedit` trên Windows).
+    BootEntry { disk_number: u32, path: String },
+}
+
 /// Lệnh ghi đã dựng xong, chưa chạy.
 ///
-/// `pre_commands` / `post_commands` tách nhau để tầng thực thi có thể log rõ
-/// ranh giới: `post_commands` (chép file) chỉ chạy **sau khi** `pre_commands`
-/// (tạo phân vùng/format) thành công.
+/// `pre` / `post` tách nhau để tầng thực thi log rõ ranh giới: `post` (chép
+/// file + boot entry) chỉ chạy **sau khi** `pre` (tạo phân vùng/format) thành
+/// công.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteScript {
     /// Định danh thiết bị **đã xác minh** tại thời điểm dựng lệnh.
@@ -46,11 +70,12 @@ pub struct WriteScript {
     /// Đường dẫn thô sẽ ghi.
     pub device_path: String,
     pub intent: Intent,
-    /// Lệnh tạo phân vùng/format. Rỗng với `Sidecar`.
-    pub pre_commands: Vec<Vec<String>>,
-    /// Lệnh chép dữ liệu vào phân vùng/ESP. Rỗng với `WholeDevice`
-    /// (ảnh đã ghi trọn ở `pre`).
-    pub post_commands: Vec<Vec<String>>,
+    /// Bước trên **đĩa**: tạo phân vùng. Rỗng với `Sidecar`.
+    pub pre: Vec<WriteAction>,
+    /// Bước **chép dữ liệu** + boot entry. Rỗng về mặt logic nếu không có file.
+    pub post: Vec<WriteAction>,
+    /// Tổng byte sẽ chép — để tầng thực thi báo tiến độ và kiểm dung lượng.
+    pub payload_bytes: u64,
     /// Cảnh báo phải hiện cho người dùng trước khi chạy.
     pub warnings: Vec<String>,
 }
@@ -164,8 +189,8 @@ pub fn build_script(
         ));
     }
 
-    let mut pre_commands = Vec::new();
-    let mut post_commands = Vec::new();
+    let mut pre: Vec<WriteAction> = Vec::new();
+    let mut boot_entry: Option<WriteAction> = None;
 
     for s in &plan.steps {
         match s {
@@ -174,15 +199,23 @@ pub fn build_script(
                 // Day la buoc DUY NHAT o `pre`: tao phan vung. KHONG ghi anh
                 // toan dia — kien truc la tao phan vung roi COPY file vao.
                 let _ = size_bytes;
-                pre_commands.push(vec![
-                    "diskpart".into(),
-                    "/s".into(),
-                    format!("<script:{}>", plan.device_path),
-                ]);
+                let n = physical_drive_number(&plan.device_path).ok_or(WriteError::Unsupported(
+                    "khong suy duoc so dia vat ly (chi ho tro Windows)",
+                ))?;
+                pre.push(WriteAction::Diskpart {
+                    disk_number: n,
+                    label: "SEZOY".to_string(),
+                });
             }
             Step::AddBootEntry => {
-                // UEFI trên Windows: `bcdedit` tạo entry trỏ shim GRUB2.
-                post_commands.push(vec!["bcdedit".into(), "<tao entry tro GRUB2>".into()]);
+                // UEFI tren Windows: `bcdedit` tao entry tro shim GRUB2.
+                let n = physical_drive_number(&plan.device_path).ok_or(WriteError::Unsupported(
+                    "khong suy duoc so dia vat ly cho boot entry",
+                ))?;
+                boot_entry = Some(WriteAction::BootEntry {
+                    disk_number: n,
+                    path: String::new(), // caller dien qua `files`/mount
+                });
             }
         }
     }
@@ -195,24 +228,28 @@ pub fn build_script(
             "can diem gan ket de chep file vao phan vung dich",
         ));
     }
-    for (name, bytes) in files {
-        post_commands.push(vec![
-            "copy".into(),
-            format!("--name={name}"),
-            format!("--bytes={bytes}"),
-            format!("--to={mount}"),
-        ]);
+    let mut post: Vec<WriteAction> = files
+        .iter()
+        .map(|(name, bytes)| WriteAction::CopyFile {
+            name: name.clone(),
+            bytes: *bytes,
+            dest: mount.to_string(),
+        })
+        .collect();
+    // Boot entry chay SAU khi file da nam tren dia.
+    if let Some(b) = boot_entry {
+        post.push(b);
     }
 
-    // Bất biến: `Sidecar` KHÔNG được sinh lệnh tạo phân vùng/format. Kiểm lại
-    // ở đây (không chỉ tin `device`), vì đây là chốt cuối.
-    if plan.intent == Intent::Sidecar && !pre_commands.is_empty() {
+    // Bất biến: `Sidecar` KHÔNG được sinh bước tạo phân vùng. Kiểm lại ở đây
+    // (không chỉ tin `device`), vì đây là chốt cuối.
+    if plan.intent == Intent::Sidecar && !pre.is_empty() {
         return Err(WriteError::UnsupportedStep(Step::CreatePartitionFat16 {
             size_bytes: 0,
         }));
     }
     // Bất biến ngược lại: `WholeDevice` phải có bước tạo phân vùng.
-    if plan.intent == Intent::WholeDevice && pre_commands.is_empty() {
+    if plan.intent == Intent::WholeDevice && pre.is_empty() {
         return Err(WriteError::UnsupportedStep(Step::CreatePartitionFat16 {
             size_bytes: 0,
         }));
@@ -222,8 +259,9 @@ pub fn build_script(
         device_id: plan.device_id.clone(),
         device_path: plan.device_path.clone(),
         intent: plan.intent,
-        pre_commands,
-        post_commands,
+        pre,
+        post,
+        payload_bytes,
         warnings: plan.warnings.clone(),
     })
 }
@@ -350,16 +388,16 @@ mod tests {
     // ---------------- Bất biến Sidecar ----------------
 
     #[test]
-    fn sidecar_has_no_pre_commands() {
+    fn sidecar_has_no_pre_actions() {
         let d = sysdisk();
         let p = plan_for(d.clone(), Intent::Sidecar, 4 * 1024 * 1024);
         let s = build_script(&p, &d, "C:\\", &sample_files()).expect("phai dung duoc");
         assert!(
-            s.pre_commands.is_empty(),
-            "Sidecar KHONG duoc format/ghi anh: {:?}",
-            s.pre_commands
+            s.pre.is_empty(),
+            "Sidecar KHONG duoc tao phan vung: {:?}",
+            s.pre
         );
-        assert!(!s.post_commands.is_empty(), "phai co buoc chep");
+        assert!(!s.post.is_empty(), "phai co buoc chep");
     }
 
     #[test]
@@ -375,47 +413,62 @@ mod tests {
         let d = sysdisk();
         let p = plan_for(d.clone(), Intent::Sidecar, 4 * 1024 * 1024);
         let s = build_script(&p, &d, "C:\\", &sample_files()).expect("phai dung duoc");
-        let joined: Vec<String> = s.post_commands.iter().map(|c| c.join(" ")).collect();
-        assert!(joined.iter().any(|c| c.starts_with("copy ")), "{joined:?}");
+        let n_copy = s
+            .post
+            .iter()
+            .filter(|a| matches!(a, WriteAction::CopyFile { .. }))
+            .count();
+        assert_eq!(n_copy, sample_files().len(), "{:?}", s.post);
         assert!(
-            joined.iter().any(|c| c.starts_with("bcdedit ")),
-            "phai co buoc boot entry: {joined:?}"
+            s.post
+                .iter()
+                .any(|a| matches!(a, WriteAction::BootEntry { .. })),
+            "phai co buoc boot entry: {:?}",
+            s.post
         );
     }
 
     // ---------------- Bất biến WholeDevice ----------------
 
     #[test]
-    fn whole_device_has_partition_step_only() {
+    fn whole_device_has_partition_action_only() {
         let d = usb();
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
         let s = build_script(&p, &d, "E:\\", &sample_files()).expect("phai dung duoc");
-        let joined: Vec<String> = s.pre_commands.iter().map(|c| c.join(" ")).collect();
+        assert_eq!(s.pre.len(), 1, "{:?}", s.pre);
         assert!(
-            joined.iter().any(|c| c.starts_with("diskpart ")),
-            "{joined:?}"
+            matches!(s.pre[0], WriteAction::Diskpart { .. }),
+            "{:?}",
+            s.pre
         );
-        // KHONG con buoc ghi anh toan dia (OD-117 loai bo).
+        // KHONG co `CopyFile` trong `pre` — chep file la buoc `post`.
         assert!(
-            !joined.iter().any(|c| c.contains("write-image")),
-            "khong duoc ghi anh toan dia: {joined:?}"
+            !s.pre
+                .iter()
+                .any(|a| matches!(a, WriteAction::CopyFile { .. })),
+            "chep file khong duoc nam o pre: {:?}",
+            s.pre
         );
-        assert_eq!(s.pre_commands.len(), 1, "{joined:?}");
+        assert_eq!(
+            s.payload_bytes,
+            4 * 1024 * 1024 + 512,
+            "tong byte phai dung"
+        );
     }
 
-    /// Lenh `diskpart` phai mang DUNG duong dan thiet bi da xac minh — so dia
-    /// sai nghia la `clean` xoa nham dia.
+    /// So dia trong `Diskpart` phai suy tu DUNG duong dan da xac minh — so sai
+    /// nghia la `clean` xoa nham dia.
     #[test]
-    fn diskpart_command_carries_the_verified_device_path() {
+    fn diskpart_action_carries_the_verified_disk_number() {
         let d = usb();
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
         let s = build_script(&p, &d, "E:\\", &sample_files()).expect("phai dung duoc");
-        let dp = s
-            .pre_commands
-            .iter()
-            .find(|c| c[0] == "diskpart")
-            .expect("phai co diskpart");
-        assert!(dp.iter().any(|a| a.contains(&d.path)), "{dp:?}");
+        match &s.pre[0] {
+            WriteAction::Diskpart { disk_number, .. } => {
+                assert_eq!(*disk_number, 2, "PhysicalDrive2 -> so 2");
+            }
+            other => panic!("phai la Diskpart: {other:?}"),
+        }
     }
 
     #[test]
