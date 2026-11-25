@@ -145,13 +145,17 @@ impl core::fmt::Display for Refusal {
 /// Một bước trong kế hoạch ghi. Tầng ghi thực thi **theo đúng thứ tự** này.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Tạo phân vùng FAT16 mới (chỉ `WholeDevice`).
-    FormatFat16 { size_bytes: u64 },
-    /// Ghi ảnh media vào phân vùng vừa tạo (chỉ `WholeDevice`).
-    WriteImage { bytes: u64 },
-    /// Copy một `.iso` **giữ nguyên byte** (không giải nén — `OD-117`).
-    CopyIso { name: String, bytes: u64 },
-    /// Thêm **một** entry boot trỏ tới GRUB2 trên ESP có sẵn (chỉ `Sidecar`).
+    /// Tạo **một** phân vùng FAT16 active trên thiết bị (chỉ `WholeDevice`).
+    ///
+    /// ⚠️ Không có bước "ghi ảnh toàn đĩa" đi kèm: kiến trúc đã chốt là tạo
+    /// phân vùng rồi **COPY** file vào (`OD-116`), và ảnh `.usb` toàn đĩa đã bị
+    /// loại (`OD-117`). Danh sách file do caller thêm bằng `CopyIso`.
+    CreatePartitionFat16 { size_bytes: u64 },
+    /// Thêm **một** entry boot trỏ tới GRUB2 (chỉ `Sidecar`).
+    ///
+    /// Vì sao chỉ `Sidecar`: trên USB, firmware tự dò `\EFI\BOOT\BOOTX64.EFI`
+    /// nên **không** cần entry. Còn ghi ké lên ổ hệ thống thì **phải** thêm
+    /// entry — nếu không, máy đó vẫn khởi động vào OS cũ, không bao giờ vào GRUB2.
     AddBootEntry,
 }
 
@@ -209,7 +213,8 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
                 });
             }
             // --- 5. Dung lượng ----------------------------------------
-            // Cần chỗ cho ảnh media, và ảnh KHÔNG được tràn ra ngoài thiết bị.
+            // Cần chỗ cho **dữ liệu sẽ chép lên phân vùng mới**; dữ liệu KHÔNG
+            // được tràn ra ngoài thiết bị.
             if req.device.size_bytes < req.payload_bytes {
                 return Err(Refusal::TooSmall {
                     need: req.payload_bytes,
@@ -218,8 +223,8 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
             }
 
             warnings.push(format!(
-                "GHI TOAN BO len {} ({} B): bang phan vung se bi XOA va moi du \
-                 lieu tren thiet bi mat vinh vien.",
+                "TAO PHAN VUNG MOI tren {} ({} B): bang phan vung cu se bi XOA va \
+                 moi du lieu tren thiet bi mat vinh vien.",
                 req.device.path, req.device.size_bytes
             ));
             warnings.push(format!(
@@ -228,11 +233,18 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
                 req.confirmations, MIN_CONFIRMATIONS_WHOLE_DEVICE, req.device.id
             ));
 
-            steps.push(Step::FormatFat16 {
+            // ⚠️ GHI CHU KIEN TRUC (sua o `OD-129`): nhanh nay **KHONG** ghi anh
+            // toan dia. Kien truc da chot (plan §OD-116) la: USB = tao **MOT**
+            // phan vung FAT roi **COPY** cac `.iso` giu nguyen vao do, GRUB2
+            // loopback chung. Anh `.usb` toan dia da bi **loai khoi kien truc**
+            // (`OD-117`: no la anh toan dia, ghi ra la mat sach du lieu, va chi
+            // mang duoc MOT arch / MOT che do SB).
+            //
+            // Ban dau `plan_write` sinh `Step::WriteImage` — **sai**. Da sua:
+            // chi tao phan vung, roi chep file (buoc `CopyIso` them boi caller
+            // qua `Step::CopyIso` khi biet danh sach `.iso`).
+            steps.push(Step::CreatePartitionFat16 {
                 size_bytes: req.device.size_bytes,
-            });
-            steps.push(Step::WriteImage {
-                bytes: req.payload_bytes,
             });
         }
 
@@ -274,10 +286,12 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
                 );
             }
 
-            steps.push(Step::CopyIso {
-                name: "<payload>".to_string(),
-                bytes: req.payload_bytes,
-            });
+            // KHONG sinh buoc chep file o day: `Step` mo ta thao tac tren DIA
+            // (tao phan vung, them entry). Noi dung media (`.iso`, cay GRUB2)
+            // do caller cap qua `writer::build_script(.., files)`. Neu nhung
+            // `bytes` vao `Step` thi `plan_write` goi lai luc ghi se ra buoc
+            // khac (vi payload luc do la tong file that) => so sanh ke hoach
+            // bao "thiet bi da doi" mot cach SAI (loi da mac).
             steps.push(Step::AddBootEntry);
         }
     }
@@ -419,9 +433,14 @@ mod tests {
     #[test]
     fn whole_device_happy_path_has_both_warnings_and_ordered_steps() {
         let p = plan_write(&req(usb(), Intent::WholeDevice)).expect("phai cho qua");
-        assert_eq!(p.steps.len(), 2);
-        assert!(matches!(p.steps[0], Step::FormatFat16 { .. }));
-        assert!(matches!(p.steps[1], Step::WriteImage { .. }));
+        // CHI mot buoc: tao phan vung. Khong con buoc ghi anh toan dia — kien
+        // truc la tao phan vung roi COPY file vao (`OD-116`/`OD-117`).
+        assert_eq!(p.steps.len(), 1, "steps={:?}", p.steps);
+        assert!(matches!(p.steps[0], Step::CreatePartitionFat16 { .. }));
+        assert!(
+            !p.steps.iter().any(|s| matches!(s, Step::AddBootEntry)),
+            "WholeDevice khong can boot entry (firmware tu do)"
+        );
         assert!(
             p.warnings.len() >= 2,
             "owner doi >= 2 canh bao: {:?}",
@@ -450,13 +469,13 @@ mod tests {
     /// Sidecar **không bao giờ** được chứa bước sinh phân vùng hay ghi ảnh —
     /// đó là toàn bộ điểm khác biệt so với `WholeDevice`.
     #[test]
-    fn sidecar_never_contains_partition_or_image_steps() {
+    fn sidecar_never_contains_partition_steps() {
         for d in [usb(), system_disk()] {
             let p = plan_write(&req(d, Intent::Sidecar)).expect("phai cho qua");
             for s in &p.steps {
                 assert!(
-                    !matches!(s, Step::FormatFat16 { .. } | Step::WriteImage { .. }),
-                    "Sidecar khong duoc format/ghi anh: {s:?}"
+                    !matches!(s, Step::CreatePartitionFat16 { .. }),
+                    "Sidecar KHONG duoc tao phan vung: {s:?}"
                 );
             }
             assert!(p.steps.iter().any(|s| matches!(s, Step::AddBootEntry)));

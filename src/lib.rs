@@ -21,6 +21,7 @@ pub mod ipxeauth;
 pub mod media;
 pub mod mkmedia;
 pub mod mok;
+pub mod writer;
 
 /// The build variant the Creator targets (owner: da moi truong, bat buoc —
 /// `OD-014`, `OD-108` D2/D3).

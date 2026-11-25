@@ -352,7 +352,7 @@ fn main() {
                 let bad: Vec<_> = p
                     .steps
                     .iter()
-                    .filter(|s| matches!(s, Step::FormatFat16 { .. } | Step::WriteImage { .. }))
+                    .filter(|s| matches!(s, Step::CreatePartitionFat16 { .. }))
                     .collect();
                 if bad.is_empty() {
                     println!("PASS  Sidecar -> cho qua, KHONG co buoc format/ghi anh");
