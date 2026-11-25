@@ -15,6 +15,7 @@
 
 pub mod assets;
 pub mod bootplan;
+pub mod mkmedia;
 pub mod mok;
 
 /// The build variant the Creator targets (owner: da moi truong, bat buoc —
