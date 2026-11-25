@@ -57,6 +57,13 @@ pub struct MediaSpec {
     /// tạo nội dung khớp sha256 thật, mà vẫn cần kiểm bố cục. Ghi rõ ở đây để
     /// người đọc không nhầm là mặc định lỏng.
     pub strict_hash: bool,
+    /// Nếu `Some`, nhúng **script iPXE pha 1** (`ipxeauth::render_phase1`) vào
+    /// media dưới tên `ipxe-script.ipxe`. Đây là script chạy khi máy khởi động:
+    /// xác thực child token với SaaS, rồi SaaS trả kết nối trực tiếp tới SEZOY
+    /// binary (`OD-124`).
+    ///
+    /// `None` ⇒ không nhúng (media dùng cho test/lab không có SaaS).
+    pub auth: Option<crate::ipxeauth::SaasAuth>,
 }
 
 impl MediaSpec {
@@ -68,6 +75,7 @@ impl MediaSpec {
             isos,
             extra: Vec::new(),
             strict_hash: true,
+            auth: None,
         }
     }
 }
@@ -109,6 +117,14 @@ pub struct BuiltMedia {
     /// sha256 của cả ảnh — để ghim/đối chiếu sau này.
     pub sha256: String,
 }
+
+/// Tên file script iPXE pha 1 trên media (đặt cạnh `.iso`).
+/// Tên file script iPXE pha 1 trên media.
+///
+/// ĐẶT ĐÚNG TÊN NÀY: iPXE 2.0.0 tự dò  (đo được: chuỗi
+/// `autoexec.ipxe` + `/autoexec.ipxe` + `file:autoexec.ipxe` nằm trong
+/// `esp.img` và `ipxe.iso`). Tên khác iPXE sẽ KHÔNG chạy.
+pub const IPXE_SCRIPT_NAME: &str = "autoexec.ipxe";
 
 /// Đường dẫn shim GRUB2 mà **firmware** nạp (`EFI/BOOT/BOOT<ARCH>.EFI`).
 fn grub_shim_dest(arch: TargetArch) -> String {
@@ -216,6 +232,17 @@ where
         );
     }
 
+    // --- 3b. Script iPXE pha 1 (xác thực SaaS) ---
+    if let Some(auth) = &spec.auth {
+        let phase1 = crate::ipxeauth::render_phase1(auth);
+        put(
+            &mut files,
+            &mut names,
+            format!("/{}", IPXE_SCRIPT_NAME),
+            phase1.into_bytes(),
+        );
+    }
+
     // --- 4. Cây module GRUB2 (nếu caller cung cấp qua `extra`) ---
     for (path, data) in &spec.extra {
         put(&mut files, &mut names, path.clone(), data.clone());
@@ -260,6 +287,19 @@ pub fn sanity_check(plan: &BootPlan, files: &[String]) -> Vec<String> {
         warn.push("khong co .iso nao".to_string());
     }
     warn
+}
+
+/// Kiem media co script pha 1 khi spec yeu cau xac thuc.
+pub fn auth_sanity(files: &[String], has_auth: bool) -> Vec<String> {
+    let mut w = Vec::new();
+    let has = files.iter().any(|f| f == &format!("/{IPXE_SCRIPT_NAME}"));
+    if has_auth && !has {
+        w.push(format!("thieu /{IPXE_SCRIPT_NAME} (spec co auth)"));
+    }
+    if !has_auth && has {
+        w.push(format!("co /{IPXE_SCRIPT_NAME} nhung spec khong bat auth"));
+    }
+    w
 }
 
 #[cfg(test)]
@@ -427,6 +467,52 @@ mod tests {
             m.files
         );
         assert!(m.files.iter().any(|f| f == "/EFI/BOOT/shimaa64_ipxe.efi"));
+    }
+
+    #[test]
+    fn auth_spec_embeds_phase1_script() {
+        let mut spec = spec_loose(
+            t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off),
+            vec![iso("a.iso")],
+        );
+        spec.auth = Some(crate::ipxeauth::SaasAuth::new(
+            "https://saas.tekdt.org",
+            "PUBTOK",
+        ));
+        let m = assemble(&spec, provider).unwrap();
+        assert!(
+            m.files.iter().any(|f| f == "/autoexec.ipxe"),
+            "phai nhung script pha 1: {:?}",
+            m.files
+        );
+        assert!(auth_sanity(&m.files, true).is_empty());
+    }
+
+    #[test]
+    fn no_auth_spec_has_no_phase1_script() {
+        let spec = spec_loose(
+            t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off),
+            vec![iso("a.iso")],
+        );
+        let m = assemble(&spec, provider).unwrap();
+        assert!(!m.files.iter().any(|f| f == "/autoexec.ipxe"));
+        assert!(auth_sanity(&m.files, false).is_empty());
+        // Va bat duoc khi lech.
+        assert!(!auth_sanity(&m.files, true).is_empty());
+    }
+
+    #[test]
+    fn phase1_script_content_targets_saas() {
+        let mut spec = spec_loose(
+            t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off),
+            vec![iso("a.iso")],
+        );
+        spec.auth = Some(crate::ipxeauth::SaasAuth::new("https://saas.x", "TOK"));
+        let m = assemble(&spec, provider).unwrap();
+        // Doc lai noi dung script tu anh FAT la qua nang; thay bang kiem ham sinh.
+        let want = crate::ipxeauth::render_phase1(spec.auth.as_ref().unwrap());
+        assert!(want.contains("chain https://saas.x/auth/TOK?"));
+        assert!(m.files.iter().any(|f| f.ends_with(".iso")));
     }
 
     #[test]

@@ -53,6 +53,8 @@ fn main() {
             .push((format!("/{rel}"), std::fs::read(&e).unwrap()));
     }
 
+        spec.auth = Some(sezoy_creator::ipxeauth::SaasAuth::new(
+        "http://10.0.2.2:18201", "CHILDTOKEN123"));
     let m = assemble(&spec, asset).expect("lap media that bai");
     let plan = bootplan::plan(&t).unwrap();
     println!("file: {}", m.files.len());
