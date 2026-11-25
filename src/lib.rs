@@ -16,6 +16,7 @@
 pub mod assets;
 pub mod bootplan;
 pub mod grubcfg;
+pub mod ipxeauth;
 pub mod media;
 pub mod mkmedia;
 pub mod mok;
