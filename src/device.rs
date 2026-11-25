@@ -1,0 +1,552 @@
+//! `device.rs` — **tầng QUYẾT ĐỊNH** trước khi ghi ra thiết bị thật.
+//!
+//! ## Vì sao tách khỏi tầng ghi
+//!
+//! Ghi ra `\\.\PhysicalDriveN` (Windows) hay `/dev/sdX` (Linux) cần quyền
+//! Admin/sudo (`D4`) và **không thể test bằng đơn vị** — mỗi test sẽ phải cắm
+//! một USB thật, và một test sai có thể **xoá đĩa hệ thống của máy đang chạy**.
+//!
+//! Nguyên tắc owner chốt (`AGENTS.md` mục 19 + yêu cầu trực tiếp): **tuyệt đối
+//! không dùng máy DEV để tương tác phân vùng**. Vì vậy module này **chỉ quyết
+//! định** — hàm thuần, không mở thiết bị, không gọi hệ điều hành. Tầng ghi sau
+//! này chỉ được phép thực thi [`WritePlan`] mà module này đã cho qua.
+//!
+//! ## Hai chế độ ghi (kiến trúc đã chốt trong plan §OD-116)
+//!
+//! > **USB** — tạo **một** phân vùng FAT (không ghi ảnh toàn đĩa), copy các
+//! > `.iso` giữ nguyên, cài GRUB2 + `grub.cfg` rẽ nhánh.
+//! > **Ổ hệ thống** — **không format, không ghi đè** phân vùng nào; copy `.iso`
+//! > + thêm **một** entry GRUB2 (ghi ké vào ESP có sẵn).
+//!
+//! Từ đó, [`Intent::WholeDevice`] (= ghi ảnh toàn đĩa, **xoá bảng phân vùng**)
+//! và [`Intent::Sidecar`] (= ghi ké, **không** đụng phân vùng) là hai việc khác
+//! hẳn nhau về mức rủi ro, và các từ chối dưới đây phản ánh đúng khác biệt đó.
+//!
+//! ## Vì sao từ chối, không phải cảnh báo
+//!
+//! Plan cho phép `.usb`? **Không** — bản `.usb` đã bị **loại khỏi kiến trúc**
+//! (`OD-117`: nó là ảnh toàn đĩa, ghi ra là mất sạch dữ liệu người dùng, và
+//! chỉ mang được **một** arch / một chế độ SB). Nhưng [`Intent::WholeDevice`]
+//! **vẫn** là chế độ hợp lệ cho **USB gắn ngoài mới** — owner đã nói rõ: với USB
+//! thì burn được toàn bộ, *nhưng phải hiện ít nhất 2 cảnh báo*.
+//!
+//! Ngược lại, với **đĩa hệ thống** thì burn toàn bộ là **sai kiến trúc**, không
+//! phải "rủi ro cần cảnh báo" ⇒ [`Refusal::SystemDisk`] **cứng**, không có cờ
+//! nào bỏ qua được. Đây là chỗ mã hoá luật "không ghi đè toàn bộ hệ thống".
+
+/// Số cảnh báo tối thiểu phải xác nhận trước khi ghi toàn đĩa (owner: ≥ 2).
+pub const MIN_CONFIRMATIONS_WHOLE_DEVICE: u8 = 2;
+
+/// Một phân vùng đã có trên thiết bị đích.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// Điểm gắn kết (`D:\`, `/mnt/x`). Rỗng ⇒ chưa gắn.
+    pub mount: String,
+    pub size_bytes: u64,
+}
+
+/// Thông tin thiết bị đích — do tầng liệt kê của hệ điều hành cung cấp.
+///
+/// `id` phải **ổn định** (GUID/signature của đĩa, hoặc `serial` của USB), vì nó
+/// là thứ dùng để chống ghi nhầm thiết bị giữa lúc người dùng chọn và lúc ghi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// Định danh ổn định: `Get-Disk .Guid`/`.Signature` (`ui/utils/helpers.py:2829`
+    /// `_get_disk_id`) hoặc tương đương trên Linux.
+    pub id: String,
+    /// Đường dẫn thô để ghi: `\\.\PhysicalDriveN` hay `/dev/sdX`. **Không** ghi
+    /// vào trường này trong test.
+    pub path: String,
+    pub size_bytes: u64,
+    /// Gắn ngoài / tháo rời được (`Win32_DiskDrive.InterfaceType` = USB...).
+    pub removable: bool,
+    /// **Đĩa đang mang hệ điều hành đang chạy** (hoặc phân vùng boot).
+    ///
+    /// Đây là cờ **quan trọng nhất** trong cả module: mọi đường ghi toàn đĩa
+    /// lên nó đều bị từ chối cứng.
+    pub system_disk: bool,
+    pub volumes: Vec<Volume>,
+}
+
+/// Người dùng muốn ghi kiểu gì.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// **Ghi ảnh toàn đĩa**: xoá bảng phân vùng, tạo phân vùng FAT mới.
+    /// Chỉ hợp lệ cho thiết bị **tháo rời được**.
+    WholeDevice,
+    /// **Ghi ké lên ESP có sẵn**: copy `.iso` + thêm **một** entry boot.
+    /// **Không** format, **không** đụng phân vùng nào.
+    Sidecar,
+}
+
+/// Yêu cầu ghi, gồm cả trạng thái quyền và số lần người dùng đã xác nhận.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub device: Device,
+    pub intent: Intent,
+    /// Đã chạy với quyền Admin/sudo chưa (`D4`).
+    pub is_admin: bool,
+    /// Số cảnh báo người dùng đã **thực sự** xác nhận.
+    pub confirmations: u8,
+    /// Số byte sẽ ghi (ảnh media hoặc tổng `.iso` + overhead).
+    pub payload_bytes: u64,
+}
+
+/// Lý do **từ chối**. Không có biến thể nào "vẫn đi tiếp được".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// `D4`: thiếu quyền Admin/sudo ⇒ **không đi tiếp, báo, thoát**.
+    NotAdmin,
+    /// Đích là **đĩa hệ thống** mà lại đòi ghi toàn đĩa ⇒ từ chối cứng.
+    SystemDisk,
+    /// Ghi toàn đĩa lên đĩa **cố định** (không tháo rời) — sẽ xoá dữ liệu người
+    /// dùng và không có cách hoàn tác.
+    NotRemovable,
+    /// Chưa xác nhận đủ số cảnh báo bắt buộc.
+    InsufficientConfirmations { need: u8, have: u8 },
+    /// Không đủ chỗ.
+    TooSmall { need: u64, have: u64 },
+    /// Chế độ `Sidecar` cần **một** phân vùng đã gắn để ghi ké; không có.
+    NoMountedVolume,
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Refusal::NotAdmin => write!(
+                f,
+                "thieu quyen Admin/sudo — Creator phai chay co quyen (D4), \
+                 khong tu ha xuong duong khac"
+            ),
+            Refusal::SystemDisk => write!(
+                f,
+                "TU CHOI: dich la DIA HE THONG ma yeu cau ghi TOAN BO — \
+                 se xoa he dieu hanh dang chay. Dung che do Sidecar."
+            ),
+            Refusal::NotRemovable => write!(
+                f,
+                "TU CHOI: ghi toan bo len dia CO DINH (khong thao roi) — \
+                 se xoa du lieu nguoi dung, khong hoan tac duoc"
+            ),
+            Refusal::InsufficientConfirmations { need, have } => {
+                write!(f, "chua du canh bao: can {need}, da xac nhan {have}")
+            }
+            Refusal::TooSmall { need, have } => {
+                write!(f, "khong du cho: can {need} B, thiet bi co {have} B")
+            }
+            Refusal::NoMountedVolume => write!(
+                f,
+                "che do Sidecar can mot phan vung DA GAN de ghi ke; khong tim thay"
+            ),
+        }
+    }
+}
+
+/// Một bước trong kế hoạch ghi. Tầng ghi thực thi **theo đúng thứ tự** này.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Tạo phân vùng FAT16 mới (chỉ `WholeDevice`).
+    FormatFat16 { size_bytes: u64 },
+    /// Ghi ảnh media vào phân vùng vừa tạo (chỉ `WholeDevice`).
+    WriteImage { bytes: u64 },
+    /// Copy một `.iso` **giữ nguyên byte** (không giải nén — `OD-117`).
+    CopyIso { name: String, bytes: u64 },
+    /// Thêm **một** entry boot trỏ tới GRUB2 trên ESP có sẵn (chỉ `Sidecar`).
+    AddBootEntry,
+}
+
+/// Kế hoạch đã được cho qua. **Chỉ** giá trị này mới được đưa cho tầng ghi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritePlan {
+    pub device_id: String,
+    pub device_path: String,
+    pub intent: Intent,
+    pub steps: Vec<Step>,
+    /// Cảnh báo phải hiện cho người dùng (giữ nguyên cả khi đã cho qua).
+    pub warnings: Vec<String>,
+}
+
+/// Dung lượng tối thiểu cho chế độ `Sidecar` khi không đo được phân vùng.
+/// ESP thật thường ≥ 100 MiB; cần chỗ cho `.iso` + cây module GRUB2.
+const SIDECAR_MIN_FREE: u64 = 64 * 1024 * 1024;
+
+/// **Cổng quyết định duy nhất.** Mọi đường ghi ra thiết bị phải đi qua đây.
+///
+/// Thứ tự kiểm là **cố định** và có lý do: quyền trước (không có quyền thì mọi
+/// kết luận sau là vô nghĩa), rồi tới **đĩa hệ thống** (từ chối cứng, không cờ
+/// nào bỏ qua), rồi tới tính tháo rời, rồi mới tới cảnh báo và dung lượng.
+pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
+    // --- 1. Quyền (D4) -------------------------------------------------
+    // D4: Creator mặc định chạy Admin/sudo; thiếu quyền thì KHÔNG đi tiếp.
+    // Cố ý kiểm TRƯỚC cả `SystemDisk`: nếu chưa có quyền thì không được phép
+    // kết luận gì về thiết bị, và thông báo phải nói đúng lý do thật.
+    if !req.is_admin {
+        return Err(Refusal::NotAdmin);
+    }
+
+    let mut steps = Vec::new();
+    let mut warnings = Vec::new();
+
+    match req.intent {
+        // ================= GHI TOÀN ĐĨA =================
+        Intent::WholeDevice => {
+            // --- 2. ĐĨA HỆ THỐNG ⇒ TỪ CHỐI CỨNG ------------------------
+            // Không có tham số nào bỏ qua được nhánh này. Đây là chỗ mã hoá
+            // yêu cầu owner: ghi toàn bộ lên ổ chứa root/ESP của hệ đang chạy
+            // là **không được phép**, không phải "rủi ro cần cảnh báo".
+            if req.device.system_disk {
+                return Err(Refusal::SystemDisk);
+            }
+            // --- 3. Đĩa cố định ⇒ từ chối ------------------------------
+            if !req.device.removable {
+                return Err(Refusal::NotRemovable);
+            }
+            // --- 4. Cảnh báo bắt buộc (owner: ≥ 2) ---------------------
+            if req.confirmations < MIN_CONFIRMATIONS_WHOLE_DEVICE {
+                return Err(Refusal::InsufficientConfirmations {
+                    need: MIN_CONFIRMATIONS_WHOLE_DEVICE,
+                    have: req.confirmations,
+                });
+            }
+            // --- 5. Dung lượng ----------------------------------------
+            // Cần chỗ cho ảnh media, và ảnh KHÔNG được tràn ra ngoài thiết bị.
+            if req.device.size_bytes < req.payload_bytes {
+                return Err(Refusal::TooSmall {
+                    need: req.payload_bytes,
+                    have: req.device.size_bytes,
+                });
+            }
+
+            warnings.push(format!(
+                "GHI TOAN BO len {} ({} B): bang phan vung se bi XOA va moi du \
+                 lieu tren thiet bi mat vinh vien.",
+                req.device.path, req.device.size_bytes
+            ));
+            warnings.push(format!(
+                "Da xac nhan {} canh bao (toi thieu {}). Kiem lai day dung la \
+                 thiet bi dich — dinh danh {}.",
+                req.confirmations, MIN_CONFIRMATIONS_WHOLE_DEVICE, req.device.id
+            ));
+
+            steps.push(Step::FormatFat16 {
+                size_bytes: req.device.size_bytes,
+            });
+            steps.push(Step::WriteImage {
+                bytes: req.payload_bytes,
+            });
+        }
+
+        // ================= GHI KÉ (SIDECAR) =================
+        Intent::Sidecar => {
+            // Ở chế độ này, ghi lên **đĩa hệ thống là HỢP LỆ** — đó chính là
+            // mục đích ("copy .iso + thêm một entry GRUB2, ghi ké vào ESP có
+            // sẵn"). Vì vậy KHÔNG kiểm `system_disk` và KHÔNG kiểm `removable`.
+            //
+            // Bù lại, mọi bước ghi đều **không** đụng bảng phân vùng: không có
+            // `FormatFat16`, không có `WriteImage`.
+            //
+            // --- Cần một phân vùng đã gắn để ghi ké --------------------
+            let target = req
+                .device
+                .volumes
+                .iter()
+                .find(|v| !v.mount.is_empty() && v.size_bytes >= SIDECAR_MIN_FREE);
+            let Some(vol) = target else {
+                return Err(Refusal::NoMountedVolume);
+            };
+            if vol.size_bytes < req.payload_bytes {
+                return Err(Refusal::TooSmall {
+                    need: req.payload_bytes,
+                    have: vol.size_bytes,
+                });
+            }
+
+            warnings.push(format!(
+                "Ghi KE (khong format) len {} tai {}. Khong phan vung nao bi \
+                 ghi de.",
+                req.device.path, vol.mount
+            ));
+            if req.device.system_disk {
+                warnings.push(
+                    "Dich la DIA HE THONG: chi them MOT entry boot va copy .iso. \
+                     Khong format, khong xoa phan vung — dung nhu thiet ke."
+                        .to_string(),
+                );
+            }
+
+            steps.push(Step::CopyIso {
+                name: "<payload>".to_string(),
+                bytes: req.payload_bytes,
+            });
+            steps.push(Step::AddBootEntry);
+        }
+    }
+
+    Ok(WritePlan {
+        device_id: req.device.id.clone(),
+        device_path: req.device.path.clone(),
+        intent: req.intent,
+        steps,
+        warnings,
+    })
+}
+
+/// Kiểm **định danh chưa đổi** giữa lúc người dùng chọn thiết bị và lúc ghi.
+///
+/// Vì sao cần: trên Windows, `\\.\PhysicalDriveN` **đánh số lại** khi cắm/rút
+/// thiết bị. Người dùng chọn "PhysicalDrive2", rồi rút một USB khác ⇒ số 2 giờ
+/// là **thiết bị khác**. Ghi thẳng theo số là ghi nhầm đĩa — đúng loại tai nạn
+/// mà quy tắc owner muốn chặn.
+///
+/// Trả `Err` kèm định danh thực để người dùng đối chiếu.
+pub fn verify_identity(expected_id: &str, now: &Device) -> Result<(), String> {
+    if expected_id.is_empty() {
+        return Err("dinh danh thiet bi du kien rong — khong the xac nhan".into());
+    }
+    if now.id != expected_id {
+        return Err(format!(
+            "THIET BI DA DOI: du kien {expected_id}, hien tai {}. \
+             Dung lai — khong ghi gi.",
+            now.id
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usb() -> Device {
+        Device {
+            id: "USB-8C4A-11".into(),
+            path: r"\\.\PhysicalDrive2".into(),
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            removable: true,
+            system_disk: false,
+            volumes: vec![Volume {
+                mount: "E:\\".into(),
+                size_bytes: 30 * 1024 * 1024 * 1024,
+            }],
+        }
+    }
+
+    fn system_disk() -> Device {
+        Device {
+            id: "5E201125".into(),
+            path: r"\\.\PhysicalDrive0".into(),
+            size_bytes: 512 * 1024 * 1024 * 1024,
+            removable: false,
+            system_disk: true,
+            volumes: vec![Volume {
+                mount: "C:\\".into(),
+                size_bytes: 400 * 1024 * 1024 * 1024,
+            }],
+        }
+    }
+
+    fn req(device: Device, intent: Intent) -> Request {
+        Request {
+            device,
+            intent,
+            is_admin: true,
+            confirmations: 2,
+            payload_bytes: 100 * 1024 * 1024,
+        }
+    }
+
+    // ---------- D4: quyền ----------
+
+    #[test]
+    fn no_admin_is_refused_before_anything_else() {
+        let mut r = req(usb(), Intent::WholeDevice);
+        r.is_admin = false;
+        assert_eq!(plan_write(&r), Err(Refusal::NotAdmin));
+    }
+
+    /// Thiếu quyền phải báo ĐÚNG lý do quyền, kể cả khi thiết bị cũng xấu.
+    /// Nếu không, người dùng sửa quyền xong lại gặp lỗi khác và tưởng Creator
+    /// hỏng.
+    #[test]
+    fn no_admin_wins_over_system_disk_diagnosis() {
+        let mut r = req(system_disk(), Intent::WholeDevice);
+        r.is_admin = false;
+        assert_eq!(plan_write(&r), Err(Refusal::NotAdmin));
+    }
+
+    // ---------- Bất biến quan trọng nhất ----------
+
+    /// Đây là bất biến trung tâm: ghi toàn bộ lên đĩa hệ thống ⇒ TỪ CHỐI,
+    /// bất kể đã xác nhận bao nhiêu lần.
+    #[test]
+    fn whole_device_on_system_disk_is_refused_at_any_confirmation() {
+        for c in [0u8, 2, 5, 255] {
+            let mut r = req(system_disk(), Intent::WholeDevice);
+            r.confirmations = c;
+            assert_eq!(
+                plan_write(&r),
+                Err(Refusal::SystemDisk),
+                "xac nhan {c} lan van phai tu choi"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_device_on_fixed_non_system_disk_is_refused() {
+        let mut d = usb();
+        d.removable = false;
+        assert_eq!(
+            plan_write(&req(d, Intent::WholeDevice)),
+            Err(Refusal::NotRemovable)
+        );
+    }
+
+    #[test]
+    fn whole_device_needs_two_confirmations() {
+        for have in [0u8, 1] {
+            let mut r = req(usb(), Intent::WholeDevice);
+            r.confirmations = have;
+            assert_eq!(
+                plan_write(&r),
+                Err(Refusal::InsufficientConfirmations { need: 2, have })
+            );
+        }
+        let mut r = req(usb(), Intent::WholeDevice);
+        r.confirmations = 2;
+        assert!(plan_write(&r).is_ok(), "2 lan xac nhan phai du");
+    }
+
+    #[test]
+    fn whole_device_happy_path_has_both_warnings_and_ordered_steps() {
+        let p = plan_write(&req(usb(), Intent::WholeDevice)).expect("phai cho qua");
+        assert_eq!(p.steps.len(), 2);
+        assert!(matches!(p.steps[0], Step::FormatFat16 { .. }));
+        assert!(matches!(p.steps[1], Step::WriteImage { .. }));
+        assert!(
+            p.warnings.len() >= 2,
+            "owner doi >= 2 canh bao: {:?}",
+            p.warnings
+        );
+        assert!(p.warnings.iter().any(|w| w.contains("XOA")));
+    }
+
+    #[test]
+    fn whole_device_refuses_when_payload_exceeds_device() {
+        let mut r = req(usb(), Intent::WholeDevice);
+        r.payload_bytes = r.device.size_bytes + 1;
+        assert!(matches!(plan_write(&r), Err(Refusal::TooSmall { .. })));
+    }
+
+    // ---------- Sidecar: ghi ké, không đụng phân vùng ----------
+
+    /// Mặt còn lại của bất biến: ổ hệ thống **được phép** ghi ké. Không có
+    /// nhánh này thì tính năng "cài lên C: mà không mất hệ điều hành" vô nghĩa.
+    #[test]
+    fn sidecar_is_allowed_on_system_disk() {
+        let p = plan_write(&req(system_disk(), Intent::Sidecar)).expect("phai cho qua");
+        assert_eq!(p.intent, Intent::Sidecar);
+    }
+
+    /// Sidecar **không bao giờ** được chứa bước sinh phân vùng hay ghi ảnh —
+    /// đó là toàn bộ điểm khác biệt so với `WholeDevice`.
+    #[test]
+    fn sidecar_never_contains_partition_or_image_steps() {
+        for d in [usb(), system_disk()] {
+            let p = plan_write(&req(d, Intent::Sidecar)).expect("phai cho qua");
+            for s in &p.steps {
+                assert!(
+                    !matches!(s, Step::FormatFat16 { .. } | Step::WriteImage { .. }),
+                    "Sidecar khong duoc format/ghi anh: {s:?}"
+                );
+            }
+            assert!(p.steps.iter().any(|s| matches!(s, Step::AddBootEntry)));
+        }
+    }
+
+    #[test]
+    fn sidecar_needs_a_mounted_volume() {
+        let mut d = system_disk();
+        d.volumes = vec![Volume {
+            mount: String::new(),
+            size_bytes: 999 * 1024 * 1024,
+        }];
+        assert_eq!(
+            plan_write(&req(d, Intent::Sidecar)),
+            Err(Refusal::NoMountedVolume)
+        );
+    }
+
+    #[test]
+    fn sidecar_needs_admin_too() {
+        let mut r = req(system_disk(), Intent::Sidecar);
+        r.is_admin = false;
+        assert_eq!(plan_write(&r), Err(Refusal::NotAdmin));
+    }
+
+    #[test]
+    fn sidecar_refuses_when_volume_too_small() {
+        let mut d = system_disk();
+        d.volumes = vec![Volume {
+            mount: "C:\\".into(),
+            size_bytes: 1024 * 1024,
+        }];
+        assert!(matches!(
+            plan_write(&req(d, Intent::Sidecar)),
+            Err(Refusal::NoMountedVolume)
+        ));
+    }
+
+    #[test]
+    fn sidecar_warns_extra_when_target_is_system_disk() {
+        let p = plan_write(&req(system_disk(), Intent::Sidecar)).expect("phai cho qua");
+        assert!(
+            p.warnings.iter().any(|w| w.contains("DIA HE THONG")),
+            "phai noi ro dich la dia he thong: {:?}",
+            p.warnings
+        );
+    }
+
+    // ---------- Định danh thiết bị ----------
+
+    /// Đây là bất biến chống tai nạn thật: Windows đánh số lại
+    /// `PhysicalDriveN`, nên số thứ tự **không** định danh được thiết bị.
+    #[test]
+    fn identity_change_is_caught_even_when_number_matches() {
+        let chosen = usb();
+        let mut now = usb();
+        now.id = "USB-KHAC-99".into();
+        // Cùng đường dẫn `PhysicalDrive2` nhưng khác thiết bị.
+        assert_eq!(now.path, chosen.path);
+        let e = verify_identity(&chosen.id, &now).expect_err("phai phat hien");
+        assert!(e.contains("THIET BI DA DOI"), "{e}");
+    }
+
+    #[test]
+    fn identity_same_is_ok() {
+        assert!(verify_identity("USB-8C4A-11", &usb()).is_ok());
+    }
+
+    #[test]
+    fn empty_expected_identity_is_refused() {
+        // Không có định danh ⇒ không xác nhận được ⇒ dừng, không đoán.
+        assert!(verify_identity("", &usb()).is_err());
+    }
+
+    // ---------- Thông điệp ----------
+
+    #[test]
+    fn system_disk_refusal_names_the_consequence() {
+        let e = Refusal::SystemDisk.to_string();
+        assert!(e.contains("DIA HE THONG"), "{e}");
+        assert!(e.contains("Sidecar"), "phai chi duong dung: {e}");
+    }
+
+    #[test]
+    fn missing_confirmation_message_counts_correctly() {
+        let mut r = req(usb(), Intent::WholeDevice);
+        r.confirmations = 1;
+        let e = plan_write(&r).unwrap_err().to_string();
+        assert!(e.contains("can 2"), "{e}");
+        assert!(e.contains("da xac nhan 1"), "{e}");
+    }
+}
