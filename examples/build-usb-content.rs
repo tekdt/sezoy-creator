@@ -40,6 +40,14 @@ const IPXE_X64_SHIM: &str = r"D:\sezoy-lab\saasboot\esp\EFI\BOOT\shim_ipxe.efi";
 const IPXE_X64_BIN: &str = r"D:\sezoy-lab\saasboot\esp\EFI\BOOT\IPXE.EFI";
 const IPXE_AA64_SHIM: &str = r"D:\sezoy-lab\ipxe-official\shimaa64.efi";
 const IPXE_AA64_BIN: &str = r"D:\sezoy-lab\ipxe-official\arm64-efi-sb-ipxe.efi";
+/// `ipxe.lkrn` — iPXE dạng Linux kernel cho **BIOS/legacy**. BIOS không đọc FAT
+/// từ firmware, nên GRUB2 (`core.img` ở LBA 1) nạp `ipxe.lkrn` bằng `linux16`
+/// (`OD-119`). File nằm trên phân vùng FAT.
+const IPXE_LKRN: &str = r"D:\sezoy-lab\ipxe-official\ipxe.lkrn";
+/// Cay module `i386-pc` — GRUB2 BIOS nap module tu `$prefix/i386-pc/` luc
+/// chay (`insmod all_video` trong grub.cfg). Thieu cay nay => GRUB2 bao
+/// `grub_dl_resolve_name: no module name found` roi Aborted (`OD-146`).
+const GRUB_I386PC_MODS: &str = r"D:\sezoy-lab\official\grubwin\grub-2.16-for-windows\i386-pc";
 
 fn main() {
     if let Err(e) = run() {
@@ -137,6 +145,12 @@ fn run() -> Result<(), String> {
         "insmod loopback\n",
         "insmod chain\n",
         "insmod echo\n",
+        // Bat console ra SERIAL de doc duoc ket qua tu QEMU/VMware (nhu OD-119).
+        // Grub BIOS in ra VGA theo mac dinh, khong ra serial.
+        "insmod serial\n",
+        "insmod terminal\n",
+        "serial --unit=0 --speed=115200\n",
+        "terminal_output --append serial\n",
         "insmod test\n",
         "search --no-floppy --set=root --file /boot/grub/grub.cfg\n",
         "echo SEZOY_MULTIARCH_GRUB\n",
@@ -144,6 +158,13 @@ fn run() -> Result<(), String> {
         "echo SEZOY_PLATFORM=$grub_platform\n",
         "if [ \"$shim_lock\" = \"y\" ]; then set sezoy_sb=on; else set sezoy_sb=off; fi\n",
         "echo SEZOY_SB=$sezoy_sb\n",
+        "# --- Legacy/BIOS: firmware nap boot.img -> core.img -> day. BIOS khong doc\n",
+        "# FAT, nen GRUB2 core nap `ipxe.lkrn` bang `linux16` (OD-119).\n",
+        "if [ \"$grub_platform\" = \"pc\" ]; then\n",
+        "    echo SEZOY_BOOT=bios\n",
+        "    linux16 /ipxe.lkrn\n",
+        "    boot\n",
+        "fi\n",
         "# --- iPXE: chain THANG shim (khong loopback iso) ---\n",
         "# Shim iPXE tim payload ten CO DINH `ipxe.efi` CANH NO, nen moi arch mot\n",
         "# thu muc rieng: /EFI/sezoy/aa64/ va /EFI/sezoy/x64/ (OD-143).\n",
@@ -177,6 +198,15 @@ fn run() -> Result<(), String> {
     println!("EFI/sezoy/aa64/shim.efi  {n:>9} B");
     let n = copy(IPXE_AA64_BIN, &out.join("EFI/sezoy/aa64/ipxe.efi"))?;
     println!("EFI/sezoy/aa64/ipxe.efi  {n:>9} B");
+
+    // --- 6b. Nhanh Legacy (BIOS) ----------------------------------------
+    // BIOS khong doc FAT tu firmware => `core.img` (LBA 1) nap `ipxe.lkrn`
+    // bang `linux16`. File nay nam trong phan vung FAT, canh `grub.cfg`.
+    let n = copy(IPXE_LKRN, &out.join("ipxe.lkrn"))?;
+    println!("ipxe.lkrn (BIOS)         {n:>9} B");
+    // Cay module i386-pc cho GRUB2 BIOS: `insmod` luc chay can file .mod.
+    let m = copy_tree(GRUB_I386PC_MODS, &out.join("boot/grub/i386-pc"))?;
+    println!("boot/grub/i386-pc        {m:>9} file");
 
     // --- 7. Tong ket ---
     let all = walkdir(out);
