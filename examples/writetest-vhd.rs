@@ -252,10 +252,9 @@ fn main() {
 
     let files = vec![(PAYLOAD_NAME.to_string(), PAYLOAD_BODY.len() as u64)];
 
-    // Dung `build_script` voi `mount` la chu cai se co. Ta chua biet, nen
-    // truyen chu cai se ep trong script (`assign letter=Z`). De don gian va
-    // chac chan: doi script diskpart de gan chu cai co dinh.
-    let script = sezoy_creator::writer::build_script(&plan, &dev, "Z:\\", &files)
+    // Duong MOI (OD-147): `build_script` khong con nhan `mount` — ghi qua offset
+    // byte, khong gan ky tu o dia. Day chinh la cai duoc chung minh o day.
+    let script = sezoy_creator::writer::build_script(&plan, &dev, &files)
         .expect("build_script phai dung duoc");
 
     println!();
@@ -301,14 +300,21 @@ fn main() {
             Err(text.trim().replace('\n', " | "))
         }
     };
-    // `copy`: chep file mau vao phan vung da dinh dang.
-    let copy = |name: &str, dest: &str| -> Result<(), String> {
-        let to = format!("{dest}{name}");
-        std::fs::write(&to, PAYLOAD_BODY).map_err(|e| e.to_string())
+    // Ham GHI THAT (OD-147): thuan Rust qua `ghidja`, KHONG ky tu o dia.
+    let ghi = |duong_dan: &str, phan_vung_bytes: u64| -> Result<(), String> {
+        let nd = vec![(PAYLOAD_NAME.to_string(), PAYLOAD_BODY.as_bytes().to_vec())];
+        sezoy_creator::ghidja::ghi_phan_vung_va_noi_dung(
+            duong_dan,
+            phan_vung_bytes,
+            &nd,
+            sezoy_creator::ghidja::DISK_GUID_MAC_DINH,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
     };
 
     // TRUOC HET: dry run de chung minh mac dinh khong ghi gi.
-    let dry = executor::execute(&script, &probe, &run, &copy, true).expect("dry run phai xong");
+    let dry = executor::execute(&script, &probe, &run, &ghi, true).expect("dry run phai xong");
     println!();
     println!("## DRY RUN (khong ghi gi)");
     for s in &dry.steps {
@@ -318,7 +324,7 @@ fn main() {
     // Chay THAT.
     println!();
     println!("## CHAY THAT");
-    let rep: Report = match executor::execute(&script, &probe, &run, &copy, false) {
+    let rep: Report = match executor::execute(&script, &probe, &run, &ghi, false) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("  loi: {e}");

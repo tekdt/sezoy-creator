@@ -29,10 +29,10 @@ use crate::writer::{self, WriteAction, WriteError, WriteScript};
 pub enum ExecError {
     /// Cổng an toàn chặn (định danh đổi, đĩa hệ thống...).
     Gate(WriteError),
+    /// Ghi phân vùng lỗi (đường thuần Rust, không gán ký tự ổ đĩa).
+    WriteFailed { device: String, reason: String },
     /// Lệnh trả mã thoát khác 0.
     CommandFailed { command: String, status: String },
-    /// Chép file lỗi.
-    CopyFailed { name: String, reason: String },
     /// Bước chưa được hỗ trợ ở tầng này.
     Unsupported(String),
 }
@@ -41,11 +41,11 @@ impl core::fmt::Display for ExecError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ExecError::Gate(e) => write!(f, "cong an toan chan: {e}"),
+            ExecError::WriteFailed { device, reason } => {
+                write!(f, "ghi {device} that bai: {reason}")
+            }
             ExecError::CommandFailed { command, status } => {
                 write!(f, "lenh that bai ({status}): {command}")
-            }
-            ExecError::CopyFailed { name, reason } => {
-                write!(f, "chep {name} that bai: {reason}")
             }
             ExecError::Unsupported(m) => write!(f, "chua ho tro: {m}"),
         }
@@ -70,13 +70,16 @@ pub struct Report {
 /// * `probe` — đọc lại thiết bị tại chỗ. `None` ⇒ **dừng ngay** (không đọc
 ///   được trạng thái thì không được phép ghi).
 /// * `run` — chạy một lệnh ngoài; `Err` kèm mô tả khi mã thoát khác 0.
-/// * `copy` — chép một file `(nguồn, đích)`.
+/// * `ghi` — **ghi bảng phân vùng + nội dung qua offset byte** (thuần Rust,
+///   không gán ký tự ổ đĩa). Nhận `(đường dẫn thiết bị, số byte phân vùng)`.
+///   Nội dung cụ thể do tầng trên đóng lại trong closure — tầng này không cần
+///   biết media gồm file gì.
 /// * `dry_run` — `true` ⇒ chỉ ghi nhật ký, không chạy gì.
 pub fn execute(
     script: &WriteScript,
     probe: &dyn Fn() -> Option<Device>,
     run: &dyn Fn(&[String]) -> Result<(), String>,
-    copy: &dyn Fn(&str, &str) -> Result<(), String>,
+    ghi: &dyn Fn(&str, u64) -> Result<(), String>,
     dry_run: bool,
 ) -> Result<Report, ExecError> {
     let mut rep = Report {
@@ -94,162 +97,114 @@ pub fn execute(
         script.device_path, script.device_id
     ));
 
-    // --- 1. Bước `pre` (tạo phân vùng) ---------------------------------
+    // --- 1. Bước `pre` (tạo phân vùng + ghi nội dung) -------------------
     for a in &script.pre {
-        // Kiểm LẠI ngay trước bước phá huỷ: `clean` xoá bảng phân vùng, nên
-        // trạng thái đọc lúc đầu không đủ để tin.
+        // Kiểm LẠI ngay trước bước phá huỷ: ghi bảng phân vùng xoá dấu hiệu
+        // phân vùng cũ, nên trạng thái đọc lúc đầu không đủ để tin.
         let now = probe().ok_or(ExecError::Unsupported(
             "mat trang thai thiet bi truoc buoc pha huy — dung".to_string(),
         ))?;
         writer::final_gate(script, &now).map_err(ExecError::Gate)?;
-        exec_action(a, script, run, copy, dry_run, &mut rep)?;
+        exec_action(a, script, run, ghi, dry_run, &mut rep)?;
     }
 
-    // --- 2. Bước `post` (chép file + boot entry) -----------------------
+    // --- 2. Bước `post` (boot entry) -----------------------------------
     for a in &script.post {
-        exec_action(a, script, run, copy, dry_run, &mut rep)?;
+        exec_action(a, script, run, ghi, dry_run, &mut rep)?;
     }
 
     Ok(rep)
 }
 
 /// Chạy MỘT bước.
+///
+/// `write_partition` là hàm **thuần Rust** ghi bảng phân vùng + nội dung qua
+/// offset byte (không gán ký tự ổ đĩa). Đưa vào dạng tham số để tầng này
+/// **không** phụ thuộc trực tiếp `gptman`/`fatfs` ⇒ test được bằng hàm giả mà
+/// không chạm đĩa nào.
 fn exec_action(
     a: &WriteAction,
     script: &WriteScript,
     run: &dyn Fn(&[String]) -> Result<(), String>,
-    copy: &dyn Fn(&str, &str) -> Result<(), String>,
+    ghi: &dyn Fn(&str, u64) -> Result<(), String>,
     dry_run: bool,
     rep: &mut Report,
 ) -> Result<(), ExecError> {
     match a {
-        WriteAction::Diskpart {
-            disk_number,
-            label,
-            assign,
-        } => {
-            let text = render_diskpart_script(*disk_number, label, *assign);
-            // Ghi script ra file tạm rồi `diskpart /s <file>`; `diskpart` không
-            // nhận lệnh qua stdin theo cách ổn định.
-            let path = diskpart_script_path(script);
-            let cmd = vec!["diskpart".to_string(), "/s".to_string(), path.clone()];
+        WriteAction::TaoPhanVungRoiGhi { partition_bytes } => {
             rep.steps.push(format!(
-                "diskpart: select disk {disk_number} + clean + format fat16"
+                "tao GPT + phan vung {} byte + ghi noi dung QUA OFFSET (khong ky tu o dia)",
+                partition_bytes
             ));
             if dry_run {
                 return Ok(());
             }
-            std::fs::write(&path, text.as_bytes()).map_err(|e| ExecError::CommandFailed {
-                command: format!("ghi {path}"),
-                status: e.to_string(),
-            })?;
-            run(&cmd).map_err(|s| ExecError::CommandFailed {
-                command: cmd.join(" "),
-                status: s,
-            })
-        }
-        WriteAction::CopyFile { name, dest, .. } => {
-            rep.steps.push(format!("copy {name} -> {dest}"));
-            if dry_run {
-                return Ok(());
-            }
-            // `src` lấy từ tên file trong thư mục nguồn caller đã đặt; ở tầng
-            // này chỉ có tên, nên đích là `dest/name` và nguồn do caller lo.
-            copy(name, dest).map_err(|reason| ExecError::CopyFailed {
-                name: name.clone(),
+            ghi(&script.device_path, *partition_bytes).map_err(|reason| ExecError::WriteFailed {
+                device: script.device_path.clone(),
                 reason,
             })
         }
         WriteAction::BootEntry { disk_number, .. } => {
-            rep.steps
-                .push(format!("boot entry tren disk {disk_number}"));
-            // CHUA LAM: `bcdedit` sua BCD cua MAY DANG CHAY, va can GUID volume
-            // cua ESP. Phai do tren ESP that truoc khi viet — khong doan.
-            Err(ExecError::Unsupported(
-                "boot entry (bcdedit) chua duoc do tren ESP that".to_string(),
-            ))
+            // Kenh ghi boot entry PHU THUOC NEN. Tren USB thi KHONG can entry
+            // (firmware tu do `\EFI\BOOT\BOOTX64.EFI` — do o OD-148); chi ghi
+            // ke len o he thong moi bat buoc.
+            #[cfg(target_os = "linux")]
+            {
+                rep.steps.push(format!(
+                    "boot entry UEFI bang efibootmgr tren disk {disk_number}"
+                ));
+                if dry_run {
+                    return Ok(());
+                }
+                let cmd = vec![
+                    "efibootmgr".to_string(),
+                    "-c".to_string(),
+                    "-d".to_string(),
+                    script.device_path.clone(),
+                    "-p".to_string(),
+                    "1".to_string(),
+                    "-L".to_string(),
+                    "SEZOY".to_string(),
+                    "-l".to_string(),
+                    BOOT_ENTRY_EFI_PATH.to_string(),
+                ];
+                return run(&cmd).map_err(|s| ExecError::CommandFailed {
+                    command: cmd.join(" "),
+                    status: s,
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (disk_number, run);
+                Err(ExecError::Unsupported(
+                    "boot entry UEFI tren nen nay chua co duong da do (Windows: bcdedit chua chay dung — OD-104 muc 7)".to_string(),
+                ))
+            }
         }
     }
 }
 
-/// Nội dung script `diskpart`. Hàm thuần để test được.
+/// Đường dẫn EFI ghi vào biến boot của firmware.
 ///
-/// `clean` xoá sạch bảng phân vùng — lệnh phá huỷ nhất trong quy trình, và nó
-/// chỉ được sinh từ đường `WholeDevice`.
+/// ⚠️ **Luôn dùng `\` (dấu gạch ngược), bất kể nền.** Đây là đường dẫn
+/// **UEFI device path**, không phải đường dẫn hệ điều hành: `efibootmgr -l`
+/// nhận nó rồi biến thành `File()` node.
 ///
-/// `assign` ghim **chữ cái ổ** để tầng trên biết chép `.iso` vào đâu; `None`
-/// ⇒ `assign` trần, Windows tự chọn (rồi phải đi dò lại — đường vòng).
-pub fn render_diskpart_script(disk_number: u32, label: &str, assign: Option<char>) -> String {
-    // `label` chỉ cho phép chữ/số/gạch — nhãn FAT không nhận ký tự khác, và
-    // đây cũng là chỗ chặn nhãn do người dùng nhập lọt vào script.
-    let safe: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(11)
-        .collect();
-    let assign_line = match assign {
-        Some(c) if c.is_ascii_alphabetic() => {
-            format!("assign letter={}", c.to_ascii_uppercase())
-        }
-        _ => "assign".to_string(),
-    };
-    format!(
-        "select disk {disk_number}\n\
-         clean\n\
-         create partition primary\n\
-         format fs={} quick label=\"{safe}\"\n\
-         active\n\
-         {assign_line}\n",
-        FAT16_TOKEN
-    )
-}
-
-/// Token `diskpart` để tạo **FAT16** trên Windows.
+/// Đo thật trên UEFI shell (`FS0:\`, `OD-149`): `fs0:\EFI\PROBE\PROBE.BIN`,
+/// `fs0:/EFI/PROBE/PROBE.BIN` **và** `\EFI\PROBE\PROBE.BIN` đều cho **cùng một
+/// DevPath** `\EFI\PROBE\PROBE.BIN`. Chỉ dạng **bắt đầu bằng `/` không có tiền
+/// tố ổ** mới hỏng (`/EFI/PROBE/PROBE.BIN` → `bcfg: Unknown flag`) — vì `/`
+/// đứng đầu bị shell hiểu là **cờ dòng lệnh**.
 ///
-/// ## Vì sao KHÔNG phải `fat16` (đã ĐO, không đoán — `OD-130`)
+/// ⇒ Trên Linux **không** gặp vấn đề tương tự: `efibootmgr` không đi qua shell
+/// nào, nó parse chuỗi này bằng `libefivar` và **tự dựng** `File()` node với
+/// UTF-16 `\` (nguồn: `efibootmgr.c` gọi `efidp_*` từ `libefivar`;
+/// `efidp_format_device_path` in ra `\` — đọc ở `libefivar/src/dp.c`).
 ///
-/// `format fs=fat16` **luôn** lỗi trên Windows 11 26100:
-///
-/// ```text
-/// Virtual Disk Service error: The file system is incompatible.
-/// ```
-///
-/// Đã cô lập bằng thực nghiệm có kiểm soát trên VHD ảo — **chỉ `fat16` hỏng**;
-/// `ntfs`, `fat`, `fat32` đều thành công, ở mọi kích thước thử (256 MB →
-/// 2048 MB), có/không `select partition 1`. Đây là hạn chế của Windows, không
-/// phải lỗi cú pháp của ta.
-///
-/// `fs=fat` **cho ra đúng FAT16**: đọc thẳng boot sector (trường `0x36`) sau
-/// khi format cho `FAT16` ở cả 256/1024/2048/4096 MB, với 65 196–65 499 cluster
-/// — sát trần 65 524 của FAT16. Trần ~4 GB cũng khớp FAT16.
-///
-/// ⚠️ **Hệ quả cần biết:** vì `fat` là "để Windows tự chọn", nó chọn theo DUNG
-/// LƯỢNG. Trên đĩa nhỏ nó sẽ ra FAT12/FAT32 — **không** khớp bố cục FAT16 mà
-/// `mkmedia::build_fat16` sinh ra. Vì vậy tầng gọi **phải** kiểm `fat_bytes`
-/// nằm trong dải mà `fat` cho ra FAT16 (xem [`fat16_token_is_safe_for`]).
-pub const FAT16_TOKEN: &str = "fat";
-
-/// Dải byte mà `fs=fat` chắc chắn cho ra **FAT16**.
-///
-/// Đo được (`OD-130`): 256 MB → 4096 MB đều ra FAT16. Lấy **256 MB** làm cận
-/// dưới và **4 GB** làm cận trên; ngoài dải này Windows có thể chọn FAT12
-/// (nhỏ hơn) hoặc từ chối (lớn hơn), cả hai đều không khớp `build_fat16`.
-pub const FAT16_SAFE_MIN: u64 = 256 * 1024 * 1024;
-pub const FAT16_SAFE_MAX: u64 = 4 * 1024 * 1024 * 1024;
-
-/// Kích thước này có an toàn để `fs=fat` cho ra FAT16 không.
-pub fn fat16_token_is_safe_for(partition_bytes: u64) -> bool {
-    (FAT16_SAFE_MIN..=FAT16_SAFE_MAX).contains(&partition_bytes)
-}
-
-/// Đường dẫn file script `diskpart` tạm cho một lần ghi.
-fn diskpart_script_path(script: &WriteScript) -> String {
-    let n = writer::physical_drive_number(&script.device_path).unwrap_or(0);
-    std::env::temp_dir()
-        .join(format!("sezoy-diskpart-{n}.txt"))
-        .to_string_lossy()
-        .to_string()
-}
+/// Điểm cần nhớ khi viết code đa nền tảng: **đây là hằng số, không phải đường
+/// dẫn file**. Không dùng `PathBuf::join` (trên Windows sẽ ra `\`, trên Linux ra
+/// `/`) — nối chuỗi thủ công với `\` và ghim bằng test.
+pub const BOOT_ENTRY_EFI_PATH: &str = r"\EFI\BOOT\BOOTX64.EFI";
 
 #[cfg(test)]
 mod tests {
@@ -298,14 +253,14 @@ mod tests {
             payload_bytes: 4 * 1024 * 1024,
         })
         .expect("phai cho qua");
-        crate::writer::build_script(&p, &d, "E:\\", &files()).expect("phai dung duoc")
+        crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc")
     }
 
-    /// Runner giả ghi lại lệnh; copier giả ghi lại (nguồn, đích).
+    /// Runner giả ghi lại lệnh ngoài; ham ghi giả ghi lại (thiết bị, byte).
     #[derive(Default)]
     struct Spy {
         cmds: RefCell<Vec<String>>,
-        copies: RefCell<Vec<String>>,
+        ghi: RefCell<Vec<String>>,
     }
 
     fn run_spy(spy: &Spy) -> impl Fn(&[String]) -> Result<(), String> + '_ {
@@ -315,9 +270,9 @@ mod tests {
         }
     }
 
-    fn copy_spy(spy: &Spy) -> impl Fn(&str, &str) -> Result<(), String> + '_ {
-        move |from: &str, to: &str| {
-            spy.copies.borrow_mut().push(format!("{from} -> {to}"));
+    fn ghi_spy(spy: &Spy) -> impl Fn(&str, u64) -> Result<(), String> + '_ {
+        move |dev: &str, bytes: u64| {
+            spy.ghi.borrow_mut().push(format!("{dev} :: {bytes}"));
             Ok(())
         }
     }
@@ -330,10 +285,10 @@ mod tests {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let r = execute(&s, &probe, &run_spy(&spy), &copy_spy(&spy), true).expect("phai xong");
+        let r = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), true).expect("phai xong");
         assert!(r.dry_run);
         assert!(spy.cmds.borrow().is_empty(), "dry run KHONG duoc chay lenh");
-        assert!(spy.copies.borrow().is_empty(), "dry run KHONG duoc chep");
+        assert!(spy.ghi.borrow().is_empty(), "dry run KHONG duoc chep");
         assert!(!r.steps.is_empty(), "nhung phai mo ta du dinh lam gi");
     }
 
@@ -349,7 +304,7 @@ mod tests {
         let mut now = sysdisk();
         now.id = s.device_id.clone();
         let probe = move || Some(now.clone());
-        let e = execute(&s, &probe, &run_spy(&spy), &copy_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Gate(_)), "{e:?}");
         assert!(
             spy.cmds.borrow().is_empty(),
@@ -365,7 +320,7 @@ mod tests {
         let mut now = usb();
         now.id = "USB-DIFFERENT".into();
         let probe = move || Some(now.clone());
-        let e = execute(&s, &probe, &run_spy(&spy), &copy_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Gate(_)), "{e:?}");
         assert!(spy.cmds.borrow().is_empty());
     }
@@ -376,7 +331,7 @@ mod tests {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || None;
-        let e = execute(&s, &probe, &run_spy(&spy), &copy_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Unsupported(_)), "{e:?}");
         assert!(spy.cmds.borrow().is_empty());
     }
@@ -396,7 +351,7 @@ mod tests {
             // Lan 1: USB (qua cong dau). Lan 2: dia he thong.
             Some(if *n <= 1 { usb() } else { fake.clone() })
         };
-        let e = execute(&s, &probe, &run_spy(&spy), &copy_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Gate(_)), "{e:?}");
         assert!(
             spy.cmds.borrow().is_empty(),
@@ -405,106 +360,67 @@ mod tests {
         );
     }
 
-    // ---------------- chạy thật (runner giả) ----------------
+    // ---------------- chạy thật (hàm ghi giả) ----------------
 
+    /// Đường lành: một bước ghi (thuần Rust) và **không** lệnh ngoài nào.
     #[test]
-    fn happy_path_runs_diskpart_then_copies() {
+    fn happy_path_writes_in_process_with_no_external_command() {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let r = execute(&s, &probe, &run_spy(&spy), &copy_spy(&spy), false).expect("phai xong");
+        let r = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).expect("phai xong");
         assert!(!r.dry_run);
-        let cmds = spy.cmds.borrow();
-        assert_eq!(cmds.len(), 1, "{cmds:?}");
-        assert!(cmds[0].starts_with("diskpart /s "), "{cmds:?}");
-        assert_eq!(spy.copies.borrow().len(), 1, "phai chep dung 1 file");
+        assert_eq!(spy.ghi.borrow().len(), 1, "phai ghi dung 1 lan");
+        assert!(
+            spy.cmds.borrow().is_empty(),
+            "duong moi KHONG goi lenh ngoai: {:?}",
+            spy.cmds.borrow()
+        );
     }
 
     #[test]
-    fn failing_command_stops_with_error() {
+    fn failing_write_stops_with_error() {
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let fail = |_c: &[String]| Err("exit 1".to_string());
-        let noop = |_f: &str, _t: &str| Ok(());
-        let e = execute(&s, &probe, &fail, &noop, false).unwrap_err();
-        assert!(matches!(e, ExecError::CommandFailed { .. }), "{e:?}");
+        let noop = |_c: &[String]| Ok(());
+        let fail = |_d: &str, _b: u64| Err("o dia loi".to_string());
+        let e = execute(&s, &probe, &noop, &fail, false).unwrap_err();
+        assert!(matches!(e, ExecError::WriteFailed { .. }), "{e:?}");
     }
 
-    /// Lệnh `diskpart` lỗi ⇒ **không** được chép file lên phân vùng có thể
-    /// chưa tồn tại.
+    /// Ghi lỗi ⇒ **không** chạy bước `post` (boot entry trỏ vào file không có).
     #[test]
-    fn failed_diskpart_does_not_copy_files() {
+    fn failed_write_does_not_run_boot_entry() {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let fail = |_c: &[String]| Err("exit 1".to_string());
-        let _ = execute(&s, &probe, &fail, &copy_spy(&spy), false);
+        let fail = |_d: &str, _b: u64| Err("o dia loi".to_string());
+        let _ = execute(&s, &probe, &run_spy(&spy), &fail, false);
         assert!(
-            spy.copies.borrow().is_empty(),
-            "khong duoc chep khi diskpart loi"
+            spy.cmds.borrow().is_empty(),
+            "khong duoc chay boot entry khi ghi loi: {:?}",
+            spy.cmds.borrow()
         );
     }
 
-    // ---------------- script diskpart ----------------
+    // ---------------- Đường dẫn EFI cho boot entry ----------------
 
-    #[test]
-    fn diskpart_script_targets_the_given_disk() {
-        let t = render_diskpart_script(3, "SEZOY", Some('E'));
-        assert!(t.contains("select disk 3"), "{t}");
-        assert!(t.contains("clean"), "{t}");
-        assert!(t.contains("format fs=fat"), "{t}");
-        // KHONG duoc dung token `fat16` (Windows tu choi — OD-130).
-        assert!(
-            !t.contains("fs=fat16"),
-            "token fat16 hong tren Windows: {t}"
-        );
-        assert!(t.contains("active"), "{t}");
-        assert!(t.contains("assign letter=E"), "phai ghim chu cai: {t}");
-    }
-
-    /// Do dai ma `fs=fat` cho ra FAT16 (do o OD-130).
-    #[test]
-    fn fat16_safe_range_matches_measurement() {
-        assert!(fat16_token_is_safe_for(256 * 1024 * 1024));
-        assert!(fat16_token_is_safe_for(1024 * 1024 * 1024));
-        assert!(fat16_token_is_safe_for(4 * 1024 * 1024 * 1024));
-        // Ngoai dai => KHONG an toan (Windows co the chon FAT12/FAT32).
-        assert!(!fat16_token_is_safe_for(64 * 1024 * 1024));
-        assert!(!fat16_token_is_safe_for(8 * 1024 * 1024 * 1024));
-    }
-
-    /// Nhãn do người dùng nhập không được lọt ký tự lạ vào script — script này
-    /// chạy với quyền xoá phân vùng.
+    /// **Bất biến đa nền tảng** (owner hỏi 2026-11-27): đường dẫn EFI ghi vào
+    /// biến boot của firmware **luôn** dùng `\`, trên **mọi** nền.
     ///
-    /// ⚠️ Lần đầu test này **sai** (không phải code sai): nó kiểm
-    /// `!t.contains("clean\nc")`, nhưng `clean` là lệnh **hợp lệ** của script
-    /// và `create` đứng ngay sau ⇒ chuỗi đó luôn xuất hiện. Test đo nhầm thứ.
-    /// Phải đo đúng tính chất: nhãn **rút gọn về một dòng duy nhất**, và số
-    /// lệnh trong script **không tăng** so với nhãn sạch.
+    /// Đây là UEFI device path, không phải đường dẫn hệ điều hành. Ghim để ai
+    /// đó không "sửa" nó thành `std::path::MAIN_SEPARATOR` (trên Linux sẽ ra
+    /// `/`) — làm vậy thì firmware không tìm thấy file.
     #[test]
-    fn diskpart_label_is_sanitized() {
-        let clean = render_diskpart_script(1, "SEZOY", None);
-        let evil = render_diskpart_script(1, "a\"b\nclean\nc", None);
-
-        // 1. Cung so dong ⇒ nhãn độc KHÔNG chèn được lệnh mới.
-        assert_eq!(
-            clean.lines().count(),
-            evil.lines().count(),
-            "nhan doc chen duoc dong lenh:\n{evil}"
-        );
-        // 2. Dòng `label=` chỉ chứa chữ/số/gạch/ngoặc kép bao ngoài.
-        let line = evil.lines().find(|l| l.contains("label=")).unwrap();
-        let inner = line
-            .split("label=\"")
-            .nth(1)
-            .and_then(|r| r.split('"').next())
-            .unwrap_or("");
+    fn boot_entry_efi_path_always_uses_backslash_on_every_platform() {
+        assert_eq!(BOOT_ENTRY_EFI_PATH, r"\EFI\BOOT\BOOTX64.EFI");
         assert!(
-            inner
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-            "nhan con ky tu la: {inner:?}"
+            !BOOT_ENTRY_EFI_PATH.contains('/'),
+            "duong dan EFI KHONG duoc chua '/': {BOOT_ENTRY_EFI_PATH}"
         );
-        assert!(inner.len() <= 11, "nhan qua dai: {inner:?}");
+        assert!(
+            BOOT_ENTRY_EFI_PATH.starts_with('\\'),
+            "phai bat dau bang '\\': {BOOT_ENTRY_EFI_PATH}"
+        );
     }
 }

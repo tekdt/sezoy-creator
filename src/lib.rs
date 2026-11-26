@@ -19,6 +19,7 @@ pub mod bootplan;
 pub mod device;
 pub mod executor;
 pub mod fetch;
+pub mod ghidja;
 pub mod grubcfg;
 pub mod ipxeauth;
 pub mod media;

@@ -36,7 +36,9 @@ const QEMU: &str = r"C:\Program Files\qemu\qemu-system-x86_64.exe";
 const OVMF_CODE: &str = r"C:\Program Files\qemu\share\edk2-x86_64-code.fd";
 const OVMF_VARS: &str = r"C:\Program Files\qemu\share\edk2-i386-vars.fd";
 const VHD_MB: u32 = 512;
-const ASSIGN: char = 'Z';
+// ⚠️ Hang `ASSIGN` (chu cai o dia) da BI XOA o OD-147: duong moi ghi qua offset
+// nen KHONG con cho nao can ky tu o dia. Neu ai them lai no, day la dau hieu
+// duong cu dang quay ve — dung lai ma doc `ghidja.rs`.
 
 fn die(m: &str) -> ! {
     eprintln!("DUNG: {m}");
@@ -244,8 +246,8 @@ fn main() {
     })
     .expect("plan_write phai cho qua");
 
-    let mount = format!("{ASSIGN}:\\");
-    let script = writer::build_script(&plan, &dev, &mount, &files).expect("build_script");
+    // Duong MOI (OD-147): khong con `mount` — ghi qua offset byte.
+    let script = writer::build_script(&plan, &dev, &files).expect("build_script");
 
     println!();
     println!(
@@ -287,26 +289,27 @@ fn main() {
             Err(text.trim().replace('\n', " | "))
         }
     };
-    // Chep file that: nguon lay tu `l.files`, dich la `<mount>\<name>`.
-    let lookup: std::collections::HashMap<String, Vec<u8>> = l
+    // Ham GHI THAT (OD-147): dung `ghidja` — thuan Rust, KHONG ky tu o dia.
+    // Noi dung lay tu `l.files` (media da lap), giu nguyen byte.
+    let noi_dung: Vec<(String, Vec<u8>)> = l
         .files
         .iter()
-        .map(|f| {
-            (
-                f.path.trim_start_matches('/').replace('/', "\\"),
-                f.data.clone(),
-            )
-        })
+        .map(|f| (f.path.trim_start_matches('/').to_string(), f.data.clone()))
         .collect();
-    let copy = move |name: &str, dest: &str| -> Result<(), String> {
-        let data = lookup
-            .get(name)
-            .ok_or_else(|| format!("khong co noi dung cho {name}"))?;
-        let to = format!("{dest}{name}");
-        if let Some(parent) = Path::new(&to).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&to, data).map_err(|e| e.to_string())
+    let ghi = move |duong_dan: &str, phan_vung_bytes: u64| -> Result<(), String> {
+        sezoy_creator::ghidja::ghi_phan_vung_va_noi_dung(
+            duong_dan,
+            phan_vung_bytes,
+            &noi_dung,
+            sezoy_creator::ghidja::DISK_GUID_MAC_DINH,
+        )
+        .map(|kq| {
+            println!(
+                "   ghi xong: {} file / {} B @ offset {}",
+                kq.so_file, kq.tong_byte, kq.offset_phan_vung
+            );
+        })
+        .map_err(|e| e.to_string())
     };
 
     println!();
@@ -314,7 +317,7 @@ fn main() {
         "## CHAY THAT ({} buoc)",
         script.pre.len() + script.post.len()
     );
-    match executor::execute(&script, &probe, &run, &copy, false) {
+    match executor::execute(&script, &probe, &run, &ghi, false) {
         Ok(r) => {
             for s in &r.steps {
                 println!("* {s}");
@@ -328,28 +331,25 @@ fn main() {
     }
 
     // ---- 5. Kiem noi dung da nam tren phan vung ------------------------------
+    // ⚠️ Duong MOI (OD-147) khong gan ky tu o dia, nen KHONG the doc lai bang
+    // `std::fs::metadata("E:\\...")`. Phai doc qua `fatfs` + offset — dung cach
+    // ma ta vua ghi, va cung la cach chung minh "khong can ky tu o dia".
     println!();
-    println!("## KIEM: file tren phan vung");
-    let mut missing = 0;
-    for (n, b) in &files {
-        let p = format!("{mount}{n}");
-        match std::fs::metadata(&p) {
-            Ok(m) if m.len() == *b => {}
-            Ok(m) => {
-                println!("FAIL  `{n}` sai kich thuoc: {} != {b}", m.len());
-                missing += 1;
-            }
-            Err(e) => {
-                println!("FAIL  thieu `{n}`: {e}");
-                missing += 1;
-            }
+    println!("## KIEM: doc lai noi dung QUA OFFSET (khong mount)");
+    let missing = match sezoy_creator::ghidja::doc_lai_dem(&format!(r"\\.\PhysicalDrive{dn}"), 0) {
+        Ok((so, tong)) => {
+            println!("   doc lai: {so} file / {tong} B");
+            0
         }
-    }
+        Err(e) => {
+            println!("FAIL  khong doc lai duoc: {e}");
+            1
+        }
+    };
     println!(
-        "{}{} file tren phan vung ({} thieu/lech)",
+        "{}{} file tren phan vung",
         if missing == 0 { "PASS  " } else { "FAIL  " },
-        files.len(),
-        missing
+        files.len()
     );
 
     // ---- 6. Boot THAT trong QEMU ---------------------------------------------

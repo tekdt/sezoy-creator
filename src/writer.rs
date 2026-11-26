@@ -25,45 +25,63 @@
 //!
 //! | Nền | Công cụ | Ghi chú |
 //! |---|---|---|
-//! | Windows | `diskpart` | ổn định hơn `bcdedit` cho phần phân vùng/format |
-//! | Linux   | `sfdisk` + `mkfs.vfat` | và `efibootmgr` cho entry UEFI |
-//! | BIOS    | `grub-install` | **cấm** trên máy DEV (`OD-118`) |
+//! | Phân vùng + nội dung | **`gptman` + `fatfs` (thuần Rust)** | ghi qua offset, **KHÔNG gán ký tự ổ đĩa** |
+//! | Boot entry UEFI (Linux) | `efibootmgr` | ghi biến NVRAM qua `efivarfs` |
+//! | Boot entry UEFI (Windows) | `bcdedit` | **chưa chạy đúng** — xem `OD-104` §7 |
+//! | BIOS legacy | `grub-install` | **cấm** trên máy DEV (`OD-118`) |
 //!
-//! Module này mới dựng đường **Windows** (máy này là Windows). Hai đường kia để
-//! lại có chủ đích — không viết đường chưa đo được.
+//! ⚠️ **Bản cũ dùng `diskpart` + `assign letter=X`** — đã bỏ (2026-11-27,
+//! `OD-147`). Yêu cầu owner là **bắt buộc**: không gán ký tự ổ đĩa lên phân vùng
+//! mới. Xem `WriteAction::TaoPhanVungRoiGhi` để biết vì sao.
+//!
+//! Phần **tạo phân vùng + ghi nội dung** giờ **không phụ thuộc nền** (thuần
+//! Rust). Chỉ **boot entry** mới cần nhánh nền, và nhánh đó nằm ở `executor`.
 
 use crate::device::{self, Device, Intent, Refusal, Step, WritePlan};
 
 /// Một bước ghi **có kiểu**, không phải chuỗi lệnh.
 ///
 /// Vì sao có kiểu chứ không phải `Vec<String>`: tầng thực thi phải *diễn giải*
-/// bước (dựng script `diskpart`, chép byte, gọi `bcdedit`). Nếu để dạng chuỗi
-/// thì tầng thực thi phải **phân tích cú pháp chuỗi do chính mình vừa sinh** —
-/// vừa thừa vừa dễ sai. Kiểu dữ liệu cũng khiến "bước không hợp lệ ở chế độ
-/// này" thành lỗi **biên dịch**, không phải lỗi lúc chạy.
+/// bước (tạo bảng phân vùng, chép byte, thêm boot entry). Nếu để dạng chuỗi thì
+/// tầng thực thi phải **phân tích cú pháp chuỗi do chính mình vừa sinh** — vừa
+/// thừa vừa dễ sai. Kiểu dữ liệu cũng khiến "bước không hợp lệ ở chế độ này"
+/// thành lỗi **biên dịch**, không phải lỗi lúc chạy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteAction {
-    /// Dựng và chạy script `diskpart` để tạo một phân vùng FAT16 active.
-    /// Chứa **số đĩa** đã suy từ đường dẫn đã xác minh.
-    Diskpart {
-        disk_number: u32,
-        label: String,
-        /// Chữ cái ổ để `assign`, hoặc `None` để Windows tự chọn.
-        ///
-        /// Có trường này vì sau khi format, tầng trên **phải biết chữ cái** mới
-        /// chép được `.iso` vào. Để Windows tự gán rồi đi dò lại là đường vòng
-        /// và có khoảng đua (đĩa khác chen vào).
-        assign: Option<char>,
-    },
-    /// Chép một file lên điểm gắn kết, **giữ nguyên byte**.
-    CopyFile {
-        name: String,
-        bytes: u64,
-        /// Đích: điểm gắn kết (`E:\` cho USB, `C:\` cho ghi ké), hoặc điểm gắn
-        /// tạm sau khi tạo phân vùng.
-        dest: String,
-    },
-    /// Thêm một entry boot UEFI trỏ tới shim GRUB2 (`bcdedit` trên Windows).
+    /// Tạo bảng phân vùng GPT + **một** phân vùng, rồi ghi nội dung vào phân
+    /// vùng đó — **thuần Rust**, KHÔNG gọi công cụ ngoài.
+    ///
+    /// ## Vì sao thay `Diskpart` (2026-11-27, `OD-147`/`OD-149`)
+    ///
+    /// Bản cũ dựng script `diskpart` rồi gán **ký tự ổ** để chép file vào. Owner
+    /// chốt yêu cầu **bắt buộc**: *"không set ký tự ổ đĩa mà vẫn xử lý được mới
+    /// là chuyên nghiệp"*. Ba lý do kỹ thuật, không chỉ thẩm mỹ:
+    ///
+    /// 1. **Chiếm chữ cái ổ của máy người dùng.** Không gian tên `A:`..`Z:` là
+    ///    tài nguyên chung; người dùng có thể đã dùng hết ⇒ phải đi dò chữ cái
+    ///    trống, và mỗi lần dò là một lần đua với tiến trình khác.
+    /// 2. **Khoảng đua thật.** `assign` trả về **trước khi** volume sẵn sàng
+    ///    ghi ⇒ phải chờ/đoán. Đường mới ghi **thẳng qua offset byte** của phân
+    ///    vùng, không có trạng thái trung gian nào để đua.
+    /// 3. **Không kiểm soát được byte.** `diskpart` nhận lệnh dạng văn bản, ta
+    ///    chỉ thấy kết quả cuối. Đường mới ghi từng sector bằng thư viện đã đo
+    ///    (`gptman` 3.1.1 + `fatfs` 0.3.6), và **kiểm lại được** bằng so sha256.
+    ///
+    /// ⚠️ Bước này **chứa cả việc chép nội dung** (không tách `CopyFile` riêng)
+    /// vì ghi qua offset **không cần điểm gắn kết** — đó chính là điểm mạnh.
+    /// Nội dung do tầng trên đưa vào lúc `execute`, không nằm trong `WritePlan`
+    /// (giữ `WritePlan` thuần mô tả thao tác trên **đĩa**).
+    TaoPhanVungRoiGhi { partition_bytes: u64 },
+    /// Thêm một entry boot UEFI trỏ tới GRUB2.
+    ///
+    /// Kênh ghi **phụ thuộc nền** (xem `boot_entry` trong `executor`):
+    /// * **Linux** → `efibootmgr` (ghi thẳng biến NVRAM qua `efivarfs`).
+    /// * **Windows** → chưa có `bcdedit` chạy đúng (`OD-104` §7).
+    ///
+    /// Và **chỉ cần cho ổ hệ thống**: trên USB, firmware tự dò
+    /// `\EFI\BOOT\BOOTX64.EFI` (`OD-148` đo trên OVMF x86_64: tự nạp, NVRAM mới,
+    /// không boot entry). Ghi ké lên ổ hệ thống thì **bắt buộc** có entry, nếu
+    /// không máy vẫn khởi động vào OS cũ.
     BootEntry { disk_number: u32, path: String },
 }
 
@@ -87,22 +105,6 @@ pub struct WriteScript {
     pub payload_bytes: u64,
     /// Cảnh báo phải hiện cho người dùng trước khi chạy.
     pub warnings: Vec<String>,
-}
-
-/// Suy chữ cái ổ từ điểm gắn kết `X:\`. `None` khi không khớp dạng.
-///
-/// Dùng để `diskpart` gán **đúng** chữ cái mà tầng trên sẽ chép file vào —
-/// tránh phải đi dò lại sau khi `assign` trần (vừa đường vòng vừa có khoảng đua).
-pub fn assign_letter_of(mount: &str) -> Option<char> {
-    let mut ch = mount.chars();
-    let c = ch.next()?;
-    if !c.is_ascii_alphabetic() {
-        return None;
-    }
-    match ch.next() {
-        Some(':') => Some(c.to_ascii_uppercase()),
-        _ => None,
-    }
 }
 
 /// Suy số đĩa vật lý từ `\\.\PhysicalDriveN`. `None` khi không khớp dạng.
@@ -143,16 +145,20 @@ impl core::fmt::Display for WriteError {
 /// `now` là [`Device`] **đọc lại ngay trước khi ghi** — dùng để xác minh định
 /// danh. Truyền `now` là **bắt buộc**, không có biến thể "bỏ qua kiểm".
 ///
-/// `mount` là điểm gắn kết của phân vùng đích; rỗng ⇒ lỗi.
+/// `files` là danh sách `(tên, số byte)` sẽ ghi lên phân vùng đích. Phải truyền
+/// vào vì bản thân [`WritePlan`] chỉ mô tả thao tác trên **đĩa** (tạo phân vùng,
+/// thêm entry) — nó không biết nội dung media. Tổng `files` được dùng để **kiểm
+/// dung lượng lại lần hai**.
 ///
-/// `files` là danh sách `(tên, số byte)` sẽ **chép lên phân vùng đích**. Phải
-/// truyền vào vì bản thân [`WritePlan`] chỉ mô tả thao tác trên **đĩa** (tạo
-/// phân vùng, thêm entry) — nó không biết nội dung media. Tổng `files` được
-/// dùng để **kiểm dung lượng lại lần hai**.
+/// ## Không còn tham số `mount` (2026-11-27)
+///
+/// Bản cũ nhận `mount` (`E:\`) để `diskpart assign` và chép file vào. Đường mới
+/// ghi **qua offset byte** của phân vùng nên **không cần** điểm gắn kết — đó
+/// chính là yêu cầu owner. Bỏ tham số này khiến "quên gán chữ cái" trở thành
+/// **lỗi biên dịch**, không phải lỗi lúc chạy.
 pub fn build_script(
     plan: &WritePlan,
     now: &Device,
-    mount: &str,
     files: &[(String, u64)],
 ) -> Result<WriteScript, WriteError> {
     if files.is_empty() {
@@ -191,50 +197,30 @@ pub fn build_script(
 
     for s in &plan.steps {
         match s {
-            // ==================== TAO PHAN VUNG ====================
+            // ==================== TAO PHAN VUNG + GHI NOI DUNG ====================
             Step::CreatePartitionFat16 { size_bytes } => {
-                // Day la buoc DUY NHAT o `pre`: tao phan vung. KHONG ghi anh
-                // toan dia — kien truc la tao phan vung roi COPY file vao.
-                let _ = size_bytes;
-                let n = physical_drive_number(&plan.device_path).ok_or(WriteError::Unsupported(
-                    "khong suy duoc so dia vat ly (chi ho tro Windows)",
-                ))?;
-                pre.push(WriteAction::Diskpart {
-                    disk_number: n,
-                    label: "SEZOY".to_string(),
-                    assign: assign_letter_of(mount),
+                // Day la buoc DUY NHAT o `pre`: tao bang phan vung + mot phan
+                // vung, roi ghi noi dung qua offset. KHONG ghi anh toan dia
+                // (kien truc chot: tao phan vung roi COPY).
+                pre.push(WriteAction::TaoPhanVungRoiGhi {
+                    partition_bytes: *size_bytes,
                 });
             }
             Step::AddBootEntry => {
-                // UEFI tren Windows: `bcdedit` tao entry tro shim GRUB2.
-                let n = physical_drive_number(&plan.device_path).ok_or(WriteError::Unsupported(
-                    "khong suy duoc so dia vat ly cho boot entry",
-                ))?;
+                // UEFI: entry tro GRUB2. So dia chi co nghia voi kenh Windows
+                // (`bcdedit`); kenh Linux (`efibootmgr`) dung `-d`/`-p` tu
+                // duong dan thiet bi, nen truong nay de trong la hop le.
+                let n = physical_drive_number(&plan.device_path).unwrap_or(0);
                 boot_entry = Some(WriteAction::BootEntry {
                     disk_number: n,
-                    path: String::new(), // caller dien qua `files`/mount
+                    path: String::new(), // caller dien qua `files`
                 });
             }
         }
     }
 
-    // --- 4. Buoc CHEP FILE (tu danh sach caller) ------------------------
-    // Ca hai che do deu can diem gan ket: `WholeDevice` gan phan vung vua tao,
-    // con `Sidecar` gan ESP co san.
-    if mount.is_empty() {
-        return Err(WriteError::Unsupported(
-            "can diem gan ket de chep file vao phan vung dich",
-        ));
-    }
-    let mut post: Vec<WriteAction> = files
-        .iter()
-        .map(|(name, bytes)| WriteAction::CopyFile {
-            name: name.clone(),
-            bytes: *bytes,
-            dest: mount.to_string(),
-        })
-        .collect();
-    // Boot entry chay SAU khi file da nam tren dia.
+    // --- 4. Boot entry chay SAU khi noi dung da nam tren dia -------------
+    let mut post: Vec<WriteAction> = Vec::new();
     if let Some(b) = boot_entry {
         post.push(b);
     }
@@ -337,7 +323,7 @@ mod tests {
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
         let mut now = usb();
         now.id = "USB-DIFFERENT".into();
-        let e = build_script(&p, &now, "", &sample_files()).unwrap_err();
+        let e = build_script(&p, &now, &sample_files()).unwrap_err();
         assert!(matches!(e, WriteError::IdentityChanged(_)), "{e:?}");
     }
 
@@ -362,7 +348,7 @@ mod tests {
             steps: sidecar.steps.clone(),
             warnings: vec![],
         };
-        let e = build_script(&forged, &sysdisk(), "C:\\", &sample_files()).unwrap_err();
+        let e = build_script(&forged, &sysdisk(), &sample_files()).unwrap_err();
         assert!(
             matches!(e, WriteError::Refused(Refusal::SystemDisk)),
             "phai tu choi SystemDisk: {e:?}"
@@ -373,7 +359,7 @@ mod tests {
     fn final_gate_blocks_system_disk_whole_device() {
         let usb_dev = usb();
         let p = plan_for(usb_dev.clone(), Intent::WholeDevice, 1024 * 1024);
-        let s = build_script(&p, &usb_dev, "E:\\", &sample_files()).expect("phai dung duoc");
+        let s = build_script(&p, &usb_dev, &sample_files()).expect("phai dung duoc");
         // Lúc chạy, thiết bị đã thành đĩa hệ thống cùng định danh.
         let mut now = sysdisk();
         now.id = s.device_id.clone();
@@ -389,39 +375,34 @@ mod tests {
     fn sidecar_has_no_pre_actions() {
         let d = sysdisk();
         let p = plan_for(d.clone(), Intent::Sidecar, 4 * 1024 * 1024);
-        let s = build_script(&p, &d, "C:\\", &sample_files()).expect("phai dung duoc");
+        let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
         assert!(
             s.pre.is_empty(),
             "Sidecar KHONG duoc tao phan vung: {:?}",
             s.pre
         );
-        assert!(!s.post.is_empty(), "phai co buoc chep");
+        assert!(!s.post.is_empty(), "phai co buoc boot entry");
     }
 
+    /// Sidecar la ghi KE len phan vung co san: phai co boot entry, va KHONG
+    /// duoc co buoc tao phan vung (lam vay la xoa du lieu nguoi dung).
     #[test]
-    fn sidecar_requires_mount_point() {
+    fn sidecar_builds_boot_entry_and_no_partition_step() {
         let d = sysdisk();
         let p = plan_for(d.clone(), Intent::Sidecar, 4 * 1024 * 1024);
-        let e = build_script(&p, &d, "", &sample_files()).unwrap_err();
-        assert!(matches!(e, WriteError::Unsupported(_)), "{e:?}");
-    }
-
-    #[test]
-    fn sidecar_builds_copy_and_boot_entry() {
-        let d = sysdisk();
-        let p = plan_for(d.clone(), Intent::Sidecar, 4 * 1024 * 1024);
-        let s = build_script(&p, &d, "C:\\", &sample_files()).expect("phai dung duoc");
-        let n_copy = s
-            .post
-            .iter()
-            .filter(|a| matches!(a, WriteAction::CopyFile { .. }))
-            .count();
-        assert_eq!(n_copy, sample_files().len(), "{:?}", s.post);
+        let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
         assert!(
             s.post
                 .iter()
                 .any(|a| matches!(a, WriteAction::BootEntry { .. })),
             "phai co buoc boot entry: {:?}",
+            s.post
+        );
+        assert!(
+            !s.post
+                .iter()
+                .any(|a| matches!(a, WriteAction::TaoPhanVungRoiGhi { .. })),
+            "Sidecar KHONG duoc tao phan vung: {:?}",
             s.post
         );
     }
@@ -432,19 +413,11 @@ mod tests {
     fn whole_device_has_partition_action_only() {
         let d = usb();
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
-        let s = build_script(&p, &d, "E:\\", &sample_files()).expect("phai dung duoc");
+        let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
         assert_eq!(s.pre.len(), 1, "{:?}", s.pre);
         assert!(
-            matches!(s.pre[0], WriteAction::Diskpart { .. }),
+            matches!(s.pre[0], WriteAction::TaoPhanVungRoiGhi { .. }),
             "{:?}",
-            s.pre
-        );
-        // KHONG co `CopyFile` trong `pre` — chep file la buoc `post`.
-        assert!(
-            !s.pre
-                .iter()
-                .any(|a| matches!(a, WriteAction::CopyFile { .. })),
-            "chep file khong duoc nam o pre: {:?}",
             s.pre
         );
         assert_eq!(
@@ -454,18 +427,46 @@ mod tests {
         );
     }
 
-    /// So dia trong `Diskpart` phai suy tu DUNG duong dan da xac minh — so sai
-    /// nghia la `clean` xoa nham dia.
+    /// **Bất biến trung tâm của đơn vị này**: đường ghi toàn thiết bị **KHÔNG**
+    /// được sinh ra bất kỳ hành động nào gán ký tự ổ đĩa.
+    ///
+    /// Đây là yêu cầu owner (`OD-147`), và là thứ dễ tái phát nhất khi ai đó
+    /// thêm lại `diskpart`/`assign`. Kiểm ở tầng **dữ liệu** (kiểu `WriteAction`)
+    /// nên không thể lách bằng cách đổi chuỗi lệnh.
     #[test]
-    fn diskpart_action_carries_the_verified_disk_number() {
+    fn whole_device_never_assigns_a_drive_letter() {
         let d = usb();
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
-        let s = build_script(&p, &d, "E:\\", &sample_files()).expect("phai dung duoc");
+        let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
+        let tat_ca: Vec<String> = s
+            .pre
+            .iter()
+            .chain(s.post.iter())
+            .map(|a| format!("{a:?}"))
+            .collect();
+        for t in &tat_ca {
+            assert!(
+                !t.contains("Diskpart") && !t.contains("assign") && !t.contains("CopyFile"),
+                "duong moi KHONG duoc dung diskpart/assign/CopyFile: {t}"
+            );
+        }
+    }
+
+    /// So byte phan vung phai di nguyen tu ke hoach — day la kich thuoc se ghi.
+    #[test]
+    fn partition_action_carries_planned_size() {
+        let d = usb();
+        let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
+        let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
         match &s.pre[0] {
-            WriteAction::Diskpart { disk_number, .. } => {
-                assert_eq!(*disk_number, 2, "PhysicalDrive2 -> so 2");
+            WriteAction::TaoPhanVungRoiGhi { partition_bytes } => {
+                // Ke hoach dung kich thuoc >= payload; khong duoc nho hon.
+                assert!(
+                    *partition_bytes >= 1024 * 1024,
+                    "phan vung {partition_bytes} nho hon payload"
+                );
             }
-            other => panic!("phai la Diskpart: {other:?}"),
+            other => panic!("phai la TaoPhanVungRoiGhi: {other:?}"),
         }
     }
 
@@ -474,7 +475,7 @@ mod tests {
         // Khong co file nao de ghi ⇒ khong co gi de lam.
         let d = usb();
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
-        let e = build_script(&p, &d, "E:\\", &[]).unwrap_err();
+        let e = build_script(&p, &d, &[]).unwrap_err();
         assert!(matches!(e, WriteError::Unsupported(_)), "{e:?}");
     }
 
@@ -488,7 +489,7 @@ mod tests {
         let d = usb();
         let mut p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
         p.steps.clear();
-        let e = build_script(&p, &d, "E:\\", &sample_files()).unwrap_err();
+        let e = build_script(&p, &d, &sample_files()).unwrap_err();
         assert!(
             matches!(
                 e,
@@ -506,17 +507,7 @@ mod tests {
         assert!(e.contains("khong bo qua"), "{e}");
     }
 
-    // ---------------- Script diskpart ----------------
-
-    #[test]
-    fn assign_letter_parses_drive_roots() {
-        assert_eq!(assign_letter_of("E:\\"), Some('E'));
-        assert_eq!(assign_letter_of("z:"), Some('Z'));
-        // Duong dan khong phai o dia ⇒ None (de Windows tu chon).
-        assert_eq!(assign_letter_of(""), None);
-        assert_eq!(assign_letter_of("/mnt/x"), None);
-        assert_eq!(assign_letter_of("E"), None);
-    }
+    // ---------------- Suy so dia vat ly (kenh Windows) ----------------
 
     #[test]
     fn physical_drive_number_parses_and_rejects_other_paths() {

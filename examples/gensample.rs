@@ -5,9 +5,24 @@ use sezoy_creator::TargetArch;
 
 fn main() {
     let cases = [
-        ("uefi-sb-on", TargetArch::X86_64, Firmware::Uefi, SecureBoot::On),
-        ("uefi-sb-off", TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off),
-        ("bios", TargetArch::X86_64, Firmware::Bios, SecureBoot::NotApplicable),
+        (
+            "uefi-sb-on",
+            TargetArch::X86_64,
+            Firmware::Uefi,
+            SecureBoot::On,
+        ),
+        (
+            "uefi-sb-off",
+            TargetArch::X86_64,
+            Firmware::Uefi,
+            SecureBoot::Off,
+        ),
+        (
+            "bios",
+            TargetArch::X86_64,
+            Firmware::Bios,
+            SecureBoot::NotApplicable,
+        ),
     ];
     for (name, a, f, s) in cases {
         let t = Target::new(a, f, s);
