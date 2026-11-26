@@ -152,9 +152,50 @@ fn ipxe_shim_dest(arch: TargetArch) -> String {
     }
 }
 
-/// Lắp media. `asset_of` trả nội dung asset đã đóng gói (hoặc tải sẵn) theo
-/// [`AssetKind`]; trả `None` nghĩa là thiếu.
-pub fn assemble<F>(spec: &MediaSpec, asset_of: F) -> Result<BuiltMedia, MediaError>
+/// **Nội dung** media: các file sẽ nằm trên phân vùng, giữ nguyên byte.
+///
+/// Tách khỏi [`assemble`] vì có **hai đường ghi khác nhau** cần cùng nội dung:
+///
+/// * `Sidecar` (ghi ké ESP có sẵn) — cần **file rời** để chép từng cái.
+/// * `WholeDevice` (tạo phân vùng mới) — cần file rời để chép **hoặc** đóng gói
+///   thành ảnh FAT ([`BuiltMedia::image`]).
+///
+/// Trước khi tách, `assemble` chỉ trả **ảnh đã đóng gói** ⇒ tầng thực thi
+/// `diskpart` + copy **không dùng lại được** nội dung, phải dựng lại từ đầu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaLayout {
+    /// File theo **đường dẫn trong phân vùng** (`/EFI/BOOT/BOOTX64.EFI`...).
+    pub files: Vec<MediaFile>,
+    /// Phương án boot đã giải cho `spec.target`.
+    pub plan: BootPlan,
+}
+
+impl MediaLayout {
+    /// Danh mục đường dẫn (đã sắp xếp) — để kiểm và hiển thị.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// Đóng gói thành ảnh FAT16 + MBR (đường `WholeDevice` kiểu cũ / kiểm chéo).
+    pub fn pack(&self, fat_bytes: u64, part_start_lba: u32) -> Result<BuiltMedia, MediaError> {
+        let fat = mkmedia::build_fat16(fat_bytes, &self.files).map_err(MediaError::Media)?;
+        let image = mkmedia::wrap_in_mbr(&fat, part_start_lba).map_err(MediaError::Media)?;
+        let sha256 = mkmedia::sha256_hex(&image);
+        Ok(BuiltMedia {
+            image,
+            files: self.names(),
+            sha256,
+        })
+    }
+}
+
+/// Dựng **nội dung** media (danh sách file), chưa đóng gói.
+///
+/// `asset_of` trả nội dung asset đã đóng gói (hoặc tải sẵn) theo [`AssetKind`];
+/// trả `None` nghĩa là thiếu.
+pub fn layout<F>(spec: &MediaSpec, asset_of: F) -> Result<MediaLayout, MediaError>
 where
     F: Fn(AssetKind) -> Option<Vec<u8>>,
 {
@@ -253,17 +294,18 @@ where
         put(&mut files, &mut names, path.clone(), data.clone());
     }
 
-    // --- 6. Dựng FAT rồi bọc MBR ---
-    let fat = mkmedia::build_fat16(spec.fat_bytes, &files).map_err(MediaError::Media)?;
-    let image = mkmedia::wrap_in_mbr(&fat, spec.part_start_lba).map_err(MediaError::Media)?;
-    let sha256 = mkmedia::sha256_hex(&image);
+    Ok(MediaLayout { files, plan })
+}
 
-    names.sort();
-    Ok(BuiltMedia {
-        image,
-        files: names,
-        sha256,
-    })
+/// Lắp media thành **ảnh đóng gói** (đường cũ, và để kiểm chéo bằng boot).
+///
+/// Nay là `layout(..)?.pack(..)` — giữ nguyên chữ ký để không phá caller cũ.
+pub fn assemble<F>(spec: &MediaSpec, asset_of: F) -> Result<BuiltMedia, MediaError>
+where
+    F: Fn(AssetKind) -> Option<Vec<u8>>,
+{
+    let l = layout(spec, asset_of)?;
+    l.pack(spec.fat_bytes, spec.part_start_lba)
 }
 
 /// Kiểm tra media đã lắp có đủ mảnh để boot không (dùng cho báo cáo).
@@ -549,6 +591,21 @@ mod tests {
         // MBR hop le
         assert_eq!(&m.image[510..512], &[0x55, 0xAA]);
         assert_eq!(m.image[446 + 4], mkmedia::PART_TYPE_FAT16_LBA);
+    }
+
+    /// `layout` phải cho ra **cùng** danh mục file mà ảnh đóng gói chứa — nếu
+    /// lệch thì đường `Sidecar` (chép file rời) và đường đóng gói sẽ khác nhau.
+    /// Đây là bất biến của việc tách `layout` khỏi `assemble`.
+    #[test]
+    fn layout_files_match_packed_image_names() {
+        let spec = spec_loose(
+            t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off),
+            vec![iso("a.iso")],
+        );
+        let l = layout(&spec, provider).expect("layout phai dung duoc");
+        let packed = l.pack(spec.fat_bytes, spec.part_start_lba).expect("pack");
+        assert_eq!(l.names(), packed.files, "danh muc phai khop");
+        assert!(l.names().iter().any(|f| f == "/a.iso"), "{:?}", l.names());
     }
 
     #[test]

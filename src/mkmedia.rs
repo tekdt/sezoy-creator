@@ -34,7 +34,7 @@ const ATTR_ARCH: u8 = 0x20;
 pub const PART_TYPE_FAT16_LBA: u8 = 0x0E;
 
 /// Một file cần ghi vào FAT: đường dẫn tuyệt đối trong ảnh + nội dung.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaFile {
     /// Ví dụ `/EFI/BOOT/BOOTX64.EFI`.
     pub path: String,
