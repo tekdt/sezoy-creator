@@ -35,6 +35,8 @@ fn main() {
         "ipxe-sb" => AssetKind::IpxeBinary,
         "grub-arm64-signed" => AssetKind::GrubArm64SignedEfi,
         "grub-arm64-modules" => AssetKind::GrubArm64Modules,
+        "ipxe-iso-x64" => AssetKind::IpxeIsoX64Sb,
+        "ipxe-iso-arm64" => AssetKind::IpxeIsoAa64Sb,
         other => {
             eprintln!("khong biet asset `{other}`");
             std::process::exit(2);

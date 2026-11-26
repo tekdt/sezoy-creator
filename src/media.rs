@@ -257,7 +257,9 @@ where
             AssetKind::GrubWindowsZip
             | AssetKind::GrubLinuxTarXz
             | AssetKind::GrubArm64SignedEfi
-            | AssetKind::GrubArm64Modules => {
+            | AssetKind::GrubArm64Modules
+            | AssetKind::IpxeIsoX64Sb
+            | AssetKind::IpxeIsoAa64Sb => {
                 return Err(MediaError::Media(format!(
                     "{kind:?} la goi/bo cong cu, khong phai file media — dung `fetch::ensure`"
                 )))

@@ -43,7 +43,9 @@ fn real_path(kind: AssetKind) -> Option<PathBuf> {
         | AssetKind::GrubWindowsZip
         | AssetKind::GrubLinuxTarXz
         | AssetKind::GrubArm64SignedEfi
-        | AssetKind::GrubArm64Modules => return None,
+        | AssetKind::GrubArm64Modules
+        | AssetKind::IpxeIsoX64Sb
+        | AssetKind::IpxeIsoAa64Sb => return None,
     };
     Some(base.join(rel))
 }

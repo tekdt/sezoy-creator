@@ -69,6 +69,20 @@ pub enum AssetKind {
     /// ký được vì họ có thoả thuận với Microsoft. ⇒ **nguồn chính thức hợp lệ**
     /// cho arm64 là gói của distro đó (owner chốt `OD-135`).
     GrubArm64SignedEfi,
+    /// **`.iso` iPXE x86_64 Secure Boot** (`ipxe-x86_64-sb.iso`).
+    ///
+    /// Media x86 dùng file này để GRUB2 `loopback` rồi chain `IPXE.EFI` bên
+    /// trong (`OD-117`). Nguồn chính thức: **GitHub Releases của dự án iPXE**
+    /// (`github.com/ipxe/ipxe`), KHÔNG phải `boot.ipxe.org` (trang đó chỉ có
+    /// bản build nightly, không có `.iso` cho arm64).
+    IpxeIsoX64Sb,
+    /// **`.iso` iPXE arm64 Secure Boot** (`ipxe-arm64-sb.iso`).
+    ///
+    /// ⚠️ Sửa sai của tôi (`OD-137`): trước đó tôi kết luận "iPXE **không có**
+    /// `.iso` cho arm64" chỉ vì **`boot.ipxe.org`** không liệt kê. Sai —
+    /// **GitHub Releases** của dự án có `ipxe-arm64-sb.iso` (4 194 304 B).
+    /// Kết luận vội từ MỘT trang đã làm hụt một tài nguyên có thật.
+    IpxeIsoAa64Sb,
     /// **Cây module `arm64-efi`** của **đúng phiên bản** với binary ký ở trên
     /// (`grub-efi-arm64-bin`).
     ///
@@ -165,6 +179,25 @@ pub const PINNED: &[PinnedAsset] = &[
         size: 16_650_543,
         sources: &[
             "https://gitlab.freedesktop.org/api/v4/projects/26558/packages/generic/source-assets/grub-2.16/grub-2.16-for-windows.zip",
+        ],
+    },
+    // ---- iPXE .iso (GitHub Releases chinh thuc — OD-137) ----
+    PinnedAsset {
+        kind: AssetKind::IpxeIsoX64Sb,
+        file_name: "ipxe-x86_64-sb.iso",
+        sha256: "23d56089da9879ce8cc7d1ace1b7e917a23d13b1ae352f72e5136f7b7c7c234d",
+        size: 4_194_304,
+        sources: &[
+            "https://github.com/ipxe/ipxe/releases/download/v2.0.0/ipxe-x86_64-sb.iso",
+        ],
+    },
+    PinnedAsset {
+        kind: AssetKind::IpxeIsoAa64Sb,
+        file_name: "ipxe-arm64-sb.iso",
+        sha256: "8ae8d7d9822f9431e32a66691306030534f78c6b4522b6444544c31cf7e65526",
+        size: 4_194_304,
+        sources: &[
+            "https://github.com/ipxe/ipxe/releases/download/v2.0.0/ipxe-arm64-sb.iso",
         ],
     },
     // ---- ARM64: GRUB2 do DISTRO KY (OD-135) ----

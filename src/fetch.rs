@@ -47,8 +47,14 @@ pub const OFFICIAL_HOSTS: &[&str] = &[
     // GNU mirror chính thức (ftp.gnu.org + mirror chuẩn).
     "ftp.gnu.org",
     "ftpmirror.gnu.org",
+    // GitHub Releases của dự án iPXE — nơi **DUY NHẤT** có `.iso` cho **arm64**
+    // (`OD-137`). `boot.ipxe.org` chỉ có bản build nightly, **không** có `.iso`
+    // arm64 ⇒ kết luận vội từ một trang đã làm hụt một tài nguyên có thật.
+    // Đây là tài khoản tổ chức chính thức của dự án (`ipxe/ipxe`), và đường dẫn
+    // release ghim đúng version (`v2.0.0`) + hash, nên không phải mirror lạ.
+    "github.com",
     // Ubuntu ports — **nguồn distro chính thức** cho **arm64** (owner chốt
-    // : GRUB2 ARM64 ký sẵn chỉ distro lớn phát hành, dự án GRUB2 không).
+    // `OD-135`: GRUB2 ARM64 ký sẵn chỉ distro lớn phát hành, dự án GRUB2 không).
     "ports.ubuntu.com",
 ];
 
