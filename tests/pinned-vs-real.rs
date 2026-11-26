@@ -36,8 +36,12 @@ fn real_path(kind: AssetKind) -> Option<PathBuf> {
         AssetKind::IpxeBinary => "ipxe_x86_64-sb/ipxe.efi",
         AssetKind::IpxeShimAa64 => "ipxe_arm64-sb/shimaa64.efi",
         AssetKind::IpxeBinaryAa64 => "ipxe_arm64-sb/ipxe.efi",
-        // GRUB2 lay tu goi distro, khong nam trong Tools/Bootloaders.
-        AssetKind::GrubShim | AssetKind::GrubCore => return None,
+        // GRUB2 lay tu goi distro / goi phat hanh chinh thuc, khong nam trong
+        // Tools/Bootloaders (OD-132: tai tu gitlab.freedesktop.org).
+        AssetKind::GrubShim
+        | AssetKind::GrubCore
+        | AssetKind::GrubWindowsZip
+        | AssetKind::GrubLinuxTarXz => return None,
     };
     Some(base.join(rel))
 }

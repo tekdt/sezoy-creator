@@ -49,6 +49,16 @@ pub enum AssetKind {
     /// Shim + binary cho **aarch64** (bộ riêng, không dùng chung với x86_64).
     IpxeShimAa64,
     IpxeBinaryAa64,
+    /// **Bộ GRUB2 chính thức cho Windows** (`grub-2.16-for-windows.zip`).
+    ///
+    /// Đây là **bộ công cụ**, không phải một binary: trong zip có
+    /// `grub-mkimage.exe` + cây module `i386-pc`/`i386-efi`/`x86_64-efi`.
+    /// Creator dùng `grub-mkimage` để **sinh** `core.img` (BIOS) và
+    /// `grubx64.efi` (UEFI) — không tự build GRUB2 (`OD-107` D3).
+    GrubWindowsZip,
+    /// **Nguồn GRUB2 chính thức cho Linux** (`grub-2.16.tar.xz`) — môi trường
+    /// Linux tự build bằng toolchain của distro (`OD-107` D3, "đa môi trường").
+    GrubLinuxTarXz,
 }
 
 /// Một asset đã **ghim** hash. Không có biến thể "chưa biết hash".
@@ -76,6 +86,12 @@ pub const PINNED: &[PinnedAsset] = &[
         file_name: "ipxe-shim.efi",
         sha256: "83ad71c7d4f2cf328b75b653d09bf3bea5f29bee2e67ca058f37d83c07133885",
         size: 1_038_920,
+        // KHONG khai nguon tai: ban nay la iPXE do SEZOY **tu build** (co
+        // script nhung), KHONG khop file upstream. Do lai (`OD-132`):
+        // local `ipxe-shim.efi` = 1 038 920 B / `83ad71c7...`, con
+        // `boot.ipxe.org/shimx64.efi` = 1 048 424 B / `5eecca27...` — HAI FILE
+        // KHAC NHAU. Gan nguon upstream vao day la **noi doi ve nguon** (hash
+        // se khong bao gio khop) => giu dong goi san.
         sources: &[],
     },
     PinnedAsset {
@@ -83,6 +99,8 @@ pub const PINNED: &[PinnedAsset] = &[
         file_name: "ipxe.efi",
         sha256: "6558e37887516b246d6a97122e8d18bedfe4197b7ba7f67bf1bf102a16678d33",
         size: 397_160,
+        // Nhu tren: local `ipxe.efi` = 397 160 B / `6558e378...`, upstream
+        // `x86_64-efi-sb/ipxe.efi` = 468 864 B / `8eb9eb76...`.
         sources: &[],
     },
     PinnedAsset {
@@ -114,6 +132,29 @@ pub const PINNED: &[PinnedAsset] = &[
         sha256: "",
         size: 0,
         sources: &[],
+    },
+    // ---- BO CONG CU GRUB2 CHINH THUC (OD-132) ----
+    // Ghim hash cua GOI phat hanh, khong phai tung file ben trong: goi la thu
+    // du an GRUB2 cong bo va ky (`.sig`). Hash doi chieu duoc voi
+    // gitlab.freedesktop.org. Day la "nguon chinh thuc" theo yeu cau owner.
+    PinnedAsset {
+        kind: AssetKind::GrubWindowsZip,
+        file_name: "grub-2.16-for-windows.zip",
+        sha256: "272f67a1af79e970011b420080e3a3f3093971333e74beb920396f4c163e4e96",
+        size: 16_650_543,
+        sources: &[
+            "https://gitlab.freedesktop.org/api/v4/projects/26558/packages/generic/source-assets/grub-2.16/grub-2.16-for-windows.zip",
+        ],
+    },
+    PinnedAsset {
+        kind: AssetKind::GrubLinuxTarXz,
+        file_name: "grub-2.16.tar.xz",
+        sha256: "f0db0104927df0b9a48bc41b735c702936190d17eb2d73d3018fa77474a0cabe",
+        size: 7_938_512,
+        sources: &[
+            "https://gitlab.freedesktop.org/api/v4/projects/26558/packages/generic/source-assets/grub-2.16/grub-2.16.tar.xz",
+            "https://ftp.gnu.org/gnu/grub/grub-2.16.tar.xz",
+        ],
     },
 ];
 

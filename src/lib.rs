@@ -17,6 +17,7 @@ pub mod assets;
 pub mod bootplan;
 pub mod device;
 pub mod executor;
+pub mod fetch;
 pub mod grubcfg;
 pub mod ipxeauth;
 pub mod media;

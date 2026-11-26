@@ -247,6 +247,15 @@ where
             }
             AssetKind::IpxeShim | AssetKind::IpxeShimAa64 => ipxe_shim_dest(spec.target.arch),
             AssetKind::IpxeBinary | AssetKind::IpxeBinaryAa64 => "/EFI/BOOT/IPXE.EFI".to_string(),
+            // Bo CONG CU GRUB2 (OD-132): day la nguon de SINH `core.img`/
+            // `grubx64.efi`, KHONG phai file dat len media. Noi nao sinh thi
+            // goi truc tiep `fetch::ensure` + `grub-mkimage`, khong qua
+            // `media::layout` (asset o day la asset **dat len media**).
+            AssetKind::GrubWindowsZip | AssetKind::GrubLinuxTarXz => {
+                return Err(MediaError::Media(format!(
+                    "{kind:?} la BO CONG CU, khong phai file media — dung `fetch::ensure`"
+                )))
+            }
         };
         put(&mut files, &mut names, dest, bytes);
     }
