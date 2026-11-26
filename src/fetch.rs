@@ -47,6 +47,9 @@ pub const OFFICIAL_HOSTS: &[&str] = &[
     // GNU mirror chính thức (ftp.gnu.org + mirror chuẩn).
     "ftp.gnu.org",
     "ftpmirror.gnu.org",
+    // Ubuntu ports — **nguồn distro chính thức** cho **arm64** (owner chốt
+    // : GRUB2 ARM64 ký sẵn chỉ distro lớn phát hành, dự án GRUB2 không).
+    "ports.ubuntu.com",
 ];
 
 /// Lý do **từ chối tải**. Không có biến thể nào "vẫn tải".
@@ -265,6 +268,23 @@ mod tests {
             "https://raw.githubusercontent.com/x/y",
             "https://random-mirror.net/grub.zip",
             "https://sourceforge.net/projects/x/download",
+        ] {
+            assert!(!is_official(bad), "phai tu choi: {bad}");
+        }
+    }
+
+    /// `OD-135`: host distro cho ARM64 phai nam trong allowlist, va host la
+    /// VAN bi tu choi — allowlist chi RONG RA co kiem soat, khong mo toang.
+    #[test]
+    fn ubuntu_ports_is_official_but_random_hosts_still_rejected() {
+        assert!(is_official(
+            "http://ports.ubuntu.com/ubuntu-ports/pool/main/g/grub2-signed/x.deb"
+        ));
+        // Van tu choi: mirror la, kể cả mirror "giong" Ubuntu.
+        for bad in [
+            "http://mirror.example.com/ubuntu/x.deb",
+            "http://ports.ubuntu.com.evil.net/x.deb",
+            "https://launchpad.net/x.deb",
         ] {
             assert!(!is_official(bad), "phai tu choi: {bad}");
         }

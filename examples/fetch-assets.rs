@@ -33,6 +33,8 @@ fn main() {
         "grub-win" => AssetKind::GrubWindowsZip,
         "grub-linux" => AssetKind::GrubLinuxTarXz,
         "ipxe-sb" => AssetKind::IpxeBinary,
+        "grub-arm64-signed" => AssetKind::GrubArm64SignedEfi,
+        "grub-arm64-modules" => AssetKind::GrubArm64Modules,
         other => {
             eprintln!("khong biet asset `{other}`");
             std::process::exit(2);

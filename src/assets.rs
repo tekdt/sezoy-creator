@@ -59,6 +59,24 @@ pub enum AssetKind {
     /// **Nguồn GRUB2 chính thức cho Linux** (`grub-2.16.tar.xz`) — môi trường
     /// Linux tự build bằng toolchain của distro (`OD-107` D3, "đa môi trường").
     GrubLinuxTarXz,
+    /// **GRUB2 arm64 do distro KÝ** (`grubaa64.efi.signed` trong
+    /// `grub-efi-arm64-signed`, nguồn Ubuntu ports).
+    ///
+    /// Vì sao **không** sinh bằng `grub-mkimage`: bộ công cụ chính thức của
+    /// dự án GRUB2 **không có `arm64-efi`** (`OD-134`), và quan trọng hơn —
+    /// bản sinh ra **không được ký** ⇒ SB BẬT không dùng được. Tổ chức GRUB2
+    /// **không phát hành build ARM64 ký sẵn**; chỉ **distro lớn** (Ubuntu/Debian)
+    /// ký được vì họ có thoả thuận với Microsoft. ⇒ **nguồn chính thức hợp lệ**
+    /// cho arm64 là gói của distro đó (owner chốt `OD-135`).
+    GrubArm64SignedEfi,
+    /// **Cây module `arm64-efi`** của **đúng phiên bản** với binary ký ở trên
+    /// (`grub-efi-arm64-bin`).
+    ///
+    /// ⚠️ **PHẢI khớp phiên bản** với `GrubArm64SignedEfi`: binary ký của
+    /// Canonical là 2.14-2ubuntu1, dùng module bản khác ⇒ `normal.mod` không
+    /// nạp được ⇒ GRUB2 rơi vào prompt `grub>` (đúng loại lỗi đã gặp ở `OD-121`).
+    /// Vì vậy hai mục này **ghim trong CÙNG một lần cập nhật**.
+    GrubArm64Modules,
 }
 
 /// Một asset đã **ghim** hash. Không có biến thể "chưa biết hash".
@@ -106,6 +124,9 @@ pub const PINNED: &[PinnedAsset] = &[
     PinnedAsset {
         kind: AssetKind::IpxeShimAa64,
         file_name: "shimaa64.efi",
+        // Do lai tu nguon CHINH THUC (`OD-135`): `boot.ipxe.org/shimaa64.efi`
+        // = 1 059 696 B / `31c6d8ef...`. Ban local cu (1 050 192 B / `8c13ca90`)
+        // la ban SEZOY tu build ⇒ KHAC file ⇒ khong ghim nguon upstream.
         sha256: "8c13ca9078279c4012dc26dbd095bbebd54553db88af0b67a76b1641cf7b1a87",
         size: 1_050_192,
         sources: &[],
@@ -144,6 +165,27 @@ pub const PINNED: &[PinnedAsset] = &[
         size: 16_650_543,
         sources: &[
             "https://gitlab.freedesktop.org/api/v4/projects/26558/packages/generic/source-assets/grub-2.16/grub-2.16-for-windows.zip",
+        ],
+    },
+    // ---- ARM64: GRUB2 do DISTRO KY (OD-135) ----
+    // Cap version: binary 1.215+2.14-2ubuntu1 <-> module 2.14-2ubuntu1.
+    // PHai cap nhat CUNG NHAU (xem ghi chu o AssetKind::GrubArm64Modules).
+    PinnedAsset {
+        kind: AssetKind::GrubArm64SignedEfi,
+        file_name: "grubaa64.efi.signed",
+        sha256: "67666b3c1b97865addb26b4f8fa4b8ca19a62c49466b3a72902f301578dd7bdd",
+        size: 1_446_684,
+        sources: &[
+            "http://ports.ubuntu.com/ubuntu-ports/pool/main/g/grub2-signed/grub-efi-arm64-signed_1.215+2.14-2ubuntu1_arm64.deb",
+        ],
+    },
+    PinnedAsset {
+        kind: AssetKind::GrubArm64Modules,
+        file_name: "grub-efi-arm64-bin_2.14-2ubuntu1_arm64.deb",
+        sha256: "532decc2dfd16f475cb5fbef0435c1c446cad822f519dcbc9f36b80f785e410d",
+        size: 830_964,
+        sources: &[
+            "http://ports.ubuntu.com/ubuntu-ports/pool/main/g/grub2-unsigned/grub-efi-arm64-bin_2.14-2ubuntu1_arm64.deb",
         ],
     },
     PinnedAsset {

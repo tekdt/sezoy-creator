@@ -251,9 +251,15 @@ where
             // `grubx64.efi`, KHONG phai file dat len media. Noi nao sinh thi
             // goi truc tiep `fetch::ensure` + `grub-mkimage`, khong qua
             // `media::layout` (asset o day la asset **dat len media**).
-            AssetKind::GrubWindowsZip | AssetKind::GrubLinuxTarXz => {
+            // Bo CONG CU / goi distro: nguon de SINH hoac de LAY file tu trong
+            // do, KHONG phai file dat len media. Noi dung that (`grubaa64.efi.signed`,
+            // cay module) duoc giai nen roi moi dat — o tang goi `fetch` + caller.
+            AssetKind::GrubWindowsZip
+            | AssetKind::GrubLinuxTarXz
+            | AssetKind::GrubArm64SignedEfi
+            | AssetKind::GrubArm64Modules => {
                 return Err(MediaError::Media(format!(
-                    "{kind:?} la BO CONG CU, khong phai file media — dung `fetch::ensure`"
+                    "{kind:?} la goi/bo cong cu, khong phai file media — dung `fetch::ensure`"
                 )))
             }
         };
