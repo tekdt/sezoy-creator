@@ -16,15 +16,12 @@
 pub mod assess;
 pub mod assets;
 pub mod bootplan;
+pub mod datafs;
 pub mod device;
-pub mod drivemount;
 pub mod devicebuf;
+pub mod drivemount;
+pub mod executor;
 pub mod exfat;
-pub mod sector;
-pub mod table;
-#[cfg(windows)]
-pub mod volumelock;
-pub mod wipe;pub mod executor;
 pub mod fetch;
 pub mod ghidja;
 pub mod grubcfg;
@@ -34,6 +31,12 @@ pub mod media;
 pub mod mkimage;
 pub mod mkmedia;
 pub mod mok;
+pub mod sector;
+pub mod table;
+#[cfg(windows)]
+pub mod volumelock;
+pub mod wipe;
+pub mod workflow;
 pub mod writer;
 
 /// The build variant the Creator targets (owner: da moi truong, bat buoc —
@@ -65,5 +68,6 @@ impl TargetArch {
         }
     }
 }
+
 
 

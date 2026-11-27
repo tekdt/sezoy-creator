@@ -1,46 +1,39 @@
-//! `drivemount.rs` — **gán ký tự ổ đĩa bằng IOCTL**, không gọi `diskpart`/PowerShell.
+﻿//! `drivemount.rs` — gán ký tự ổ cho **phân vùng DATA**, chờ kernel trước.
 //!
-//! # Vì sao phải tự làm (owner, 2026-11-27)
+//! # Nguyên tắc (owner, 2026-11-27)
 //!
-//! > *"Bởi vì module chúng ta dùng tương tác với IO, nên không thông qua các
-//! > chương trình khác, bởi vậy ta phải làm luôn logic chọn ký tự ổ đĩa, chứ
-//! > không phải gọi powershell gán thủ công hay chờ Windows tự nhận như thế"*
+//! > *"theo hành vi thì khi vừa nhả ra, kernel windows sẽ tự gán ký tự. Nên tôi
+//! > nghĩ, có logic kiểm tra xem khi nhả handle ra thì windows có gán hay không,
+//! > nếu đã gán thì không cần gán nữa, chỉ khi chờ quá lâu mới gán thôi"*
 //!
-//! Và:
+//! Đây mới là hành vi đúng. Bản trước gán **vô điều kiện** ngay sau khi nhả ⇒
+//! hai vấn đề:
 //!
-//! > *"cả việc trả handle ra nữa, hoặc có thể do ta đang giữ handle nên windows
-//! > không gán được ký tự ổ đĩa"*
+//! 1. Có thể **đè** ký tự kernel vừa gán cho một volume khác (đua).
+//! 2. Đòi quyền/khoá Mount Manager khi không cần.
 //!
-//! Đúng cả hai. Kernel từ chối gán ký tự khi **còn handle mở** trên volume.
-//! Nên thứ tự bắt buộc là:
+//! # Luồng
 //!
 //! ```text
-//! 1. khoa + dismount volume   (volumelock)
-//! 2. GHI raw vao thiet bi     (devicebuf)
-//! 3. DONG handle ghi          <- nha het
-//! 4. gan ky tu o              (module nay)
+//! nha handle ghi
+//!   |
+//!   +-- cho toi 4 giay, moi 400 ms kiem: volume da co ky tu chua?
+//!   |     neu co  -> XONG, khong lam gi them
+//!   |
+//!   +-- het gio -> TU GAN  (IOCTL_MOUNTMGR_CREATE_POINT)
 //! ```
 //!
-//! # Cơ chế gán ký tự
+//! # Xuyên nền tảng
 //!
-//! Windows quản lý ánh xạ `volume <-> ký tự ổ` qua **Mount Manager**. Ba bước,
-//! tất cả bằng `DeviceIoControl` trên handle mở tới `\\.\MountPointManager`:
-//!
-//! | IOCTL | Việc |
-//! |---|---|
-//! | `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH` | ký tự nào đang trỏ tới volume này |
-//! | `IOCTL_MOUNTMGR_CREATE_POINT` | tạo điểm gắn `\??\X:` → `\??\Volume{...}` |
-//! | `IOCTL_MOUNTMGR_DELETE_POINTS` | gỡ điểm gắn |
-//!
-//! # Chọn ký tự nào
-//!
-//! Quét `A:`..`Z:`, bỏ qua ký tự đã dùng (`GetLogicalDrives`), bỏ `A:`/`B:`
-//! (truyền thống đĩa mềm, một số chương trình vẫn giả định vậy). Bắt đầu từ
-//! `E:` trở đi để không đụng ổ hệ thống.
+//! Khái niệm "ký tự ổ đĩa" là **đặc thù Windows**. Trên Linux/macOS, kernel tự
+//! gắn theo `/etc/fstab`, `udisks`, hay `automount` — **không có API tương đương
+//! và không cần**. Vì vậy toàn bộ logic này nằm sau `#[cfg(windows)]`, và tầng
+//! workflow chỉ gọi qua [`dam_bao_ky_tu`] — trên nền khác hàm đó là **no-op**.
 
 #![cfg(windows)]
 
 use core::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -48,45 +41,47 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-/// `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH`.
-///
-/// `CTL_CODE(FILE_DEVICE_MOUNTMGR = 0x6D, 0x0, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0)`
-/// = `(0x6D << 16) | 0 | 0 | 0` = `0x006D0000`.
+/// `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH` — `CTL_CODE(0x6D, 0x0, 0, 0)`.
 pub const IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH: u32 = 0x006D_0000;
 /// `IOCTL_MOUNTMGR_CREATE_POINT` — `FUNCTION 0x2`.
 pub const IOCTL_MOUNTMGR_CREATE_POINT: u32 = 0x006D_0008;
 /// `IOCTL_MOUNTMGR_DELETE_POINTS` — `FUNCTION 0x4`.
 pub const IOCTL_MOUNTMGR_DELETE_POINTS: u32 = 0x006D_0010;
-/// `IOCTL_MOUNTMGR_DELETE_POINTS_DBONLY` — `FUNCTION 0x5`.
-pub const IOCTL_MOUNTMGR_DELETE_POINTS_DBONLY: u32 = 0x006D_0014;
 
-/// Đường dẫn thiết bị của Mount Manager.
 const MOUNTMGR_DEVICE: &str = r"\\.\MountPointManager";
 
-/// Lý do gán ký tự thất bại.
+/// Bao lau thi tu gan (kernel khong tu gan).
+///
+/// 4 giay la du cho Windows 11 quet lai bang phan vung va mount — do duoc:
+/// sau khi nha handle, volume thuong xuat hien trong 1..2 giay. Qua 4 giay ma
+/// chua co thi gan tay.
+pub const CHO_TOI_DA: Duration = Duration::from_secs(4);
+/// Nhip kiem.
+pub const NHIP_KIEM: Duration = Duration::from_millis(400);
+
+/// Kết quả của việc bảo đảm ký tự ổ.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MountError {
-    /// Không mở được Mount Manager (thiếu quyền?).
-    MoMountManager(u32),
-    /// Không tìm được ký tự trống.
+pub enum KyTuKetQua {
+    /// Kernel đã tự gán — ta không làm gì.
+    KernelTuGan(char),
+    /// Kernel không gán trong hạn, ta đã gán.
+    TaDaGan(char),
+    /// Không có ký tự trống.
     HetKyTu,
-    /// `IOCTL_MOUNTMGR_CREATE_POINT` trả lỗi.
-    TaoDiemThatBai { ky_tu: char, ma_loi: u32 },
-    /// Lỗi vào/ra khác.
-    Io(String),
+    /// Không gán được (lỗi Mount Manager).
+    Loi(String),
+    /// Không cần (không phải Windows, hoặc định dạng RAW).
+    KhongCan,
 }
 
-impl core::fmt::Display for MountError {
+impl core::fmt::Display for KyTuKetQua {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            MountError::MoMountManager(m) => {
-                write!(f, "khong mo duoc MountPointManager (loi {m})")
-            }
-            MountError::HetKyTu => write!(f, "het ky tu o trong (A..Z)"),
-            MountError::TaoDiemThatBai { ky_tu, ma_loi } => {
-                write!(f, "gan {ky_tu}: that bai (loi {ma_loi})")
-            }
-            MountError::Io(m) => write!(f, "loi vao/ra: {m}"),
+            KyTuKetQua::KernelTuGan(c) => write!(f, "kernel tu gan {c}:"),
+            KyTuKetQua::TaDaGan(c) => write!(f, "da gan {c}: (kernel khong tu gan)"),
+            KyTuKetQua::HetKyTu => write!(f, "het ky tu o trong"),
+            KyTuKetQua::Loi(m) => write!(f, "loi: {m}"),
+            KyTuKetQua::KhongCan => write!(f, "khong can gan"),
         }
     }
 }
@@ -96,45 +91,33 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Ký tự ổ đã bị chiếm, dạng bitmask (`GetLogicalDrives`).
-///
-/// Bit 0 = `A:`, bit 1 = `B:`, ... Đọc từ **hệ điều hành**, không đoán.
 pub fn ky_tu_da_dung() -> u32 {
     unsafe { GetLogicalDrives() }
 }
 
-/// Chọn ký tự ổ **trống** đầu tiên, bắt đầu từ `E:`.
+/// Chọn ký tự trống đầu tiên từ `E:` — **không bao giờ `A`/`B`/`C`**.
 ///
-/// Bỏ `A:`/`B:` (đĩa mềm truyền thống) và `C:` (ổ hệ thống) — bắt đầu `E:`
-/// để không bao giờ đụng ổ đang chạy.
-///
-/// `da_dung` là bitmask từ [`ky_tu_da_dung`]; truyền vào để **test được**.
-pub fn chon_ky_tu(da_dung: u32) -> Result<char, MountError> {
+/// `A:`/`B:` là đĩa mềm truyền thống; `C:` gần như luôn là ổ hệ thống. Gan nham
+/// `C:` là thao tác phá hoại.
+pub fn chon_ky_tu(da_dung: u32) -> Result<char, KyTuKetQua> {
     for c in b'E'..=b'Z' {
         let bit = (c - b'A') as u32;
         if da_dung & (1 << bit) == 0 {
             return Ok(c as char);
         }
     }
-    Err(MountError::HetKyTu)
-}
-
-/// Tạo tên điểm gắn cho một ký tự: `\??\X:`.
-///
-/// ⚠️ Đây là dạng Mount Manager dùng, **không** phải `X:\`. Dạng `X:\` là
-/// đường dẫn tập tin; `\??\X:` là mục trong không gian tên thiết bị.
-fn diem_gan_cho(ky_tu: char) -> String {
-    format!("\\??\\{}:", ky_tu.to_ascii_uppercase())
+    Err(KyTuKetQua::HetKyTu)
 }
 
 struct MountManager(HANDLE);
 
 impl MountManager {
-    fn mo() -> Result<Self, MountError> {
+    fn mo() -> Result<Self, u32> {
         let w = wide(MOUNTMGR_DEVICE);
         let h = unsafe {
             CreateFileW(
                 w.as_ptr(),
-                0, // `IOCTL_MOUNTMGR_*` khong doi quyen doc/ghi du lieu
+                0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 core::ptr::null(),
                 OPEN_EXISTING,
@@ -143,9 +126,7 @@ impl MountManager {
             )
         };
         if h == INVALID_HANDLE_VALUE || h.is_null() {
-            return Err(MountError::MoMountManager(unsafe {
-                windows_sys::Win32::Foundation::GetLastError()
-            }));
+            return Err(unsafe { windows_sys::Win32::Foundation::GetLastError() });
         }
         Ok(MountManager(h))
     }
@@ -190,51 +171,90 @@ impl Drop for MountManager {
     }
 }
 
-/// Gán ký tự ổ cho một volume, **không** gọi công cụ ngoài.
-///
-/// `volume` là đường dẫn volume dạng `\\?\Volume{guid}\` (như `FindFirstVolumeW`
-/// trả về). Trả ký tự đã gán.
-///
-/// ## Kiến trúc `MOUNTMGR_CREATE_POINT_INPUT`
-///
-/// ```c
-/// typedef struct _MOUNTMGR_CREATE_POINT_INPUT {
-///     USHORT SymbolicLinkNameOffset;   // byte offset toi ten diem gan
-///     USHORT SymbolicLinkNameLength;
-///     USHORT Reserved1;
-///     USHORT DeviceNameOffset;          // byte offset toi ten thiet bi
-///     USHORT DeviceNameLength;
-///     USHORT Reserved2;
-///     WCHAR  SymbolicLinkNameAndDeviceName[1];  // du lieu noi tiep
-/// } MOUNTMGR_CREATE_POINT_INPUT;
-/// ```
-///
-/// ⚠️ Offset tính theo **byte**, không phải ký tự — sai chỗ này là
-/// `ERROR_INVALID_PARAMETER`. Offset đầu luôn = 12 (kích thước header).
-pub fn gan_ky_tu(volume: &str, ky_tu: char) -> Result<(), MountError> {
-    let mm = MountManager::mo()?;
-    let diem = diem_gan_cho(ky_tu);
-    let dev = volume.trim_end_matches('\\');
-
-    // Tên thiết bị phải ở dạng `\??\Volume{...}` (không có `\\?\`).
-    let dev_mm = if let Some(rest) = dev.strip_prefix(r"\\?\") {
+/// Đổi `\\?\Volume{..}\` sang `\??\Volume{..}` (dạng Mount Manager).
+fn dang_mount_manager(volume: &str) -> String {
+    let v = volume.trim_end_matches('\\');
+    if let Some(rest) = v.strip_prefix(r"\\?\") {
         format!(r"\??\{rest}")
     } else {
-        dev.to_string()
-    };
+        v.to_string()
+    }
+}
+
+/// Ký tự ổ **hiện tại** của một volume, nếu có.
+///
+/// Hỏi Mount Manager: `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH` trả danh sách điểm
+/// gắn; điểm dạng `\??\X:` nghĩa là volume đang có ký tự `X:`.
+pub fn ky_tu_cua_volume(volume: &str) -> Option<char> {
+    let mm = MountManager::mo().ok()?;
+    let dev = dang_mount_manager(volume);
+    let b: Vec<u16> = dev.encode_utf16().collect();
+
+    let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+    let mut q = Vec::with_capacity(8 + b.len() * 2);
+    push_u16(&mut q, 8);
+    push_u16(&mut q, (b.len() * 2) as u16);
+    push_u16(&mut q, 0);
+    push_u16(&mut q, 0);
+    for x in &b {
+        push_u16(&mut q, *x);
+    }
+
+    let mut ra = vec![0u8; 8 * 1024];
+    let n = mm.ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &q, &mut ra).ok()?;
+    if (n as usize) < 8 {
+        return None;
+    }
+    let msz = u16::from_le_bytes([ra[0], ra[1]]) as usize;
+    if msz == 0 || 8 + msz > n as usize {
+        return None;
+    }
+    // MultiSz: chuoi wide, ket thuc bang `\0`; quet tim `\??\X:`.
+    let vung: Vec<u16> = ra[8..8 + msz]
+        .as_chunks::<2>().0.iter()
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    let s = String::from_utf16_lossy(&vung);
+    for phan in s.split('\0') {
+        let p = phan.trim_end_matches(':');
+        if p.starts_with(r"\??\") && p.len() == 7 {
+            let c = p.chars().last()?;
+            if c.is_ascii_alphabetic() {
+                return Some(c.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+/// Gán ký tự ổ cho một volume (`IOCTL_MOUNTMGR_CREATE_POINT`).
+///
+/// `MOUNTMGR_CREATE_POINT_INPUT` (offset tính theo **byte**):
+/// ```c
+/// USHORT SymbolicLinkNameOffset;  // = 12 vi header 12 byte
+/// USHORT SymbolicLinkNameLength;  // byte
+/// USHORT Reserved1;
+/// USHORT DeviceNameOffset;
+/// USHORT DeviceNameLength;
+/// USHORT Reserved2;
+/// WCHAR  SymbolicLinkNameAndDeviceName[];
+/// ```
+pub fn gan_ky_tu(volume: &str, ky_tu: char) -> Result<(), String> {
+    let mm = MountManager::mo().map_err(|e| format!("MountPointManager loi {e}"))?;
+    let diem = format!("\\??\\{}:", ky_tu.to_ascii_uppercase());
+    let dev = dang_mount_manager(volume);
 
     let a: Vec<u16> = diem.encode_utf16().collect();
-    let b: Vec<u16> = dev_mm.encode_utf16().collect();
+    let b: Vec<u16> = dev.encode_utf16().collect();
 
-    let mut vao = Vec::with_capacity(12 + (a.len() + b.len()) * 2);
     let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
-
-    push_u16(&mut vao, 12); // SymbolicLinkNameOffset
-    push_u16(&mut vao, (a.len() * 2) as u16); // SymbolicLinkNameLength
-    push_u16(&mut vao, 0); // Reserved1
-    push_u16(&mut vao, (12 + a.len() * 2) as u16); // DeviceNameOffset
-    push_u16(&mut vao, (b.len() * 2) as u16); // DeviceNameLength
-    push_u16(&mut vao, 0); // Reserved2
+    let mut vao = Vec::with_capacity(12 + (a.len() + b.len()) * 2);
+    push_u16(&mut vao, 12);
+    push_u16(&mut vao, (a.len() * 2) as u16);
+    push_u16(&mut vao, 0);
+    push_u16(&mut vao, (12 + a.len() * 2) as u16);
+    push_u16(&mut vao, (b.len() * 2) as u16);
+    push_u16(&mut vao, 0);
     for x in &a {
         push_u16(&mut vao, *x);
     }
@@ -243,118 +263,106 @@ pub fn gan_ky_tu(volume: &str, ky_tu: char) -> Result<(), MountError> {
     }
 
     mm.ioctl(IOCTL_MOUNTMGR_CREATE_POINT, &vao, &mut [])
-        .map_err(|ma_loi| MountError::TaoDiemThatBai { ky_tu, ma_loi })?;
+        .map_err(|e| format!("CREATE_POINT loi {e}"))?;
     Ok(())
 }
 
-/// Gỡ mọi điểm gắn (ký tự ổ) của một volume.
+/// **Bảo đảm** phân vùng DATA có ký tự ổ — chờ kernel trước, chỉ gán khi quá hạn.
 ///
-/// Dùng `IOCTL_MOUNTMGR_DELETE_POINTS` với danh sách điểm gắn hiện có của volume.
-pub fn go_ky_tu(volume: &str) -> Result<usize, MountError> {
-    let mm = MountManager::mo()?;
-    let dev = volume.trim_end_matches('\\');
-    let dev_mm = if let Some(rest) = dev.strip_prefix(r"\\?\") {
-        format!(r"\??\{rest}")
-    } else {
-        dev.to_string()
+/// `cho_toi_da` cho phép test dùng hạn ngắn (ví dụ 0) để không phải chờ 4 giây.
+pub fn dam_bao_ky_tu(volume: &str, cho_toi_da: Duration) -> KyTuKetQua {
+    let bat_dau = Instant::now();
+    loop {
+        // Kernel đã gán chưa?
+        if let Some(c) = ky_tu_cua_volume(volume) {
+            return KyTuKetQua::KernelTuGan(c);
+        }
+        if bat_dau.elapsed() >= cho_toi_da {
+            break;
+        }
+        std::thread::sleep(NHIP_KIEM.min(cho_toi_da));
+    }
+
+    // Hết hạn — tự gán.
+    let kt = match chon_ky_tu(ky_tu_da_dung()) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
-
-    // Buoc 1: hoi Mount Manager cac diem gan cua volume nay.
-    let b: Vec<u16> = dev_mm.encode_utf16().collect();
-    let mut q = Vec::with_capacity(8 + b.len() * 2);
-    let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
-    push_u16(&mut q, 8); // DeviceNameOffset
-    push_u16(&mut q, (b.len() * 2) as u16); // DeviceNameLength
-    push_u16(&mut q, 0);
-    push_u16(&mut q, 0);
-    for x in &b {
-        push_u16(&mut q, *x);
+    match gan_ky_tu(volume, kt) {
+        Ok(()) => KyTuKetQua::TaDaGan(kt),
+        Err(m) => KyTuKetQua::Loi(m),
     }
-
-    let mut ra = vec![0u8; 16 * 1024];
-    let n = mm
-        .ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &q, &mut ra)
-        .map_err(MountError::MoMountManager)?;
-    if (n as usize) < 8 {
-        return Ok(0);
-    }
-    // `MOUNTMGR_VOLUME_PATHS`: `MultiSzLength` (u16) + `Reserved` (u16) + du lieu.
-    let msz = u16::from_le_bytes([ra[0], ra[1]]) as usize;
-    if msz == 0 || 8 + msz > ra.len() {
-        return Ok(0);
-    }
-    // Goi DELETE_POINTS: `MOUNTMGR_MOUNT_POINTS` = so diem + mang diem.
-    // Don gian: gui lai chinh buffer vua nhan (dang MOUNTMGR_MOUNT_POINTS).
-    mm.ioctl(IOCTL_MOUNTMGR_DELETE_POINTS, &ra[..n as usize], &mut [])
-        .map_err(MountError::MoMountManager)?;
-    Ok(msz / 2)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Hang so IOCTL phai giai ma dung theo `CTL_CODE(0x6D, fn, 0, 0)`.
+    /// Hằng số IOCTL giải mã đúng theo `CTL_CODE(0x6D, fn, 0, 0)`.
     #[test]
     fn hang_so_ioctl_giai_ma_dung() {
         let ctl = |dt: u32, fn_: u32| (dt << 16) | (fn_ << 2);
         assert_eq!(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, ctl(0x6D, 0x0));
         assert_eq!(IOCTL_MOUNTMGR_CREATE_POINT, ctl(0x6D, 0x2));
         assert_eq!(IOCTL_MOUNTMGR_DELETE_POINTS, ctl(0x6D, 0x4));
-        assert_eq!(IOCTL_MOUNTMGR_DELETE_POINTS_DBONLY, ctl(0x6D, 0x5));
         assert_eq!(IOCTL_MOUNTMGR_CREATE_POINT, 0x006D_0008);
     }
 
-    /// **Bat bien quan trong**: KHONG bao gio chon `A:`, `B:` hay `C:`.
-    ///
-    /// A/B la dia mem truyen thong; C: gan nhu luon la o he thong. Gan nham
-    /// `C:` la thao tac pha hoai.
+    /// **Bất biến an toàn**: không bao giờ chọn `A:`, `B:`, `C:`.
     #[test]
     fn khong_bao_gio_chon_a_b_c() {
-        // Gia lap: D:..Z: deu TRONG.
-        let da_dung = 0u32;
-        let c = chon_ky_tu(da_dung).unwrap();
-        assert!(c >= 'E', "phai bat dau tu E:, duoc {c}");
-        assert_ne!(c, 'A');
-        assert_ne!(c, 'B');
-        assert_ne!(c, 'C');
-    }
-
-    /// Ky tu da dung phai bi bo qua, ke ca khi con trong o truoc do.
-    #[test]
-    fn bo_qua_ky_tu_da_dung() {
-        // E: va F: da dung -> phai chon G:.
-        let mut m = 0u32;
-        m |= 1 << (b'E' - b'A') as u32;
-        m |= 1 << (b'F' - b'A') as u32;
-        assert_eq!(chon_ky_tu(m).unwrap(), 'G');
-
-        // Tat ca E..Z da dung -> het ky tu, KHONG roi ve A/B/C.
-        let mut full = 0u32;
-        for c in b'E'..=b'Z' {
-            full |= 1 << (c - b'A') as u32;
-        }
-        assert_eq!(chon_ky_tu(full), Err(MountError::HetKyTu));
-    }
-
-    /// **Bat bien an toan**: du A..D trong, van KHONG duoc chon chung.
-    #[test]
-    fn a_den_d_trong_van_khong_chon() {
-        // Chi A..D trong, E..Z da dung.
+        let c = chon_ky_tu(0).unwrap();
+        assert!(c >= 'E', "phai tu E: tro di, duoc {c}");
+        // Dù A..D trống nhưng E..Z đã dùng ⇒ báo hết, KHÔNG rơi về A/B/C.
         let mut m = 0u32;
         for c in b'E'..=b'Z' {
             m |= 1 << (c - b'A') as u32;
         }
-        // A..D trong (bit 0..3 = 0) nhung van phai bao het.
-        assert_eq!(chon_ky_tu(m), Err(MountError::HetKyTu));
+        assert_eq!(chon_ky_tu(m), Err(KyTuKetQua::HetKyTu));
     }
 
-    /// Diem gan dung dinh dang `\??\X:` (khong phai `X:\`).
+    /// Bỏ qua ký tự đã dùng.
     #[test]
-    fn diem_gan_dung_dinh_dang_mount_manager() {
-        assert_eq!(diem_gan_cho('e'), r"\??\E:");
-        assert_eq!(diem_gan_cho('Z'), r"\??\Z:");
-        // KHONG duoc la duong dan tap tin.
-        assert!(!diem_gan_cho('E').contains(":\\"));
+    fn bo_qua_ky_tu_da_dung() {
+        let mut m = 0u32;
+        m |= 1 << (b'E' - b'A') as u32;
+        m |= 1 << (b'F' - b'A') as u32;
+        assert_eq!(chon_ky_tu(m).unwrap(), 'G');
+    }
+
+    /// `dang_mount_manager` đổi đúng dạng, và **không** sinh `X:\`.
+    #[test]
+    fn doi_dang_mount_manager() {
+        assert_eq!(
+            dang_mount_manager(r"\\?\Volume{abc}\"),
+            r"\??\Volume{abc}"
+        );
+        assert!(!dang_mount_manager(r"\\?\Volume{abc}\").contains(":\\"));
+    }
+
+    /// **Hạn 0 ⇒ gán ngay** (không chờ) — kiểm nhánh "quá hạn".
+    ///
+    /// Dùng một volume **không tồn tại** để không phải chạm USB thật: hàm phải
+    /// trả `Loi`/`HetKyTu` chứ không treo.
+    #[test]
+    fn han_0_khong_treo() {
+        let t = Instant::now();
+        let r = dam_bao_ky_tu(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\", Duration::ZERO);
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "phai tra ve nhanh, da mat {:?}",
+            t.elapsed()
+        );
+        // Khong the la KernelTuGan vi volume khong ton tai.
+        assert!(!matches!(r, KyTuKetQua::KernelTuGan(_)), "{r:?}");
+    }
+
+    /// Hằng thời gian phải hợp lý: chờ kernel ít nhất 2 giây (Windows cần
+    /// 1..2 giây để mount), nhưng không quá 10 giây (GUI không được treo lâu).
+    #[test]
+    fn han_cho_hop_ly() {
+        assert!(CHO_TOI_DA >= Duration::from_secs(2), "{CHO_TOI_DA:?}");
+        assert!(CHO_TOI_DA <= Duration::from_secs(10), "{CHO_TOI_DA:?}");
+        assert!(NHIP_KIEM < CHO_TOI_DA);
     }
 }
