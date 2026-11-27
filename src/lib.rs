@@ -22,6 +22,7 @@ pub mod fetch;
 pub mod ghidja;
 pub mod grubcfg;
 pub mod ipxeauth;
+pub mod legacy;
 pub mod media;
 pub mod mkimage;
 pub mod mkmedia;

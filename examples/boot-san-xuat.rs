@@ -43,7 +43,9 @@ fn main() {
 }
 
 fn walk(dir: &Path, goc: &Path, ra: &mut Vec<(String, Vec<u8>)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -160,7 +162,10 @@ fn run() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    println!("   phan vung @ offset {} / {} byte", kq.offset_phan_vung, kq.phan_vung_bytes);
+    println!(
+        "   phan vung @ offset {} / {} byte",
+        kq.offset_phan_vung, kq.phan_vung_bytes
+    );
     println!("   {} file / {} byte", kq.so_file, kq.tong_byte);
     println!("   (KHONG goi `assign letter=`, KHONG mount)");
 
