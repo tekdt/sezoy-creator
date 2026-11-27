@@ -1,0 +1,390 @@
+//! `thiet-bi-dem` — bọc **thiết bị vật lý** bằng lớp nệm **theo kích thước sector
+//! của chính thiết bị đó**.
+//!
+//! # Vì sao bắt buộc
+//!
+//! Windows chỉ cho phép `WriteFile` trên `\\.\PhysicalDriveN` khi:
+//!
+//! * vị trí ghi **căn theo sector** của thiết bị, VÀ
+//! * **độ dài** ghi là **bội số của sector đó**.
+//!
+//! ⚠️ Sector **không cố định 512**: thiết bị 4Kn dùng 4096 (owner, 2026-11-27;
+//! ảnh `ventoy_4k.disk.img` khai `bytes_per_sector = 0x1000`). Vì vậy lớp nệm
+//! nhận [`SectorSize`] từ **tham số**, không dùng hằng số.
+//!
+//! Vi phạm ⇒ `ERROR_INVALID_PARAMETER` (`os error 87`). Đã đo thật: `fatfs` ghi
+//! từng bảng FAT, từng cụm 2048 B — đa số căn được, nhưng khi ghi **boot
+//! sector** hay **entry thư mục** thì không, và `write_all` của `std` chia nhỏ
+//! buffer tuỳ ý.
+//!
+//! # Cách xử lý
+//!
+//! Giữ một **bộ đệm 512 byte** đại diện cho sector đang sửa. Mọi lệnh `write`
+//! nhỏ đều vá vào bộ đệm; chỉ khi **rời sector** (hoặc `flush`) mới đẩy **nguyên
+//! một sector** xuống thiết bị. `read` cũng đọc nguyên sector rồi cắt.
+//!
+//! Nhờ vậy tầng trên (`fatfs`) thấy một thiết bị byte-oriented bình thường, còn
+//! thiết bị thật chỉ nhận IO **đúng sector**.
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+/// Kích thước sector của thiết bị đích.
+/// Lớp nệm mặc định dùng 512 khi người gọi không nói rõ — **chỉ để tương
+/// thích**; đường sản xuất phải truyền sector đọc từ thiết bị.
+pub const SECTOR_MAC_DINH: u64 = 512;
+
+pub struct ThietBiDem<D> {
+    dev: D,
+    /// Vị trí (byte) **tuyệt đối** mà lần đọc/ghi kế tiếp sẽ chạm.
+    pos: u64,
+    /// **Kích thước sector của chính thiết bị** (512 hoặc 4096).
+    ///
+    /// Không dùng hằng số: thiết bị 4Kn cần gom khối 4096, và ghi khối 512 lên
+    /// nó sẽ bị `ERROR_INVALID_PARAMETER`.
+    ss: crate::sector::SectorSize,
+    /// Nội dung sector chứa `pos`, đã đọc từ thiết bị.
+    buf: Vec<u8>,
+    /// Sector trong `buf` đang ứng với vị trí tuyệt đối nào.
+    buf_lba: u64,
+    /// `buf` có bẩn (cần đẩy xuống) không.
+    buf_ban: bool,
+    /// `buf` có dữ liệu hợp lệ chưa (đã đọc từ đĩa).
+    buf_hop_le: bool,
+    /// Tổng số byte của thiết bị (để chặn ghi ngoài phạm vi).
+    len: u64,
+}
+
+impl<D: Read + Write + Seek> ThietBiDem<D> {
+    /// Boc thiet bi voi **sector lay tu thiet bi**.
+    ///
+    /// `ss` bat buoc: 512 va 4096 deu co that, va gom sai khoi se lam moi lenh
+    /// ghi bi tu choi.
+    pub fn moi(dev: D, len: u64, ss: crate::sector::SectorSize) -> Self {
+        ThietBiDem {
+            dev,
+            pos: 0,
+            ss,
+            buf: vec![0u8; ss.bytes() as usize],
+            buf_lba: u64::MAX,
+            buf_ban: false,
+            buf_hop_le: false,
+            len,
+        }
+    }
+
+    /// Tương thích: mặc định 512. **Đường sản xuất dùng [`Self::moi`]**.
+    pub fn new(dev: D, len: u64) -> Self {
+        Self::moi(dev, len, crate::sector::SectorSize::S512)
+    }
+
+    /// Kích thước sector đang dùng.
+    pub fn sector(&self) -> crate::sector::SectorSize {
+        self.ss
+    }
+
+    fn ss_bytes(&self) -> u64 {
+        self.ss.bytes_u64()
+    }
+
+    /// Nạp sector chứa `pos` vào bộ đệm (đọc từ thiết bị nếu chưa có).
+    fn nap_sector(&mut self) -> io::Result<()> {
+        let ssb = self.ss_bytes();
+        let lba = self.pos / ssb;
+        if self.buf_hop_le && self.buf_lba == lba {
+            return Ok(());
+        }
+        self.day_sector()?;
+        self.dev.seek(SeekFrom::Start(lba * ssb))?;
+        let mut tmp = vec![0u8; ssb as usize];
+        let mut da = 0usize;
+        while da < tmp.len() {
+            match self.dev.read(&mut tmp[da..]) {
+                Ok(0) => break,
+                Ok(n) => da += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.buf = tmp;
+        self.buf_lba = lba;
+        self.buf_hop_le = true;
+        self.buf_ban = false;
+        Ok(())
+    }
+
+    /// Đẩy sector bẩn xuống — **một lần ghi đúng `sector` byte**.
+    fn day_sector(&mut self) -> io::Result<()> {
+        if !self.buf_ban || !self.buf_hop_le {
+            return Ok(());
+        }
+        let ssb = self.ss_bytes();
+        self.dev.seek(SeekFrom::Start(self.buf_lba * ssb))?;
+        let mut ghi = 0usize;
+        while ghi < self.buf.len() {
+            let n = self.dev.write(&self.buf[ghi..])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "thiet bi ghi 0 byte",
+                ));
+            }
+            ghi += n;
+        }
+        self.buf_ban = false;
+        Ok(())
+    }
+}
+
+impl<D: Read + Write + Seek> Read for ThietBiDem<D> {
+    fn read(&mut self, ra: &mut [u8]) -> io::Result<usize> {
+        if ra.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let ssb = self.ss_bytes();
+        let can = ra.len().min((self.len - self.pos) as usize);
+        let mut da = 0usize;
+        while da < can {
+            self.nap_sector()?;
+            let trong = (self.pos % ssb) as usize;
+            let lay = (ssb as usize - trong).min(can - da);
+            ra[da..da + lay].copy_from_slice(&self.buf[trong..trong + lay]);
+            da += lay;
+            self.pos += lay as u64;
+        }
+        Ok(da)
+    }
+}
+
+impl<D: Read + Write + Seek> Write for ThietBiDem<D> {
+    fn write(&mut self, tu: &[u8]) -> io::Result<usize> {
+        if tu.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "ghi vuot cuoi thiet bi",
+            ));
+        }
+        let ssb = self.ss_bytes();
+        let can = tu.len().min((self.len - self.pos) as usize);
+        let mut da = 0usize;
+        while da < can {
+            self.nap_sector()?;
+            let trong = (self.pos % ssb) as usize;
+            let dat = (ssb as usize - trong).min(can - da);
+            self.buf[trong..trong + dat].copy_from_slice(&tu[da..da + dat]);
+            self.buf_ban = true;
+            da += dat;
+            self.pos += dat as u64;
+            if self.pos.is_multiple_of(ssb) {
+                self.day_sector()?;
+            }
+        }
+        Ok(da)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.day_sector()?;
+        self.dev.flush()
+    }
+}
+
+impl<D: Read + Write + Seek> Seek for ThietBiDem<D> {
+    fn seek(&mut self, vi: SeekFrom) -> io::Result<u64> {
+        let moi = match vi {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(n) => self.len as i64 + n,
+            SeekFrom::Current(n) => self.pos as i64 + n,
+        };
+        if moi < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek am"));
+        }
+        self.pos = moi as u64;
+        Ok(self.pos)
+    }
+}
+
+impl<D> ThietBiDem<D> {
+    pub fn vao_trong(self) -> D {
+        self.dev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Ghi các đoạn NHỎ KHÔNG căn sector vẫn phải cho ra byte đúng.
+    ///
+    /// Đây là bất biến trung tâm: `fatfs` ghi kiểu này. Trên thiết bị vật lý
+    /// không nệm sẽ là `os error 87`.
+    #[test]
+    fn small_unaligned_writes_land_correctly() {
+        let goc = Cursor::new(vec![0u8; 4096]);
+        let mut t = ThietBiDem::new(goc, 4096);
+        t.seek(SeekFrom::Start(100)).unwrap();
+        t.write_all(b"ABC").unwrap(); // 100..103, khong can sector
+        t.seek(SeekFrom::Start(511)).unwrap();
+        t.write_all(b"X").unwrap(); // vuot ranh gioi sector
+        t.seek(SeekFrom::Start(512)).unwrap();
+        t.write_all(b"Y").unwrap();
+        t.flush().unwrap();
+
+        let b = t.vao_trong().into_inner();
+        assert_eq!(&b[100..103], b"ABC");
+        assert_eq!(b[511], b'X');
+        assert_eq!(b[512], b'Y');
+    }
+
+    /// Doc lai phai thay dung du lieu da ghi, ke ca khi ghi tung byte.
+    #[test]
+    fn reads_back_after_byte_writes() {
+        let goc = Cursor::new(vec![0u8; 2048]);
+        let mut t = ThietBiDem::new(goc, 2048);
+        for i in 0..700u64 {
+            t.seek(SeekFrom::Start(i)).unwrap();
+            t.write_all(&[i as u8]).unwrap();
+        }
+        t.flush().unwrap();
+        for i in 0..700u64 {
+            t.seek(SeekFrom::Start(i)).unwrap();
+            let mut b = [0u8; 1];
+            t.read_exact(&mut b).unwrap();
+            assert_eq!(b[0], i as u8, "byte thu {i}");
+        }
+    }
+
+    /// **Bất biến với thiết bị**: mọi lần `WriteFile` xuống thiết bị thật phải
+    /// là **đúng 512 byte** và **căn sector**.
+    ///
+    /// Dùng một thiết bị giả GHI LẠI các lời gọi để kiểm — đây là cách chứng
+    /// minh mà không cần USB.
+    #[test]
+    fn every_device_write_is_one_aligned_sector() {
+        struct GhiLai {
+            inner: Cursor<Vec<u8>>,
+            vi_tri: Vec<u64>,
+            do_dai: Vec<usize>,
+        }
+        impl Read for GhiLai {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(b)
+            }
+        }
+        impl Seek for GhiLai {
+            fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(p)
+            }
+        }
+        impl Write for GhiLai {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.vi_tri.push(self.inner.position());
+                self.do_dai.push(b.len());
+                self.inner.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let g = GhiLai {
+            inner: Cursor::new(vec![0u8; 8192]),
+            vi_tri: Vec::new(),
+            do_dai: Vec::new(),
+        };
+        let mut t = ThietBiDem::new(g, 8192);
+        // Ghi kieu fatfs: nhieu doan nho, lech nhau.
+        for (vi, n) in [(0u64, 3usize), (10, 90), (200, 500), (700, 7), (1000, 1500)] {
+            t.seek(SeekFrom::Start(vi)).unwrap();
+            t.write_all(&vec![0xAAu8; n]).unwrap();
+        }
+        t.flush().unwrap();
+
+        let g = t.vao_trong();
+        assert!(!g.vi_tri.is_empty(), "phai co it nhat mot lan ghi xuong thiet bi");
+        for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.do_dai.iter()).enumerate() {
+            assert!(vt.is_multiple_of(SECTOR_MAC_DINH), "lan ghi {i} tai {vt} KHONG can sector");
+            assert_eq!(
+                dd as u64, SECTOR_MAC_DINH,
+                "lan ghi {i} dai {dd} byte, phai dung {SECTOR_MAC_DINH}"
+            );
+        }
+    }
+
+    /// Seek am bi tu choi.
+    #[test]
+    fn negative_seek_is_refused() {
+        let goc = Cursor::new(vec![0u8; 1024]);
+        let mut t = ThietBiDem::new(goc, 1024);
+        assert!(t.seek(SeekFrom::Current(-1)).is_err());
+        t.seek(SeekFrom::Start(0)).unwrap();
+        t.seek(SeekFrom::Current(-1)).unwrap_or(0);
+        assert!(t.seek(SeekFrom::Start(0)).is_ok());
+    }
+
+    /// Khong doc/ghi vuot `len`.
+    #[test]
+    fn never_reads_or_writes_past_len() {
+        let goc = Cursor::new(vec![0u8; 4096]);
+        let mut t = ThietBiDem::new(goc, 1024);
+        t.seek(SeekFrom::Start(1020)).unwrap();
+        let mut b = [0u8; 100];
+        let n = t.read(&mut b).unwrap();
+        assert_eq!(n, 4, "chi doc duoc 4 byte con lai");
+    }
+
+    /// **Bất biến 4Kn**: trên thiết bị sector 4096, mọi lần ghi xuống thiết bị
+    /// phải là **đúng 4096 và căn 4096** — KHÔNG phải 512.
+    ///
+    /// Đây là lý do owner nêu: *"mỗi thiết bị có một kiểu sector khác nhau"*.
+    /// Nếu lớp nệm vẫn gom 512, thiết bị 4Kn trả `ERROR_INVALID_PARAMETER`.
+    #[test]
+    fn tren_thiet_bi_4kn_ghi_dung_4096_va_can_4096() {
+        struct GhiLai {
+            inner: Cursor<Vec<u8>>,
+            vi_tri: Vec<u64>,
+            do_dai: Vec<usize>,
+        }
+        impl Read for GhiLai {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(b)
+            }
+        }
+        impl Seek for GhiLai {
+            fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(p)
+            }
+        }
+        impl Write for GhiLai {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.vi_tri.push(self.inner.position());
+                self.do_dai.push(b.len());
+                self.inner.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let g = GhiLai {
+            inner: Cursor::new(vec![0u8; 64 * 1024]),
+            vi_tri: Vec::new(),
+            do_dai: Vec::new(),
+        };
+        let mut t = ThietBiDem::moi(g, 64 * 1024, crate::sector::SectorSize::S4096);
+        for (vi, n) in [(0u64, 3usize), (100, 90), (4000, 1000), (9000, 5000)] {
+            t.seek(SeekFrom::Start(vi)).unwrap();
+            t.write_all(&vec![0xBBu8; n]).unwrap();
+        }
+        t.flush().unwrap();
+
+        let g = t.vao_trong();
+        assert!(!g.vi_tri.is_empty(), "phai co ghi xuong thiet bi");
+        for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.do_dai.iter()).enumerate() {
+            assert!(vt.is_multiple_of(4096), "lan ghi {i} tai {vt} KHONG can 4096");
+            assert_eq!(dd, 4096, "lan ghi {i} dai {dd} byte, phai dung 4096");
+        }
+    }
+}

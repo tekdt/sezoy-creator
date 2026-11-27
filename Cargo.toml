@@ -18,6 +18,19 @@ serde_json = "1"
 gptman = "3"
 fatfs = "0.3"
 
+[target.'cfg(windows)'.dependencies]
+# **Thu vien CHINH THUC cua Microsoft** (repo `microsoft/windows-rs`, MIT OR
+# Apache-2.0). Dung cho IOCTL cap thap: khoa/dismount volume, gan ky tu o.
+# KHONG dung `diskpart`/PowerShell: (a) phu thuoc NGON NGU khi doc stdout;
+# (b) `diskpart automount` GHI REGISTRY, anh huong toan may.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
+
 [dev-dependencies]
 hex = "0.4"
 
