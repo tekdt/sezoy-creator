@@ -27,7 +27,6 @@ struct Bpb {
     bps: u64,
     spc: u64,
     res: u64,
-    nfat: u64,
     fatsz: u64,
     /// Byte bắt đầu vùng dữ liệu (cluster 2).
     data_start: u64,
@@ -79,7 +78,6 @@ fn doc_bpb<D: Read + Seek>(v: &mut D) -> Result<Option<Bpb>, String> {
         bps,
         spc,
         res,
-        nfat,
         fatsz: fatsz32,
         data_start: (res + nfat * fatsz32) * bps,
         so_cluster,

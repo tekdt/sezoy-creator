@@ -89,6 +89,7 @@ fn main() {
         nhan_data: "SEZOY_DATA",
         tep_boot: &tep,
         can_ky_tu: false,
+        thiet_bi_de_gan_ky_tu: None,
     };
     let mut td = sezoy_creator::workflow::KhongTheoDoi;
     match sezoy_creator::mediapipe::tao_media(&mut t, &y, &mut td) {

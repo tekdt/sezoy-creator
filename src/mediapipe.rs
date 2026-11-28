@@ -47,7 +47,7 @@ use crate::datafs::{self, DataFs};
 use crate::ghidja::{VungPhanVung, PHAN_VUNG_BOOT_BYTES};
 use crate::sector::SectorSize;
 use crate::table::{self, MbrEntry, TableKind};
-use crate::workflow::{self, Chay, GiaiDoan, TheoDoi, WorkflowError};
+use crate::workflow::{Chay, GiaiDoan, TheoDoi, WorkflowError};
 
 /// Kích thước sector của USB mass storage — chuẩn phổ biến nhất.
 ///
@@ -73,6 +73,11 @@ pub struct YeuCauMedia<'a> {
     pub tep_boot: &'a [(String, Vec<u8>)],
     /// `true` ⇒ bước cuối bảo đảm DATA có ký tự ổ (chỉ Windows).
     pub can_ky_tu: bool,
+    /// Đường dẫn thiết bị **đã đóng handle**, dùng để dò volume ở bước cuối.
+    ///
+    /// `None` (mặc định về mặt logic) ⇒ bỏ qua bước gán ký tự. Phải là `None`
+    /// khi handle còn mở, vì Windows chưa cập nhật bảng phân vùng (`OD-151`).
+    pub thiet_bi_de_gan_ky_tu: Option<&'a str>,
 }
 
 /// Kết quả một lần ghi — đủ để kiểm mà không phải mở lại thiết bị.
@@ -91,6 +96,8 @@ pub struct KetQuaMedia {
     pub byte_boot: u64,
     /// Định dạng đã áp cho DATA.
     pub dinh_dang_data: DataFs,
+    /// Ghi chú bước gán ký tự ổ (rỗng nếu bỏ qua).
+    pub bao_ky_tu: String,
 }
 
 /// **Tạo media hoàn chỉnh** trên thiết bị: bảng phân vùng + ESP + DATA.
@@ -208,11 +215,18 @@ where
         })?;
     chay.xong_giai_doan()?;
 
-    // ---------- 10. Ký tự ổ (chỉ Windows, chờ kernel trước) ----------
+    // ---------- 10. Ký tự ổ (chỉ Windows; chờ kernel trước) ----------
+    //
+    // ⚠️ **Handle phải đóng trước bước này** (`OD-151`): khi handle còn mở,
+    // Windows **chưa cập nhật bảng phân vùng** nên `volume_tren_dia` trả
+    // **0 volume**. Vì vậy tầng gọi truyền `thiet_bi` ĐÃ ĐÓNG bằng `None`;
+    // ta chỉ dò khi có đường dẫn và bước này thật sự cần ký tự.
     chay.vao(GiaiDoan::GanKyTu)?;
+    let mut bao_ky_tu = String::new();
     if yeu_cau.can_ky_tu {
-        // `volume` để trống: tầng gọi biết volume nào; ở đây không đoán.
-        let _ = workflow::bao_dam_ky_tu("");
+        if let Some(dd) = yeu_cau.thiet_bi_de_gan_ky_tu {
+            bao_ky_tu = gan_ky_tu_cho_data(dd, yeu_cau.dinh_dang_data == DataFs::Raw);
+        }
     }
     chay.xong_giai_doan()?;
 
@@ -226,7 +240,74 @@ where
         so_file,
         byte_boot,
         dinh_dang_data: yeu_cau.dinh_dang_data,
+        bao_ky_tu,
     })
+}
+
+/// Gán ký tự cho **phân vùng DATA**, gỡ ký tự của ESP.
+///
+/// ## Quy tắc (owner, `OD-151`)
+///
+/// * ESP **không** được có ký tự — firmware đọc nó, người dùng không cần thấy.
+/// * DATA **được** có ký tự, nhưng **chờ kernel tự gán trước**; chỉ tự gán khi
+///   quá hạn.
+///
+/// ## Không có API đọc nhãn volume trong Rust thuần
+///
+/// Cách phân biệt ESP và DATA: **thứ tự trong `volume_tren_dia`** phản ánh thứ
+/// tự phân vùng trên đĩa (ESP là phân vùng #1, DATA là #2). Dùng thứ tự thay vì
+/// gọi `Get-Volume` của PowerShell — đúng yêu cầu "không gọi chương trình
+/// ngoài" (`OD-147`).
+#[cfg(windows)]
+fn gan_ky_tu_cho_data(thiet_bi: &str, data_raw: bool) -> String {
+    use crate::drivemount;
+    use crate::volumelock;
+
+    // `PhysicalDriveN` → số đĩa.
+    let so = match thiet_bi.rsplit("PhysicalDrive").next() {
+        Some(s) => match s.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => return format!("khong doc duoc so dia tu {thiet_bi}"),
+        },
+        None => return format!("duong dan khong phai PhysicalDrive: {thiet_bi}"),
+    };
+
+    let vols = match volumelock::volume_tren_dia(so) {
+        Ok(v) => v,
+        Err(e) => return format!("liet ke volume: {e}"),
+    };
+    if vols.is_empty() {
+        return "kernel chua cap nhat bang phan vung (0 volume)".into();
+    }
+
+    let mut ghi_chu = Vec::new();
+    for (i, v) in vols.iter().enumerate() {
+        let la_esp = i == 0 && vols.len() > 1;
+        if la_esp {
+            // ESP: gỡ mọi ký tự đã bị kernel gán.
+            if let Some(kt) = drivemount::ky_tu_cua_volume(v) {
+                match drivemount::go_ky_tu(v) {
+                    Ok(n) => ghi_chu.push(format!("ESP: go {kt}: ({n} diem)")),
+                    Err(e) => ghi_chu.push(format!("ESP: go {kt}: that bai ({e})")),
+                }
+            }
+            continue;
+        }
+        // DATA: chờ kernel trước, chỉ gán khi quá hạn.
+        let kq = drivemount::dam_bao_ky_tu(v, drivemount::CHO_TOI_DA);
+        ghi_chu.push(format!(
+            "DATA{}: {kq}",
+            if data_raw { " (RAW, chua dinh dang)" } else { "" }
+        ));
+    }
+    ghi_chu.join("; ")
+}
+
+#[cfg(not(windows))]
+fn gan_ky_tu_cho_data(_thiet_bi: &str, _data_raw: bool) -> String {
+    // Linux/macOS: kernel tu gan theo `/etc/fstab`/`udisks`; khong co API
+    // tuong duong va khong can.
+    "khong can tren nen nay".into()
 }
 
 /// Kiểm yêu cầu **trước khi chạm một byte nào**.
@@ -604,6 +685,7 @@ mod tests {
             nhan_data: "SEZOY_DATA",
             tep_boot: tep,
             can_ky_tu: false,
+            thiet_bi_de_gan_ky_tu: None,
         }
     }
 
