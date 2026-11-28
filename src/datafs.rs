@@ -87,7 +87,28 @@ impl DataFs {
         }
     }
 
-    /// Định dạng này **có ghi được trên nền tảng đang build** không?
+    /// Định dạng này **có ghi được byte trên nền tảng đang build** không?
+    ///
+    /// ⚠️ Phân biệt với [`Self::kha_dung_tren_nen`]: đây là câu hỏi **kỹ thuật**
+    /// (module định dạng đã cài và sinh đúng byte chưa), còn kia là câu hỏi
+    /// **chính sách** cho GUI.
+    ///
+    /// Bộ định dạng là **ghi byte thuần**, không phụ thuộc kernel — cùng một
+    /// `dinh_dang()` sinh ra cùng một ảnh NTFS/HFS+/ext4 trên Windows, Linux hay
+    /// macOS. Nên "ghi được" chỉ còn phụ thuộc module đã cài hay chưa.
+    pub fn co_the_ghi(&self) -> (bool, &'static str) {
+        match self {
+            DataFs::Fat32 => (true, "fatfs"),
+            DataFs::Exfat => (true, "module exfat"),
+            DataFs::Ext4 => (true, "module ext4fs"),
+            DataFs::Ntfs => (true, "module ntfs"),
+            DataFs::HfsPlus => (true, "module hfsplus"),
+            DataFs::Apfs => (false, "chua co module apfs"),
+            DataFs::Raw => (true, "khong dinh dang"),
+        }
+    }
+
+    /// Định dạng này **có ích** trên nền tảng đang build không? — dùng cho GUI.
     ///
     /// Trả `(duoc, ly_do)`. Lý do là chuỗi để GUI hiển thị trực tiếp.
     pub fn kha_dung_tren_nen(&self) -> (bool, &'static str) {
@@ -198,7 +219,7 @@ pub fn dinh_dang<D: Write + Seek + std::io::Read>(
     fs: DataFs,
     nhan: &str,
 ) -> Result<(), DataFsError> {
-    let (duoc, ly_do) = fs.kha_dung_tren_nen();
+    let (duoc, ly_do) = fs.co_the_ghi();
     if !duoc {
         return Err(DataFsError::KhongHoToNen {
             ma: fs.ma(),
@@ -218,9 +239,13 @@ pub fn dinh_dang<D: Write + Seek + std::io::Read>(
                 .map(|_| ())
                 .map_err(|e| DataFsError::DinhDang(e.to_string()))
         }
-        DataFs::Ntfs => Err(DataFsError::ChuaCaiDat("ntfs")),
+        DataFs::Ntfs => crate::ntfs::dinh_dang(f, offset, bytes, nhan, 0x5345_5A4F_0000_0001, 0)
+            .map(|_| ())
+            .map_err(|e| DataFsError::DinhDang(e.to_string())),
         DataFs::Apfs => Err(DataFsError::ChuaCaiDat("apfs")),
-        DataFs::HfsPlus => Err(DataFsError::ChuaCaiDat("hfs+")),
+        DataFs::HfsPlus => crate::hfsplus::dinh_dang(f, offset, bytes, nhan, 0)
+            .map(|_| ())
+            .map_err(|e| DataFsError::DinhDang(e.to_string())),
     }
 }
 
