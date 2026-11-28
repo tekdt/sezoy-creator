@@ -1,4 +1,4 @@
-﻿//! `ntfs.rs` — định dạng **NTFS** tối thiểu nhưng hợp lệ, theo đặc tả libyal.
+//! `ntfs.rs` — định dạng **NTFS** tối thiểu nhưng hợp lệ, theo đặc tả libyal.
 //!
 //! # Nguồn (chính thức)
 //!
@@ -204,14 +204,13 @@ pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
     }
     let mft_record_bytes = 1024u32;
     // `$MFT` chua SO_MFT_ENTRY entry; 1 cum chua du neu cluster >= 1024.
-    let mft_clusters = ((SO_MFT_ENTRY * mft_record_bytes as u64)
-        .div_ceil(cluster_bytes as u64))
-    .max(1);
+    let mft_clusters =
+        ((SO_MFT_ENTRY * mft_record_bytes as u64).div_ceil(cluster_bytes as u64)).max(1);
     let mft_lcn = 4u64;
     // `$MFTMirr` o giua volume: mau mkntfs dat o **nua so cluster huu hieu**
-// (mau: total_clusters=51199 ⇒ mftmirr_lcn=25599). Dung `total_clusters - 1`
-// cung cho 25599 tren mau (51199/2 = 25599) — lay truc tiep tu
-// `total_sectors / sectors_per_cluster` cho dung ca hai.
+    // (mau: total_clusters=51199 ⇒ mftmirr_lcn=25599). Dung `total_clusters - 1`
+    // cung cho 25599 tren mau (51199/2 = 25599) — lay truc tiep tu
+    // `total_sectors / sectors_per_cluster` cho dung ca hai.
     let mftmirr_lcn = (total_sectors / (cluster_bytes / sector_bytes) as u64) / 2;
     if mft_lcn + mft_clusters >= total_clusters || mftmirr_lcn + mft_clusters >= total_clusters {
         return Err(NtfsError::QuaNho {
@@ -340,7 +339,7 @@ pub fn dung_mft_header(
     h[0..4].copy_from_slice(MFT_SIGNATURE);
     w16(&mut h, 4, 48); // usa_offset
     w16(&mut h, 6, 3); // usa_count
-    // 0x08 lsn = 0
+                       // 0x08 lsn = 0
     w16(&mut h, 16, sequence);
     w16(&mut h, 18, 1); // hard links
     w16(&mut h, 20, 56); // attribute offset (48 header + 8 USA)
@@ -425,7 +424,7 @@ pub fn dung_attr_resident_flags(
     w32(&mut a, 16, du_lieu.len() as u32);
     w16(&mut a, 16 + 4, data_off as u16);
     a[16 + 6] = 0; // indexed
-    // Ten @24, du lieu @24+ten.
+                   // Ten @24, du lieu @24+ten.
     if let Some(n) = name_utf16 {
         for (k, c) in n.iter().enumerate() {
             w16(&mut a, name_off + k * 2, *c);
@@ -1064,14 +1063,7 @@ pub fn dinh_dang<D: Write + Seek>(
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
-                    du_lieu: fn_data(
-                        p_root,
-                        filetime,
-                        512 * cs,
-                        512 * cs,
-                        a_archive,
-                        "$LogFile",
-                    ),
+                    du_lieu: fn_data(p_root, filetime, 512 * cs, 512 * cs, a_archive, "$LogFile"),
                     id: 2,
                     ten: None,
                 },
@@ -1158,10 +1150,7 @@ pub fn dinh_dang<D: Write + Seek>(
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
-                    runs: vec![(
-                        BANG_ATTRDEF.len().div_ceil(cs as usize) as u64,
-                        c_attrdef,
-                    )],
+                    runs: vec![(BANG_ATTRDEF.len().div_ceil(cs as usize) as u64, c_attrdef)],
                     data_size: BANG_ATTRDEF.len() as u64,
                     id: 1,
                     ten: None,
@@ -1225,14 +1214,7 @@ pub fn dinh_dang<D: Write + Seek>(
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
-                    du_lieu: fn_data(
-                        tham_chieu_file(5, 5),
-                        filetime,
-                        0,
-                        0,
-                        a_dir,
-                        ".",
-                    ),
+                    du_lieu: fn_data(tham_chieu_file(5, 5), filetime, 0, 0, a_dir, "."),
                     id: 1,
                     ten: None,
                 },
@@ -1446,10 +1428,7 @@ pub fn dinh_dang<D: Write + Seek>(
                 // `Corrupt resident attribute 0x80 in MFT record 10`.
                 Attr::NonRes {
                     loai: attr::DATA,
-                    runs: vec![(
-                        BANG_UPCASE.len().div_ceil(cs as usize) as u64,
-                        c_upcase,
-                    )],
+                    runs: vec![(BANG_UPCASE.len().div_ceil(cs as usize) as u64, c_upcase)],
                     data_size: BANG_UPCASE.len() as u64,
                     id: 1,
                     ten: None,
@@ -1513,9 +1492,19 @@ pub fn dinh_dang<D: Write + Seek>(
         ghi(f, bc.mftmirr_lcn * cs + n as u64 * rec as u64, &entries[n])?;
     }
 
-    // Backup boot sector @ sector cuoi volume.
-    let backup = dung_backup_boot(&vh, bc.total_clusters * (cs / 512));
-    ghi(f, (bc.total_clusters * cs) - 512, &backup)?;
+    // Backup boot sector @ **sector cuoi cua PHAN VUNG**.
+    //
+    // ⚠️ BUG DA SUA (do duoc tren anh GPT qua `mediapipe`): truoc day toi ghi o
+    // `total_clusters * cs - 512`. Cong thuc do chi dung khi `bytes` chia het
+    // cho `cluster_bytes`. Phan vung thuc te KHONG chia het (200 277 504 B /
+    // 4096 = 48 895.875) ⇒ backup roi som hon sector cuoi **3584 byte**
+    // ⇒ `ntfsfix`: `Checking the alternate boot sector... BAD`.
+    //
+    // Dac ta: header phu o **sector cuoi cung cua volume**. Vi vay phai la
+    // `bytes - sector_bytes`, khong qua `total_clusters`.
+    let backup_off = bytes - 512;
+    let backup = dung_backup_boot(&vh, bytes / 512);
+    ghi(f, backup_off, &backup)?;
 
     f.flush().map_err(|e| NtfsError::Io(e.to_string()))?;
     Ok(bc)
@@ -1823,8 +1812,16 @@ mod tests {
         assert_eq!(v[16], 0, "num FATs");
         assert_eq!(u16::from_le_bytes([v[17], v[18]]), 0, "root entries");
         assert_eq!(u16::from_le_bytes([v[22], v[23]]), 0, "sect/FAT");
-        assert_eq!(u32::from_le_bytes([v[32], v[33], v[34], v[35]]), 0, "total32");
-        assert_eq!(u32::from_le_bytes([v[80], v[81], v[82], v[83]]), 0, "checksum");
+        assert_eq!(
+            u32::from_le_bytes([v[32], v[33], v[34], v[35]]),
+            0,
+            "total32"
+        );
+        assert_eq!(
+            u32::from_le_bytes([v[80], v[81], v[82], v[83]]),
+            0,
+            "checksum"
+        );
         // Hang so khac.
         assert_eq!(v[21], 0xF8, "media descriptor");
         assert_eq!(v[36], 0x80, "drive number");
@@ -1841,7 +1838,10 @@ mod tests {
             u64::from_le_bytes(v[40..48].try_into().unwrap()),
             bc.total_sectors
         );
-        assert_eq!(u64::from_le_bytes(v[48..56].try_into().unwrap()), bc.mft_lcn);
+        assert_eq!(
+            u64::from_le_bytes(v[48..56].try_into().unwrap()),
+            bc.mft_lcn
+        );
         assert_eq!(
             u64::from_le_bytes(v[56..64].try_into().unwrap()),
             bc.mftmirr_lcn
@@ -1909,9 +1909,3 @@ mod tests {
         );
     }
 }
-
-
-
-
-
-

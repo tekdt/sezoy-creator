@@ -1,4 +1,4 @@
-﻿//! `sezoy_creator` — Bootstrap Creator (lib).
+//! `sezoy_creator` — Bootstrap Creator (lib).
 //!
 //! Repo: `github.com/tekdt/sezoy-creator` (private). Thu tu owner chot:
 //! **kien truc → module core + test → SaaS → GUI** (`OD-107`/`OD-108`).
@@ -25,15 +25,16 @@ pub mod exfat;
 pub mod ext4fs;
 pub mod fetch;
 pub mod ghidja;
-pub mod hfsplus;
 pub mod grubcfg;
+pub mod hfsplus;
 pub mod ipxeauth;
 pub mod legacy;
 pub mod media;
+pub mod mediapipe;
 pub mod mkimage;
 pub mod mkmedia;
-pub mod ntfs;
 pub mod mok;
+pub mod ntfs;
 pub mod sector;
 pub mod table;
 #[cfg(windows)]
@@ -71,7 +72,3 @@ impl TargetArch {
         }
     }
 }
-
-
-
-

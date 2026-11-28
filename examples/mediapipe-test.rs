@@ -1,0 +1,119 @@
+//! `mediapipe-test` — chay `tao_media` ra FILE ANH de kiem bang cong cu ngoai.
+use std::io::{Seek, SeekFrom};
+
+struct Tep {
+    f: std::fs::File,
+    len: u64,
+    pos: u64,
+}
+impl std::io::Read for Tep {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Read, Seek};
+        self.f.seek(SeekFrom::Start(self.pos))?;
+        let n = self.f.read(b)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+impl std::io::Write for Tep {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        use std::io::{Seek, Write};
+        self.f.seek(SeekFrom::Start(self.pos))?;
+        let n = self.f.write(b)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
+}
+impl Seek for Tep {
+    fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+        let n = match p {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(n) => self.len as i64 + n,
+            SeekFrom::Current(n) => self.pos as i64 + n,
+        };
+        if n < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "neg"));
+        }
+        self.pos = n as u64;
+        Ok(self.pos)
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let ra = a
+        .get(1)
+        .cloned()
+        .unwrap_or("D:/sezoy-lab/partres/out/pipe.img".into());
+    let mb: u64 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(256);
+    let gpt = a.iter().any(|x| x == "--gpt");
+    let fs = a
+        .iter()
+        .position(|x| x == "--fs")
+        .and_then(|i| a.get(i + 1))
+        .cloned()
+        .unwrap_or("ntfs".into());
+    let dinh_dang = sezoy_creator::datafs::DataFs::tu_chuoi(&fs).expect("fs");
+
+    let bytes = mb * 1024 * 1024;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&ra)
+        .unwrap();
+    f.set_len(bytes).unwrap();
+    let mut t = Tep {
+        f,
+        len: bytes,
+        pos: 0,
+    };
+
+    let tep = vec![(
+        "boot/grub/grub.cfg".to_string(),
+        b"set default=0\n".to_vec(),
+    )];
+    let y = sezoy_creator::mediapipe::YeuCauMedia {
+        thiet_bi: &ra,
+        tong_byte: bytes,
+        bang: if gpt {
+            sezoy_creator::table::TableKind::Gpt
+        } else {
+            sezoy_creator::table::TableKind::Mbr
+        },
+        dinh_dang_data: dinh_dang,
+        nhan_data: "SEZOY_DATA",
+        tep_boot: &tep,
+        can_ky_tu: false,
+    };
+    let mut td = sezoy_creator::workflow::KhongTheoDoi;
+    match sezoy_creator::mediapipe::tao_media(&mut t, &y, &mut td) {
+        Ok(kq) => {
+            println!(
+                "PASS {} ({mb} MB, {:?}, {})",
+                ra, kq.bang, kq.dinh_dang_data
+            );
+            println!(
+                "   ESP  @ {:>10} .. {:>10}  ({} B)",
+                kq.esp_offset,
+                kq.esp_offset + kq.esp_bytes,
+                kq.esp_bytes
+            );
+            println!(
+                "   DATA @ {:>10} .. {:>10}  ({} B)",
+                kq.data_offset,
+                kq.data_offset + kq.data_bytes,
+                kq.data_bytes
+            );
+            println!("   {} file / {} byte vao ESP", kq.so_file, kq.byte_boot);
+        }
+        Err(e) => {
+            println!("FAIL: {e:?}");
+            std::process::exit(1);
+        }
+    }
+}

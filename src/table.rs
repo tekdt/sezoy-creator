@@ -191,7 +191,11 @@ pub fn lba_sang_chs(lba: u64) -> (u8, u8, u8) {
     }
     let head = (lba / SECTORS) % HEADS;
     let sector = (lba % SECTORS) + 1;
-    (head as u8, (sector as u8) | (((cyl >> 8) as u8) << 6), (cyl & 0xFF) as u8)
+    (
+        head as u8,
+        (sector as u8) | (((cyl >> 8) as u8) << 6),
+        (cyl & 0xFF) as u8,
+    )
 }
 
 /// Dựng 512 byte **MBR** với tối đa 4 entry.
@@ -212,6 +216,120 @@ pub fn dung_mbr(entries: &[MbrEntry]) -> Result<Vec<u8>, String> {
     m[510] = 0x55;
     m[511] = 0xAA;
     Ok(m)
+}
+
+/// **GPT** — dựng header và bảng entry **không cần biết độ dài thiết bị**.
+///
+/// # Vì sao tự dựng thay vì `gptman`
+///
+/// `gptman::GPT::new_from` gọi `seek(SeekFrom::End(0))` để suy `last_usable_lba`;
+/// Windows **từ chối** lời gọi đó trên `\\.\PhysicalDriveN` (`os error 1`, đo ở
+/// `OD-151`), và `write_into` ghi header dự phòng qua `seek` ở cuối đĩa — cũng
+/// hỏng với thiết bị vật lý. Người gọi đã biết độ dài thiết bị nên không cần dò.
+///
+/// # CRC32
+///
+/// GPT quy định `crc32_checksum` của header và `partition_entry_array_crc32`
+/// của bảng entry. Firmware **kiểm hai giá trị này**; sai thì đĩa bị coi là
+/// không có bảng phân vùng.
+pub mod gpt {
+    /// GUID loại "EFI System Partition" theo **thứ tự byte trên đĩa**.
+    ///
+    /// Chuỗi đọc cho người là `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`; chuẩn GPT
+    /// đổi **3 trường đầu sang little-endian**, nên mảng trên đĩa khác chuỗi.
+    pub const ESP_TYPE: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
+        0x3B,
+    ];
+    /// GUID loại "Microsoft Basic Data" (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
+    pub const BASIC_DATA_TYPE: [u8; 16] = [
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,
+        0xC7,
+    ];
+
+    /// CRC32 (IEEE 802.3, đa thức `0xEDB88320`) — GPT dùng đúng biến thể này.
+    pub fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    /// Ghi một entry 128 byte vào bảng.
+    ///
+    /// `ten` là tên phân vùng UTF-16LE, tối đa **36 ký tự** (72 byte).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dung_entry_vao(
+        bang: &mut [u8],
+        vi: usize,
+        loai: [u8; 16],
+        duy_nhat: [u8; 16],
+        lba_dau: u64,
+        lba_cuoi: u64,
+        ten: &str,
+    ) {
+        let o = vi * 128;
+        bang[o..o + 16].copy_from_slice(&loai);
+        bang[o + 16..o + 32].copy_from_slice(&duy_nhat);
+        bang[o + 32..o + 40].copy_from_slice(&lba_dau.to_le_bytes());
+        bang[o + 40..o + 48].copy_from_slice(&lba_cuoi.to_le_bytes());
+        // attribute_bits @48 = 0
+        let u: Vec<u16> = ten.encode_utf16().take(36).collect();
+        for (k, c) in u.iter().enumerate() {
+            bang[o + 56 + k * 2..o + 58 + k * 2].copy_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    /// Dựng header GPT 92 byte (đã tính CRC).
+    ///
+    /// `lba_dau_dung` / `lba_cuoi_dung` là khoảng **dùng được** cho phân vùng;
+    /// phải trừ 2 sector đầu (header + bảng) và 33 sector cuối (bảng + header
+    /// dự phòng).
+    pub fn dung_header(
+        lba_chinh: u64,
+        lba_du_phong: u64,
+        lba_bang: u64,
+        so_entry: u32,
+        lba_dau_dung: u64,
+        lba_cuoi_dung: u64,
+    ) -> Vec<u8> {
+        let mut h = vec![0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
+        h[12..16].copy_from_slice(&92u32.to_le_bytes()); // header_size
+        h[16..20].copy_from_slice(&0u32.to_le_bytes()); // crc (tinh sau)
+        h[24..32].copy_from_slice(&lba_chinh.to_le_bytes());
+        h[32..40].copy_from_slice(&lba_du_phong.to_le_bytes());
+        h[40..48].copy_from_slice(&lba_dau_dung.to_le_bytes());
+        h[48..56].copy_from_slice(&lba_cuoi_dung.to_le_bytes());
+        // disk_guid @56 — caller co the ghi de; mac dinh co dinh, duy nhat.
+        h[56..72].copy_from_slice(&[
+            0x53, 0x45, 0x5A, 0x4F, 0x59, 0x00, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01,
+        ]);
+        h[72..80].copy_from_slice(&lba_bang.to_le_bytes());
+        h[80..84].copy_from_slice(&so_entry.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes()); // size_of_partition_entry
+                                                          // partition_entry_array_crc32 @88 — caller ghi sau khi có bảng.
+        h
+    }
+
+    /// Đặt CRC cho header — gọi **sau** khi đã có bảng entry.
+    pub fn dat_crc_header(h: &mut [u8], bang: &[u8]) {
+        let crc_bang = crc32(bang);
+        h[88..92].copy_from_slice(&crc_bang.to_le_bytes());
+        h[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -299,7 +417,11 @@ mod tests {
         assert_eq!(m[446], 0x80, "boot flag");
         assert_eq!(m[446 + 4], mbr_type::ESP, "loai ESP");
         assert_eq!(&m[446 + 8..446 + 12], &2048u32.to_le_bytes(), "LBA");
-        assert_eq!(&m[446 + 12..446 + 16], &131072u32.to_le_bytes(), "so sector");
+        assert_eq!(
+            &m[446 + 12..446 + 16],
+            &131072u32.to_le_bytes(),
+            "so sector"
+        );
         assert_eq!(m[510], 0x55);
         assert_eq!(m[511], 0xAA);
         // Entry 2..4 phai la 0.
