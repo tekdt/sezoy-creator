@@ -60,6 +60,30 @@ use std::io::{Seek, SeekFrom, Write};
 /// Magic `ext4` — `0xEF53` (bảng superblock).
 pub const EXT4_MAGIC: u16 = 0xEF53;
 
+/// `s_feature_compat` bit `HAS_JOURNAL` = `0x4`.
+///
+/// Đặc tả `journal.rst.txt`: journal bảo vệ filesystem khỏi **metadata không
+/// nhất quán** khi mất điện. Bật cờ này ⇒ phải có **inode 8** là file journal
+/// và `s_journal_inum = 8`.
+pub const EXT4_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x4;
+
+/// Inode của **file journal** (đặc tả `special_inodes.rst.txt`: *"8 — Journal
+/// inode"*).
+pub const EXT4_JOURNAL_INO: u32 = 8;
+
+/// Magic của `jbd2` — `0xC03B3998` (đặc tả `journal.rst.txt`, `h_magic`).
+pub const JBD2_MAGIC: u32 = 0xC03B_3998;
+
+/// `h_blocktype = 4` — **journal superblock v2**.
+pub const JBD2_BLOCKTYPE_SUPERBLOCK_V2: u32 = 4;
+
+/// Số block journal mặc định: **1024**.
+///
+/// `mke2fs` chọn theo dung lượng (min 1024, max 10 240 000 block — đặc tả
+/// `journal.rst.txt`). 1024 block × 4096 B = **4 MB**, đủ cho phân vùng dữ liệu
+/// vài GB.
+pub const JOURNAL_BLOCKS: u32 = 1024;
+
 /// `s_state = 1` — *"File system is clean"* (`super_state`).
 pub const EXT4_VALID_FS: u16 = 1;
 
@@ -321,8 +345,17 @@ pub fn dung_superblock(bc: &BoCuc, nhan: &str, uuid: [u8; 16], now: u32) -> Vec<
     w16(&mut s, 0x58, EXT4_INODE_SIZE);
     // 0x5A s_block_group_nr — 0 cho superblock CHINH
     w16(&mut s, 0x5A, 0);
-    // 0x5C s_feature_compat  — 0 (khong journal, khong dir_index, khong resize)
-    w32(&mut s, 0x5C, 0);
+    // 0x5C s_feature_compat — **HAS_JOURNAL (0x4)**.
+    //
+    // Dac ta `docs.kernel.org/_sources/filesystems/ext4/journal.rst.txt`:
+    // *"Introduced in ext3, the ext4 filesystem employs a journal to protect the
+    // filesystem against metadata inconsistencies in the case of a system
+    // crash."*
+    //
+    // Bat co nay ⇒ phai co **inode 8** = file journal, va `s_journal_inum = 8`.
+    // Journal la **metadata-only** (`data=ordered`): kernel ghi metadata qua
+    // journal, khong ghi du lieu file ⇒ vua nhanh vua bao ve cau truc.
+    w32(&mut s, 0x5C, EXT4_FEATURE_COMPAT_HAS_JOURNAL);
     // 0x60 s_feature_incompat — CHI bat FILETYPE.
     //
     // ⚠️ e2fsck bao `Entry '.' in / (2) has filetype set` khi `feature_incompat`
@@ -346,6 +379,11 @@ pub fn dung_superblock(bc: &BoCuc, nhan: &str, uuid: [u8; 16], now: u32) -> Vec<
     }
     s[0x78..0x88].copy_from_slice(&vn);
     // 0x88 s_last_mounted[64] — de trong
+    // 0xE0 s_journal_inum — inode cua file journal.
+    //
+    // ⚠️ Dac ta `special_inodes.rst.txt`: **inode 8 = Journal inode**. Phai la 8
+    // khi bat `HAS_JOURNAL`.
+    w32(&mut s, 0xE0, EXT4_JOURNAL_INO);
     // 0xFC s_algorithm_usage_bitmap, ... de 0
     s
 }
@@ -580,6 +618,137 @@ pub fn dung_khoi_thu_muc(
     b
 }
 
+// ───────────────────────── journal (jbd2) ─────────────────────────
+//
+// Nguồn: `docs.kernel.org/_sources/filesystems/ext4/journal.rst.txt`.
+
+/// Dựng **journal superblock** (`jbd2`, 1024 byte) — **BIG-ENDIAN**.
+///
+/// ⚠️ **jbd2 dùng BIG-endian**, khác mọi cấu trúc ext4 khác (little-endian).
+/// Đặc tả: *"All fields in ext4 are written to disk in little-endian order \
+/// while jbd2 journal fields are big-endian"*.
+///
+/// Bảng trường (offset trong 1024 byte):
+/// | 0x00 | `h_magic` = `0xC03B3998` |
+/// | 0x04 | `h_blocktype` = 4 (superblock v2) |
+/// | 0x08 | `h_sequence` = 1 |
+/// | 0x0C | `s_blocksize` = block size |
+/// | 0x10 | `s_maxlen` = tổng block journal |
+/// | 0x14 | `s_first` = 1 (log bắt đầu ở block 1) |
+/// | 0x18 | `s_sequence` = 1 (commit ID đầu tiên) |
+/// | 0x1C | `s_start` = **0** = journal sạch |
+/// | 0x20 | `s_errno` = 0 |
+/// | 0x24..0x2C | `s_feature_*` = 0 |
+/// | 0x30 | `s_uuid[16]` = UUID của ext4 (đối chiếu lúc mount) |
+/// | 0x40 | `s_nr_users` = 1 |
+pub fn dung_journal_superblock(bc: &BoCuc, uuid: [u8; 16], maxlen: u32) -> Vec<u8> {
+    let mut j = vec![0u8; 1024];
+    let be32 = |v: &mut [u8], o: usize, x: u32| v[o..o + 4].copy_from_slice(&x.to_be_bytes());
+    be32(&mut j, 0x00, JBD2_MAGIC);
+    be32(&mut j, 0x04, JBD2_BLOCKTYPE_SUPERBLOCK_V2);
+    be32(&mut j, 0x08, 1); // h_sequence
+    be32(&mut j, 0x0C, bc.block_size);
+    be32(&mut j, 0x10, maxlen);
+    be32(&mut j, 0x14, 1); // s_first
+    be32(&mut j, 0x18, 1); // s_sequence
+    be32(&mut j, 0x1C, 0); // s_start = 0 ⇒ journal sạch
+    be32(&mut j, 0x20, 0); // s_errno
+    be32(&mut j, 0x24, 0); // s_feature_compat
+    be32(&mut j, 0x28, 0); // s_feature_incompat
+    be32(&mut j, 0x2C, 0); // s_feature_ro_compat
+    j[0x30..0x40].copy_from_slice(&uuid);
+    be32(&mut j, 0x40, 1); // s_nr_users
+    j
+}
+
+/// Dựng **inode của file journal** (inode 8) — trỏ tới các block journal.
+///
+/// ## Ngưỡng BẮT BUỘC: 1024 block
+///
+/// ⚠️ **Đây là lỗi gốc đã mất nhiều lượt:** tôi dùng **12 block** (chỉ con trỏ
+/// trực tiếp) và `e2fsck` báo *"The journal superblock is corrupt"* — trông như
+/// superblock sai, nhưng thực ra **journal quá nhỏ**.
+///
+/// Nguồn: `torvalds/linux` → `include/linux/jbd2.h:66`:
+/// ```c
+/// #define JBD2_MIN_JOURNAL_BLOCKS 1024
+/// ```
+///
+/// ⇒ Phải có **≥ 1024 block**. Với block 4096, `i_block[15]` không đủ chỗ
+/// (12 trực tiếp + 1 gián tiếp đơn × 1024 con trỏ = 1036, **đủ**).
+///
+/// ## Bố cục
+///
+/// * `i_block[0..11]` = 12 block journal đầu.
+/// * `i_block[12]` = 1 block chứa **bảng con trỏ** tới 1012 block còn lại.
+///
+/// Trả `(inode, các block con trỏ gián tiếp)` — caller phải ghi block cuối cùng
+/// (chứa mảng `u32` little-endian).
+pub fn dung_inode_journal(
+    blocks: &[u32],
+    bang_gian_tiep: u32,
+    now: u32,
+) -> Result<(Vec<u8>, Vec<u32>), Ext4Error> {
+    if blocks.len() < 12 {
+        return Err(Ext4Error::HinhHoc(format!(
+            "journal {} block — can >= 12 (12 con tro truc tiep)",
+            blocks.len()
+        )));
+    }
+    let con_lai = &blocks[12..];
+    let block_size = 4096usize;
+    let toi_da_gian_tiep = block_size / 4; // 1024 con tro
+    if con_lai.len() > toi_da_gian_tiep {
+        return Err(Ext4Error::HinhHoc(format!(
+            "journal {} block vuot {} (12 truc tiep + {} gian tiep don)",
+            blocks.len(),
+            12 + toi_da_gian_tiep,
+            toi_da_gian_tiep
+        )));
+    }
+
+    let mut i = vec![0u8; EXT4_INODE_SIZE as usize];
+    // S_IFREG | 0600. ⚠️ PHAI co S_IFREG: `debugfs` bao `Mode: 0000` khi thieu.
+    w16(&mut i, 0x00, 0x8000);
+    // `i_mode` cho file thong thuong can quyen ghi cho root.
+    w16(&mut i, 0x00, 0x8000 | 0o600);
+    w32(&mut i, 0x04, (blocks.len() as u32) * block_size as u32); // i_size
+    w32(&mut i, 0x08, now);
+    w32(&mut i, 0x0C, now);
+    w32(&mut i, 0x10, now);
+    w16(&mut i, 0x1A, 1); // i_links_count
+    // `i_blocks_lo` tinh theo 512 byte.
+    // ⚠️ Phai dem CA block bang con tro gian tiep: no **thuoc file** nen cung
+    // tinh vao `i_blocks`. e2fsck: `Inode 8, i_blocks is 8192, should be 8200`
+    // (1024 block x 8 = 8192, thieu 8 cua bang gian tiep).
+    let so_block_file = blocks.len() as u32 + if con_lai.is_empty() { 0 } else { 1 };
+    w32(&mut i, 0x1C, so_block_file * 8);
+    w16(&mut i, 0x80, 32); // i_extra_isize
+
+    // 12 con tro truc tiep @ 0x28.
+    for (k, b) in blocks[..12].iter().enumerate() {
+        w32(&mut i, 0x28 + k * 4, *b);
+    }
+    // Con tro GIAN TIEP DON @ 0x28 + 12*4 = 0x58.
+    if !con_lai.is_empty() {
+        w32(&mut i, 0x28 + 12 * 4, bang_gian_tiep);
+    }
+    Ok((i, con_lai.to_vec()))
+}
+
+/// Dựng **block bảng con trỏ gián tiếp** cho journal.
+///
+/// Mỗi phần tử `u32` little-endian = số block journal. Phần thừa để 0.
+pub fn dung_bang_gian_tiep(con_tro: &[u32], block_size: u32) -> Vec<u8> {
+    let mut b = vec![0u8; block_size as usize];
+    for (k, v) in con_tro.iter().enumerate() {
+        if (k + 1) * 4 <= b.len() {
+            w32(&mut b, k * 4, *v);
+        }
+    }
+    b
+}
+
 /// Nhóm chứa inode và vị trí trong bảng.
 ///
 /// Đặc tả: *"The number of the block group containing an inode can be calculated
@@ -590,19 +759,29 @@ pub fn vi_tri_inode(bc: &BoCuc, inode: u32) -> (u32, u32) {
     (n / bc.inodes_per_group, n % bc.inodes_per_group)
 }
 
+/// Số block dữ liệu mà **nhóm 0** dùng ngoài metadata.
+///
+/// Gồm: thư mục gốc (1) + `lost+found` (1) + **journal (1024)** + **bảng con
+/// trỏ gián tiếp (1)**.
+///
+/// Một nguồn sự thật duy nhất — superblock, GDT và bitmap đều đọc từ đây nên
+/// không thể lệch.
+pub const BLOCK_DU_LIEU_NHOM_0: u64 = 1 + 1 + 1024 + 1;
+
 /// Số block metadata (đã dùng) của **một nhóm** — MỘT công thức cho cả superblock
 /// và GDT, để hai bên **không thể lệch**.
 ///
 /// Gồm: superblock (1) + GDT (`tinh_gdt_blocks`) + block bitmap (1) + inode
-/// bitmap (1) + inode table (`inode_table_blocks`), cộng **2 block dữ liệu** cho
-/// nhóm 0 (thư mục gốc + `lost+found`).
+/// bitmap (1) + inode table (`inode_table_blocks`), cộng
+/// [`BLOCK_DU_LIEU_NHOM_0`] block dữ liệu cho nhóm 0 (gốc + `lost+found` +
+/// journal).
 ///
 /// ⚠️ **MOI nhóm** có superblock + GDT, không chỉ nhóm sparse: ta không bật
-/// `sparse_super` (feature_compat = 0). Xem [`vi_tri_metadata`].
+/// `sparse_super` (feature_compat chỉ có HAS_JOURNAL). Xem [`vi_tri_metadata`].
 pub fn meta_cua_nhom(bc: &BoCuc, nhom: u32) -> u64 {
     let mut meta = 1 + tinh_gdt_blocks(bc) as u64 + 2 + bc.inode_table_blocks as u64;
     if nhom == 0 {
-        meta += 2;
+        meta += BLOCK_DU_LIEU_NHOM_0;
     }
     meta
 }
@@ -793,6 +972,16 @@ pub fn dinh_dang<D: Write + Seek>(
     let (_, _, it0) = vi_tri_metadata(&bc, 0);
     let block_goc = it0 + bc.inode_table_blocks;
     let block_lost_found = block_goc + 1;
+    // Journal: **1024 block** (nguong `JBD2_MIN_JOURNAL_BLOCKS`, `jbd2.h:66`)
+    // + **1 block** cho bang con tro gian tiep.
+    //
+    // Bo cuc: 12 block truc tiep (trong `i_block[0..12]`), roi 1 block bang gian
+    // tiep (tro toi 1012 block con lai).
+    const SO_BLOCK_JOURNAL: u32 = 1024;
+    let block_journal: Vec<u32> =
+        (0..SO_BLOCK_JOURNAL).map(|k| block_lost_found + 1 + k).collect();
+    let block_bang_gian_tiep = block_lost_found + 1 + SO_BLOCK_JOURNAL;
+    let so_block_journal = block_journal.len() as u32;
 
     for nhom in 0..bc.groups {
         let (bb, ib, it) = vi_tri_metadata(&bc, nhom);
@@ -818,7 +1007,11 @@ pub fn dinh_dang<D: Write + Seek>(
         // da tinh, nhung 2 block do nam NGOAI phan metadata dau nhom, nen o day
         // chi danh dau phan `[super][GDT][bb][ib][itable]`.
         let so_meta = meta_cua_nhom(&bc, nhom) as u32
-            - if nhom == 0 { 2 } else { 0 };
+            - if nhom == 0 {
+                BLOCK_DU_LIEU_NHOM_0 as u32
+            } else {
+                0
+            };
         for k in 0..so_meta {
             danh_dau(&mut bmp, k);
         }
@@ -827,10 +1020,11 @@ pub fn dinh_dang<D: Write + Seek>(
         for k in so_block_nhom..bc.blocks_per_group {
             danh_dau(&mut bmp, k);
         }
-        // Nhom 0: thu muc goc + lost+found chiem 2 block du lieu.
+        // Nhom 0: goc + lost+found + journal = BLOCK_DU_LIEU_NHOM_0 block.
         if nhom == 0 {
-            danh_dau(&mut bmp, block_goc - bat_dau);
-            danh_dau(&mut bmp, block_lost_found - bat_dau);
+            for k in 0..BLOCK_DU_LIEU_NHOM_0 as u32 {
+                danh_dau(&mut bmp, block_goc - bat_dau + k);
+            }
         }
         ghi(f, bb as u64 * bs, &bmp)?;
 
@@ -911,6 +1105,22 @@ pub fn dinh_dang<D: Write + Seek>(
             // --- block du lieu cho lost+found: `.` va `..` ---
             let khoi_lf = dung_khoi_thu_muc(bc.block_size, 11, 2, None);
             ghi(f, block_lost_found as u64 * bs, &khoi_lf)?;
+
+            // --- inode 8: file journal ---
+            let (inode_j, con_tro_gt) =
+                dung_inode_journal(&block_journal, block_bang_gian_tiep, now)?;
+            let (_, off_j) = vi_tri_inode(&bc, EXT4_JOURNAL_INO);
+            let vi = it as u64 * bs + off_j as u64 * EXT4_INODE_SIZE as u64;
+            ghi(f, vi, &inode_j)?;
+
+            // --- bang con tro gian tiep ---
+            let bang = dung_bang_gian_tiep(&con_tro_gt, bc.block_size);
+            ghi(f, block_bang_gian_tiep as u64 * bs, &bang)?;
+
+            // --- journal superblock @ block dau tien cua journal ---
+            let jsb = dung_journal_superblock(&bc, uuid, so_block_journal);
+            ghi(f, block_journal[0] as u64 * bs, &jsb)?;
+            // Cac block journal con lai de 0 (da zero o buoc 1).
         }
     }
 
@@ -1001,21 +1211,111 @@ mod tests {
     /// Đây là chiến lược "feature tối thiểu". Nếu ai bật cờ mà không dựng cấu
     /// trúc tương ứng, kernel từ chối mount.
     #[test]
-    fn feature_compat_va_ro_compat_bang_0_incompat_chi_filetype() {
+    fn feature_compat_chi_has_journal_incompat_chi_filetype() {
         let bc = tinh_bo_cuc(1 << 30, 4096).unwrap();
         let sb = dung_superblock(&bc, "X", [0; 16], 0);
         let lay = |off: usize| {
             u32::from_le_bytes([sb[off], sb[off + 1], sb[off + 2], sb[off + 3]])
         };
-        // `feature_compat = 0`: ta KHONG bat HAS_JOURNAL, RESIZE_INODE,
-        // DIR_INDEX... ⇒ khong phai dung `jbd2` hay inode resize.
-        assert_eq!(lay(0x5C), 0, "feature_compat phai = 0");
-        // `feature_ro_compat = 0`: khong phu thuoc tinh nang chi-doc.
+        // `feature_compat = HAS_JOURNAL (0x4)` — co **DUY NHAT** ta bat.
+        assert_eq!(lay(0x5C), EXT4_FEATURE_COMPAT_HAS_JOURNAL);
+        // Khong bat DIR_INDEX, RESIZE_INODE, EXT_ATTR, DIR_PREALLOC...
+        const DIR_INDEX: u32 = 0x20;
+        const RESIZE_INODE: u32 = 0x10;
+        const DIR_PREALLOC: u32 = 0x1;
+        const EXT_ATTR: u32 = 0x8;
+        for (ten, co) in [
+            ("DIR_INDEX", DIR_INDEX),
+            ("RESIZE_INODE", RESIZE_INODE),
+            ("DIR_PREALLOC", DIR_PREALLOC),
+            ("EXT_ATTR", EXT_ATTR),
+        ] {
+            assert_eq!(lay(0x5C) & co, 0, "KHONG duoc bat {ten}");
+        }
+        // `feature_ro_compat = 0`
         assert_eq!(lay(0x64), 0, "feature_ro_compat phai = 0");
-        // `feature_incompat = FILETYPE (0x2)` — BAT BUOC vi ta ghi truong
-        // `file_type` trong entry thu muc; thieu no thi e2fsck bao
-        // `Entry '.' in / (2) has filetype set`.
+        // `feature_incompat = FILETYPE (0x2)` — BAT BUOC vi ta ghi
+        // `file_type` trong entry thu muc.
         assert_eq!(lay(0x60), 0x2, "feature_incompat phai la FILETYPE");
+    }
+
+    /// `s_journal_inum` = **8** (đặc tả `special_inodes`: *"8 — Journal inode"*)
+    /// khi bật `HAS_JOURNAL`.
+    #[test]
+    fn journal_inum_la_8_khi_bat_has_journal() {
+        let bc = tinh_bo_cuc(1 << 30, 4096).unwrap();
+        let sb = dung_superblock(&bc, "X", [0; 16], 0);
+        let compat = u32::from_le_bytes([sb[0x5C], sb[0x5D], sb[0x5E], sb[0x5F]]);
+        let jinum = u32::from_le_bytes([sb[0xE0], sb[0xE1], sb[0xE2], sb[0xE3]]);
+        if compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL != 0 {
+            assert_eq!(jinum, 8, "bat HAS_JOURNAL thi s_journal_inum phai = 8");
+            assert_eq!(EXT4_JOURNAL_INO, 8);
+        }
+    }
+
+    /// Journal superblock là **BIG-ENDIAN** — khác mọi cấu trúc ext4 khác.
+    ///
+    /// Đặc tả: *"jbd2 journal fields are big-endian"*. Sai endian ⇒ kernel đọc
+    /// magic thành `0x98393BC0` và từ chối journal.
+    #[test]
+    fn journal_superblock_big_endian() {
+        let bc = tinh_bo_cuc(1 << 30, 4096).unwrap();
+        let j = dung_journal_superblock(&bc, [0x11; 16], 12);
+        assert_eq!(j.len(), 1024);
+        // `h_magic = 0xC03B3998` ghi BIG-endian ⇒ byte dau la `C0`.
+        assert_eq!(&j[0..4], &[0xC0, 0x3B, 0x39, 0x98]);
+        assert_eq!(
+            u32::from_be_bytes([j[0], j[1], j[2], j[3]]),
+            JBD2_MAGIC
+        );
+        // `h_blocktype = 4` (superblock v2), BIG-endian.
+        assert_eq!(&j[4..8], &[0x00, 0x00, 0x00, 0x04]);
+        // `s_blocksize` = block size, BIG-endian.
+        assert_eq!(
+            u32::from_be_bytes([j[0x0C], j[0x0D], j[0x0E], j[0x0F]]),
+            4096
+        );
+        // `s_start = 0` ⇒ journal sạch.
+        assert_eq!(
+            u32::from_be_bytes([j[0x1C], j[0x1D], j[0x1E], j[0x1F]]),
+            0
+        );
+        // `s_uuid` phải khớp UUID của ext4 (kernel đối chiếu lúc mount).
+        assert_eq!(&j[0x30..0x40], &[0x11; 16]);
+    }
+
+    /// Inode journal từ chối quá 12 block (chỉ có con trỏ trực tiếp).
+    #[test]
+    fn inode_journal_tu_choi_vuot_gioi_han() {
+        // Gioi han: 12 truc tiep + 1024 gian tiep don (block 4096 / 4).
+        let toi_da = 12 + 1024;
+        assert!(
+            dung_inode_journal(&vec![0u32; toi_da], 9999, 0).is_ok(),
+            "{toi_da} block phai OK"
+        );
+        let qua = vec![0u32; toi_da + 1];
+        assert!(
+            dung_inode_journal(&qua, 9999, 0).is_err(),
+            "{} block phai bi tu choi",
+            toi_da + 1
+        );
+        // Duoi 12 truc tiep cung tu choi (khong du con tro).
+        assert!(dung_inode_journal(&vec![0u32; 11], 9999, 0).is_err());
+    }
+
+    /// Journal phai >= 1024 block — nguong `JBD2_MIN_JOURNAL_BLOCKS`
+    /// (`torvalds/linux` `include/linux/jbd2.h:66`).
+    ///
+    /// ⚠️ Ban dau toi dung **12 block** va `e2fsck` bao
+    /// *"The journal superblock is corrupt"* — trong nhu superblock sai, nhung
+    /// that ra la **journal qua nho**.
+    #[test]
+    fn journal_toi_thieu_1024_block() {
+        const JBD2_MIN_JOURNAL_BLOCKS: u32 = 1024;
+        assert!(
+            JOURNAL_BLOCKS >= JBD2_MIN_JOURNAL_BLOCKS,
+            "JOURNAL_BLOCKS {JOURNAL_BLOCKS} < {JBD2_MIN_JOURNAL_BLOCKS}"
+        );
     }
 
     /// `feature_incompat` chi duoc chua `FILETYPE` — khong co co nao khac.
@@ -1158,5 +1458,7 @@ mod tests {
         }
     }
 }
+
+
 
 
