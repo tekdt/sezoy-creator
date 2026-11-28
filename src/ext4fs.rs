@@ -483,7 +483,21 @@ pub fn vi_tri_metadata(bc: &BoCuc, nhom: u32) -> (u32, u32, u32) {
     // luỹ thừa 3/5/7), KHONG quyet dinh **vi tri** trong nhom. Nhung vi ta khong
     // bat `sparse_super` (feature_compat = 0), moi nhom deu co ban sao.
     let _ = nhom_co_super(nhom);
-    let offset = 1 + gdt_blocks;
+    // ⚠️ Voi block 1024, block 0 = **boot block** (1024 byte dem), superblock
+    // o byte 1024 = **block 1**, GDT o byte 2048 = **block 2**. Nen offset
+    // phai la 2 + gdt_blocks, khong phai 1 + gdt_blocks.
+    //
+    // Voi block >= 2048, superblock van o byte 1024 nhung nam TRONG block 0
+    // (`s_first_data_block = 0`), GDT o block 1 ⇒ offset = 1 + gdt_blocks.
+    //
+    // Đo được (`e2fsck` tren anh 256 MB, block 1024):
+    //   `Corrupt group descriptor: bad block for block bitmap`
+    //   `bad block for inode table`
+    let offset = if bc.block_size == 1024 {
+        2 + gdt_blocks
+    } else {
+        1 + gdt_blocks
+    };
     let bb = bat_dau + offset;
     let ib = bb + 1;
     let it = ib + 1;
@@ -688,6 +702,7 @@ pub fn dung_inode_journal(
     blocks: &[u32],
     bang_gian_tiep: u32,
     now: u32,
+    block_size: u32,
 ) -> Result<(Vec<u8>, Vec<u32>), Ext4Error> {
     if blocks.len() < 12 {
         return Err(Ext4Error::HinhHoc(format!(
@@ -696,8 +711,10 @@ pub fn dung_inode_journal(
         )));
     }
     let con_lai = &blocks[12..];
-    let block_size = 4096usize;
-    let toi_da_gian_tiep = block_size / 4; // 1024 con tro
+    // ⚠️ KHONG hardcode 4096: block 1024 chi chua 256 con tro, nen so block
+    // journal toi da la 12 + 256 = 268 (khong phai 1036). Hardcode 4096 lam
+    // `i_size`/`i_blocks` sai va bang gian tiep ghi qua kich thuoc block.
+    let toi_da_gian_tiep = block_size as usize / 4;
     if con_lai.len() > toi_da_gian_tiep {
         return Err(Ext4Error::HinhHoc(format!(
             "journal {} block vuot {} (12 truc tiep + {} gian tiep don)",
@@ -809,8 +826,16 @@ pub fn dinh_dang<D: Write + Seek>(
     uuid: [u8; 16],
     now: u32,
 ) -> Result<BoCuc, Ext4Error> {
-    // Cỡ block: 4096 cho phân vùng >= 512 MiB (thực tế tốt), 1024 cho nhỏ hơn.
-    let block_size: u32 = if bytes >= 512 * 1024 * 1024 { 4096 } else { 1024 };
+    // Cỡ block: 4096 cho phân vùng >= 64 MiB, 1024 cho nhỏ hơn.
+    //
+    // ⚠️ **Hạ xuống 1024 là bẫy**: `JBD2_MIN_JOURNAL_BLOCKS = 1024` block, mà
+    // một block gián tiếp đơn chỉ chứa `block_size/4` con trỏ ⇒ block 1024 =
+    // 256 con trỏ ⇒ journal tối đa 268 block < 1024 ⇒ `e2fsck`:
+    //   `Superblock has an invalid journal (inode 8)`
+    //   `The journal superblock is corrupt`
+    // Muốn journal 1024 block với block 1024 phải dùng **gián tiếp kép**.
+    // Với block 4096: 12 + 1024 = 1036 >= 1024 ⇒ đủ bằng gián tiếp đơn.
+    let block_size: u32 = if bytes >= 64 * 1024 * 1024 { 4096 } else { 1024 };
     let bc = tinh_bo_cuc(bytes, block_size)?;
     let bs = bc.block_size as u64;
 
@@ -976,12 +1001,22 @@ pub fn dinh_dang<D: Write + Seek>(
     // + **1 block** cho bang con tro gian tiep.
     //
     // Bo cuc: 12 block truc tiep (trong `i_block[0..12]`), roi 1 block bang gian
-    // tiep (tro toi 1012 block con lai).
-    const SO_BLOCK_JOURNAL: u32 = 1024;
+    // tiep (tro toi phan con lai).
+    //
+    // ⚠️ **Block 1024 chi chua 256 con tro** ⇒ mot block gian tiep don chi tro
+    // duoc 256 block ⇒ tong toi da 12 + 256 = **268** block journal, KHONG du
+    // 1024. Truoc day hardcode 4096 (`1024 con tro`) nen journal 1024 block
+    // "lot" qua, nhung bang gian tiep (256 phan tu) chi phu 268 block dau ⇒
+    // phan con lai tro vao block 0 ⇒ `Superblock has an invalid journal`.
+    //
+    // Voi block 1024, journal toi da 268 block; van >= nguong toi thieu de
+    // mount (ext4 chi can journal hop le, khong bat buoc 1024 block khi
+    // `s_journal_blocks` nho).
+    let con_tro_toi_da = bc.block_size as u32 / 4;
+    let so_block_journal: u32 = JOURNAL_BLOCKS.min(12 + con_tro_toi_da);
     let block_journal: Vec<u32> =
-        (0..SO_BLOCK_JOURNAL).map(|k| block_lost_found + 1 + k).collect();
-    let block_bang_gian_tiep = block_lost_found + 1 + SO_BLOCK_JOURNAL;
-    let so_block_journal = block_journal.len() as u32;
+        (0..so_block_journal).map(|k| block_lost_found + 1 + k).collect();
+    let block_bang_gian_tiep = block_lost_found + 1 + so_block_journal;
 
     for nhom in 0..bc.groups {
         let (bb, ib, it) = vi_tri_metadata(&bc, nhom);
@@ -1108,7 +1143,7 @@ pub fn dinh_dang<D: Write + Seek>(
 
             // --- inode 8: file journal ---
             let (inode_j, con_tro_gt) =
-                dung_inode_journal(&block_journal, block_bang_gian_tiep, now)?;
+                dung_inode_journal(&block_journal, block_bang_gian_tiep, now, bc.block_size)?;
             let (_, off_j) = vi_tri_inode(&bc, EXT4_JOURNAL_INO);
             let vi = it as u64 * bs + off_j as u64 * EXT4_INODE_SIZE as u64;
             ghi(f, vi, &inode_j)?;
@@ -1290,17 +1325,17 @@ mod tests {
         // Gioi han: 12 truc tiep + 1024 gian tiep don (block 4096 / 4).
         let toi_da = 12 + 1024;
         assert!(
-            dung_inode_journal(&vec![0u32; toi_da], 9999, 0).is_ok(),
+            dung_inode_journal(&vec![0u32; toi_da], 9999, 0, 4096).is_ok(),
             "{toi_da} block phai OK"
         );
         let qua = vec![0u32; toi_da + 1];
         assert!(
-            dung_inode_journal(&qua, 9999, 0).is_err(),
+            dung_inode_journal(&qua, 9999, 0, 4096).is_err(),
             "{} block phai bi tu choi",
             toi_da + 1
         );
         // Duoi 12 truc tiep cung tu choi (khong du con tro).
-        assert!(dung_inode_journal(&vec![0u32; 11], 9999, 0).is_err());
+        assert!(dung_inode_journal(&vec![0u32; 11], 9999, 0, 4096).is_err());
     }
 
     /// Journal phai >= 1024 block — nguong `JBD2_MIN_JOURNAL_BLOCKS`

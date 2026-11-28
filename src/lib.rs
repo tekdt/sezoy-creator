@@ -31,6 +31,7 @@ pub mod legacy;
 pub mod media;
 pub mod mkimage;
 pub mod mkmedia;
+pub mod ntfs;
 pub mod mok;
 pub mod sector;
 pub mod table;
@@ -69,6 +70,7 @@ impl TargetArch {
         }
     }
 }
+
 
 
 
