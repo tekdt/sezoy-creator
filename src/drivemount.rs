@@ -267,6 +267,138 @@ pub fn gan_ky_tu(volume: &str, ky_tu: char) -> Result<(), String> {
     Ok(())
 }
 
+/// **Gỡ mọi ký tự ổ** đang trỏ tới một volume.
+///
+/// Cần cho **ESP**: Windows tự gán ký tự cho mọi phân vùng FAT hợp lệ, nhưng
+/// phân vùng boot **không được** hiện trong Explorer (owner).
+///
+/// ## Cách làm (đã đo)
+///
+/// Hỏi Mount Manager danh sách điểm gắn, **lọc ra điểm trỏ volume này** (so theo
+/// đuôi `Volume{guid}`), rồi gửi `IOCTL_MOUNTMGR_DELETE_POINTS` với **chỉ các
+/// điểm đó**.
+///
+/// ⚠️ Không gửi lại toàn bộ buffer query (bản đầu tôi làm vậy): buffer chứa
+/// **mọi** điểm gắn của cả máy, gửi lại sẽ **xoá ký tự của ổ khác** — thao tác
+/// phá hoại.
+pub fn go_ky_tu(volume: &str) -> Result<usize, String> {
+    let mm = MountManager::mo().map_err(|e| format!("MountPointManager loi {e}"))?;
+    let dev = dang_mount_manager(volume);
+    // Chi lay phan `Volume{guid}` de so khop.
+    let khoa = dev
+        .rsplit_once("Volume")
+        .map(|(_, g)| format!("Volume{g}"))
+        .ok_or_else(|| format!("volume khong co dang Volume{{..}}: {dev}"))?;
+
+    // B1: lay TOAN BO diem gan cua may.
+    // `MOUNTMGR_MOUNT_POINT` rong = "tat ca".
+    let mut ra = vec![0u8; 64 * 1024];
+    let n = mm
+        .ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &[], &mut ra)
+        .map_err(|e| format!("QUERY tat ca loi {e}"))?;
+    if (n as usize) < 8 {
+        return Ok(0);
+    }
+
+    // `MOUNTMGR_MOUNT_POINTS`:
+    //   u32 NumberOfMountPoints;
+    //   MOUNTMGR_MOUNT_POINT MountPoints[];
+    // MOUNTMGR_MOUNT_POINT = 5 x u16 (Offset/Length cua 3 ten + Reserved) = 20 B.
+    // Moi ten nam trong phan du lieu, offset TU DAU buffer.
+    let so_diem = u32::from_le_bytes([ra[0], ra[1], ra[2], ra[3]]) as usize;
+    if so_diem == 0 {
+        return Ok(0);
+    }
+    // ⚠️ Chan truoc: firmware tra `so_diem` lon hon buffer that (hoac buffer bi
+    // cat) ⇒ vong lap doc ngoai mang. Da bao bang `get()` ben duoi, nhung chan
+    // som cho ro rang va tranh cap phat vo ich.
+    let so_diem_that = so_diem.min(((n as usize).saturating_sub(4)) / 20);
+    if so_diem_that == 0 {
+        return Ok(0);
+    }
+    let so_diem = so_diem_that;
+    let doc_ten = |buf: &[u8], off: usize, len: usize| -> String {
+        if off + len > buf.len() || len == 0 {
+            return String::new();
+        }
+        let w: Vec<u16> = buf[off..off + len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_le_bytes(*p))
+            .collect();
+        String::from_utf16_lossy(&w)
+    };
+
+    // Gom cac diem thuoc volume nay.
+    let mut chon: Vec<Vec<u8>> = Vec::new();
+    for i in 0..so_diem {
+        let o = 4 + i * 20;
+        if o + 20 > n as usize {
+            break;
+        }
+        let sl_name_off = u16::from_le_bytes([ra[o], ra[o + 1]]) as usize;
+        let sl_name_len = u16::from_le_bytes([ra[o + 2], ra[o + 3]]) as usize;
+        let dev_name_off = u16::from_le_bytes([ra[o + 4], ra[o + 5]]) as usize;
+        let dev_name_len = u16::from_le_bytes([ra[o + 6], ra[o + 7]]) as usize;
+        let dev = doc_ten(&ra[..n as usize], dev_name_off, dev_name_len);
+        if !dev.contains(&khoa) {
+            continue;
+        }
+        let diem = doc_ten(&ra[..n as usize], sl_name_off, sl_name_len);
+        // Chi quan tam diem dang `\??\X:`.
+        let la_ky_tu = diem.starts_with(r"\??\") && diem.ends_with(':');
+        if la_ky_tu {
+            // Dung lai chinh 20 byte nay (offset da tro dung vao buffer goc).
+            chon.push(ra[o..o + 20].to_vec());
+        }
+    }
+    if chon.is_empty() {
+        return Ok(0);
+    }
+
+    // B2: gui DELETE_POINTS chi voi cac diem da chon.
+    // Phai DUNG LAI buffer: offset trong MOUNTMGR_MOUNT_POINT tinh tu DAU buffer.
+    let mut lai = Vec::with_capacity(chon.len() * 64);
+    lai.extend_from_slice(&(chon.len() as u32).to_le_bytes());
+    // Ghi lai buffer tu dau: header 4 byte + N x 20 + du lieu ten.
+    let mut ten_vung: Vec<u8> = Vec::new();
+    let base = 4 + chon.len() * 20;
+    let mut dau = Vec::with_capacity(chon.len() * 20);
+    for d in &chon {
+        // `d` la 20 byte header cu; lay lai ten tu buffer goc theo offset cu.
+        let sl_off = u16::from_le_bytes([d[0], d[1]]) as usize;
+        let sl_len = u16::from_le_bytes([d[2], d[3]]) as usize;
+        let de_off = u16::from_le_bytes([d[4], d[5]]) as usize;
+        let de_len = u16::from_le_bytes([d[6], d[7]]) as usize;
+        let sl = ra
+            .get(sl_off..sl_off + sl_len)
+            .ok_or_else(|| format!("offset ten diem gan {sl_off}+{sl_len} ngoai buffer"))?;
+        let de = ra
+            .get(de_off..de_off + de_len)
+            .ok_or_else(|| format!("offset ten thiet bi {de_off}+{de_len} ngoai buffer"))?;
+        let mut h = [0u8; 20];
+        let sl_new = base + ten_vung.len();
+        h[0..2].copy_from_slice(&(sl_new as u16).to_le_bytes());
+        h[2..4].copy_from_slice(&(sl_len as u16).to_le_bytes());
+        // h[4..6] = Reserved1, h[10..12] = Reserved2, h[16..18] = Reserved3.
+        // `MOUNTMGR_MOUNT_POINT` co 3 cap (Offset,Length) + 2 u16 Reserved;
+        // ta chi dung cap 1 (diem gan) va cap 2 (thiet bi) — cap 3 de 0.
+        ten_vung.extend_from_slice(sl);
+        let de_new = base + ten_vung.len();
+        h[4..6].copy_from_slice(&(de_new as u16).to_le_bytes());
+        h[6..8].copy_from_slice(&(de_len as u16).to_le_bytes());
+        ten_vung.extend_from_slice(de);
+        dau.extend_from_slice(&h);
+    }
+    lai.extend_from_slice(&dau);
+    lai.extend_from_slice(&ten_vung);
+
+    mm.ioctl(IOCTL_MOUNTMGR_DELETE_POINTS, &lai, &mut [])
+        .map_err(|e| format!("DELETE_POINTS loi {e}"))?;
+    Ok(chon.len())
+}
+
 /// **Bảo đảm** phân vùng DATA có ký tự ổ — chờ kernel trước, chỉ gán khi quá hạn.
 ///
 /// `cho_toi_da` cho phép test dùng hạn ngắn (ví dụ 0) để không phải chờ 4 giây.
@@ -366,3 +498,4 @@ mod tests {
         assert!(NHIP_KIEM < CHO_TOI_DA);
     }
 }
+

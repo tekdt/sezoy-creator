@@ -22,6 +22,7 @@ pub mod devicebuf;
 pub mod drivemount;
 pub mod executor;
 pub mod exfat;
+pub mod ext4fs;
 pub mod fetch;
 pub mod ghidja;
 pub mod grubcfg;

@@ -44,6 +44,9 @@ pub enum DataFs {
     Fat32,
     /// exFAT — không giới hạn 4 GB; khuyến nghị cho volume lớn.
     Exfat,
+    /// **ext4** — định dạng Linux phổ biến nhất. Windows/macOS cần driver
+    /// bên thứ ba (nhưng USB vẫn mang được dữ liệu).
+    Ext4,
     /// NTFS — chỉ Windows ghi đầy đủ; macOS **chỉ đọc**.
     Ntfs,
     /// APFS — chỉ macOS.
@@ -60,6 +63,7 @@ impl DataFs {
         match self {
             DataFs::Fat32 => "fat32",
             DataFs::Exfat => "exfat",
+            DataFs::Ext4 => "ext4",
             DataFs::Ntfs => "ntfs",
             DataFs::Apfs => "apfs",
             DataFs::HfsPlus => "hfs+",
@@ -72,6 +76,7 @@ impl DataFs {
         match s.to_ascii_lowercase().as_str() {
             "fat32" | "fat" => Ok(DataFs::Fat32),
             "exfat" => Ok(DataFs::Exfat),
+            "ext4" => Ok(DataFs::Ext4),
             "ntfs" => Ok(DataFs::Ntfs),
             "apfs" => Ok(DataFs::Apfs),
             "hfs+" | "hfsplus" | "hfs" => Ok(DataFs::HfsPlus),
@@ -95,6 +100,10 @@ impl DataFs {
         match self {
             DataFs::Fat32 => (true, "tuong thich ca ba nen (vfat/exFAT driver)"),
             DataFs::Exfat => (true, "ca ba nen doc/ghi duoc (Linux in-kernel)"),
+            // Owner chot: MOI nen tang deu thay dinh dang nay. Ly do: USB ext4
+            // van cam duoc vao Windows/macOS (qua driver ben thu ba), va nguoi
+            // dung co the muon chuan bi USB cho may khac.
+            DataFs::Ext4 => (true, "Linux native; Windows/macOS can driver ben thu ba"),
             DataFs::Ntfs => {
                 if win {
                     (true, "Windows ghi day du; macOS CHI DOC")
@@ -202,6 +211,13 @@ pub fn dinh_dang<D: Write + Seek + std::io::Read>(
             .map(|_| ())
             .map_err(|e| DataFsError::DinhDang(e.to_string())),
         DataFs::Fat32 => dinh_dang_fat32(f, offset, bytes, nhan),
+        DataFs::Ext4 => {
+            // `now`: giay tu epoch. Dung 0 (khong co nguon thoi gian trong
+            // ham thuan); kernel chap nhan moc 0 cho phan vung moi.
+            crate::ext4fs::dinh_dang(f, offset, bytes, nhan, [0x53; 16], 0)
+                .map(|_| ())
+                .map_err(|e| DataFsError::DinhDang(e.to_string()))
+        }
         DataFs::Ntfs => Err(DataFsError::ChuaCaiDat("ntfs")),
         DataFs::Apfs => Err(DataFsError::ChuaCaiDat("apfs")),
         DataFs::HfsPlus => Err(DataFsError::ChuaCaiDat("hfs+")),
@@ -338,3 +354,4 @@ mod tests {
         assert_eq!(buf.get_ref(), &truoc, "khong duoc ghi byte nao");
     }
 }
+
