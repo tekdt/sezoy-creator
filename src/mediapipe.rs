@@ -450,52 +450,43 @@ fn ghi_noi_dung_esp<D: Read + Write + Seek>(
             ly_do: format!("mo ESP: {e}"),
         }
     })?;
-    // ⚠️ **Lỗi thật của `fatfs` 0.3.6** (đo bằng `fsck.fat 4.2`): `create_dir`
-    // cấp cluster rồi gọi `dir.write_entry(".", ...)` **qua cùng cơ chế tìm slot
-    // trống** như mục thường. Nếu ta **thêm file con vào thư mục đó trước**, mục
-    // con chiếm slot 0, và `.`/`..` bị đẩy xuống slot sau ⇒ `fsck.fat`:
-    //   `Expected a valid '.' entry in this slot. Moving entry down.`
-    //   `Bad short file name (.). Auto-renaming it.`
+    // ------------------------------------------------------------------
+    // ⚠️ **Lỗi thật của `fatfs` 0.3.6** — đo được, đối chiếu đặc tả Microsoft
+    // (*FAT32 File System Specification v1.03*, 2000-12-06, §"FAT Directory
+    // Structure").
     //
-    // Cách sửa: **tự ghi lại** `.` và `..` vào slot 0/1 của cluster vừa cấp.
-    // Thứ tự tạo thư mục mới chỉ để biết cluster/cha; nội dung slot do ta viết.
-    let mut tap_thu_muc: Vec<String> = Vec::new();
-    for (duong, _) in files {
-        let phan: Vec<&str> = duong.split('/').collect();
-        for k in 1..phan.len() {
-            let t = phan[..k].join("/");
-            if !tap_thu_muc.contains(&t) {
-                tap_thu_muc.push(t);
-            }
-        }
-    }
-    tap_thu_muc.sort_by_key(|t| t.matches('/').count());
+    // `Dir::write_entry` (`fatfs src/dir.rs:446`) **luôn** gọi
+    // `LfnEntriesGenerator::new`, không phân biệt tên. Vì vậy `create_dir`
+    // sinh một mục **LFN cho tên `.`** (và một cho `..`) rồi mới tới mục SFN:
+    //
+    // ```text
+    // slot 0: LFN  (attr 0x0F, nội dung rác "A.")
+    // slot 1: "."  (attr 0x10)
+    // slot 2: LFN  (attr 0x0F)
+    // slot 3: ".."
+    // slot 4: mục con đầu tiên / v.v.
+    // ```
+    //
+    // Đặc tả nói **ngược lại**:
+    //   * *"you need to create two special entries in the **first two 32-byte
+    //     directory entries** of the directory"* ⇒ `.` ở slot 0, `..` ở slot 1.
+    //   * *"If the directory is the **root** directory, you are done (there are
+    //     **no** dot or dotdot entries in the root directory)"*.
+    //   * Mục LFN được định nghĩa là *"associated with a **single** short
+    //     directory entry"* ⇒ **không** có chỗ cho LFN của `.`/`..`.
+    //
+    // Hệ quả đo được: `fsck.fat 4.2` báo
+    //   `Expected a valid '.' entry in this slot. Moving entry down.`
+    //   `Bad short file name (..). Auto-renaming it.`
+    // (ESP **vẫn boot được** — đã chứng minh `OD-149`/`OD-151` — nhưng đây là
+    // sai đặc tả, và `fsck` coi là hỏng.)
+    //
+    // Cách sửa **không** phải vá `fatfs`: sau khi ghi xong, ta dựng lại
+    // **cluster đầu** của **mỗi thư mục con** cho đúng đặc tả. Đây là thao tác
+    // byte thuần, không phụ thuộc thư viện.
+    // ------------------------------------------------------------------
 
-    {
-        let goc = fs.root_dir();
-        for duong in &tap_thu_muc {
-            let phan: Vec<&str> = duong.split('/').collect();
-            let mut tm = goc.clone();
-            let mut hop_le = true;
-            for x in &phan[..phan.len() - 1] {
-                tm = match tm.open_dir(x) {
-                    Ok(y) => y,
-                    Err(_) => {
-                        hop_le = false;
-                        break;
-                    }
-                };
-            }
-            let cuoi = phan[phan.len() - 1];
-            if hop_le && tm.create_dir(cuoi).is_err() && tm.open_dir(cuoi).is_err() {
-                return Err(WorkflowError::GiaiDoanThatBai {
-                    giai_doan: g,
-                    ly_do: format!("tao thu muc {duong} that bai"),
-                });
-            }
-        }
-    }
-
+    // ---------- Giai đoạn A: `fatfs` tạo thư mục + ghi file ----------
     let (so, tong) = {
         let goc = fs.root_dir();
         let mut so = 0usize;
@@ -503,13 +494,14 @@ fn ghi_noi_dung_esp<D: Read + Write + Seek>(
         for (duong, noi_dung) in files {
             let phan: Vec<&str> = duong.split('/').collect();
             let mut tm = goc.clone();
-            // Thu muc da duoc tao san o vong lap phia tren (de `.`/`..` vao
-            // slot 0/1). O day chi mo lai.
             for x in &phan[..phan.len() - 1] {
-                tm = tm.open_dir(x).map_err(|e| WorkflowError::GiaiDoanThatBai {
-                    giai_doan: g,
-                    ly_do: format!("mo thu muc {x}: {e}"),
-                })?;
+                tm = match tm.create_dir(x) {
+                    Ok(y) => y,
+                    Err(_) => tm.open_dir(x).map_err(|e| WorkflowError::GiaiDoanThatBai {
+                        giai_doan: g,
+                        ly_do: format!("mo thu muc {x}: {e}"),
+                    })?,
+                };
             }
             let mut fh = tm.create_file(phan[phan.len() - 1]).map_err(|e| {
                 WorkflowError::GiaiDoanThatBai {
@@ -526,6 +518,17 @@ fn ghi_noi_dung_esp<D: Read + Write + Seek>(
     fs.unmount().map_err(|e| WorkflowError::GiaiDoanThatBai {
         giai_doan: g,
         ly_do: format!("unmount ESP: {e}"),
+    })?;
+
+    // ---------- Giai đoạn B: sửa `.`/`..` theo đặc tả ----------
+    let mut vung2 = VungPhanVung::new(&mut *d, offset, bytes).map_err(|e| loi_io(g, e))?;
+    crate::fatfix::sua_muc_dot(&mut vung2).map_err(|e| WorkflowError::GiaiDoanThatBai {
+        giai_doan: g,
+        ly_do: format!("sua muc '.'/'..': {e}"),
+    })?;
+    crate::fatfix::ghi_fsinfo(&mut vung2).map_err(|e| WorkflowError::GiaiDoanThatBai {
+        giai_doan: g,
+        ly_do: format!("ghi FSInfo: {e}"),
     })?;
     Ok((so, tong))
 }

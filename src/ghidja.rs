@@ -367,6 +367,14 @@ fn ghi_fat16<D: Read + Write + Seek>(
     };
     fs.unmount()
         .map_err(|e| GhiError::Fat(format!("unmount: {e}")))?;
+
+    // ⚠️ `fatfs` 0.3.6 sinh mục LFN rác trước `.`/`..` của thư mục con và
+    // không cập nhật `FSInfo` (xem [`crate::fatfix`] — có trích dẫn đặc tả
+    // Microsoft FAT32 v1.03). Sửa ở tầng byte sau khi thư viện ghi xong.
+    let mut vung2 =
+        VungPhanVung::new(&mut *dev, offset, len).map_err(|e| GhiError::Io(e.to_string()))?;
+    crate::fatfix::sua_muc_dot(&mut vung2).map_err(|e| GhiError::Fat(e))?;
+    crate::fatfix::ghi_fsinfo(&mut vung2).map_err(|e| GhiError::Fat(e))?;
     Ok((so, tong))
 }
 
