@@ -142,7 +142,7 @@ fn to_device_path(p: &str) -> String {
     }
 }
 
-fn mo_volume(path: &str) -> Result<HANDLE, LockError> {
+fn open_volume(path: &str) -> Result<HANDLE, LockError> {
     let w = wide(&to_device_path(path));
     let h = unsafe {
         CreateFileW(
@@ -196,7 +196,7 @@ fn goi_ioctl(h: HANDLE, ma: u32, name: &'static str, path: &str) -> Result<(), L
 /// `vol` là đường dẫn volume, ví dụ `\\?\Volume{guid}\`. **Không** phải ký tự ổ
 /// (`E:\`) — dùng ký tự ổ là tự bám vào thứ ta đang muốn tránh.
 pub fn lock_and_dismount(vol: &str) -> Result<VolumeDaKhoa, LockError> {
-    let h = mo_volume(vol)?;
+    let h = open_volume(vol)?;
     let lock = goi_ioctl(h, FSCTL_LOCK_VOLUME, "FSCTL_LOCK_VOLUME", vol);
     if let Err(e) = lock {
         unsafe {
@@ -246,17 +246,17 @@ pub fn volumes_on_disk(so_disk: u32) -> Result<Vec<String>, LockError> {
     /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
-    let mut ra = Vec::new();
+    let mut out_list = Vec::new();
     let mut buf = vec![0u16; 1024];
     let find = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
     if find == INVALID_HANDLE_VALUE || find.is_null() {
-        return Ok(ra);
+        return Ok(out_list);
     }
     loop {
         let het = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
         let name = String::from_utf16_lossy(&buf[..het]);
         // Xac dinh volume thuoc dia nao.
-        if let Ok(h) = mo_volume(&name) {
+        if let Ok(h) = open_volume(&name) {
             let mut out: VolumeDiskExtents = unsafe { core::mem::zeroed() };
             let mut tra_ve: u32 = 0;
             let ok = unsafe {
@@ -279,7 +279,7 @@ pub fn volumes_on_disk(so_disk: u32) -> Result<Vec<String>, LockError> {
                     .iter()
                     .any(|e| e.disk_number == so_disk);
                 if thuoc {
-                    ra.push(name);
+                    out_list.push(name);
                 }
             }
         }
@@ -291,7 +291,7 @@ pub fn volumes_on_disk(so_disk: u32) -> Result<Vec<String>, LockError> {
     unsafe {
         FindVolumeClose(find);
     }
-    Ok(ra)
+    Ok(out_list)
 }
 
 #[cfg(test)]
@@ -303,7 +303,7 @@ mod tests {
     /// ⚠️ Lần đầu tôi ghi test này khẳng định `fn=0x18` — **SAI**. Giải mã ngược
     /// `589848` cho `fn=0x06`: `(9 << 16) | (0x06 << 2) = 589848`. Test cũ
     /// "xanh" nhưng khẳng định sai lý do ⇒ đã sửa thành kiểm **phân rã**, không
-    /// kiểm số học tôi tự nghĩ ra.
+    /// kiểm số học tôi tự nghĩ out_list.
     #[test]
     fn hang_so_ioctl_giai_ma_build() {
         let ctl_code = |dt: u32, fn_: u32, method: u32, acc: u32| {

@@ -178,7 +178,7 @@ pub struct BoCuc {
 ///   byte/inode). Ta dùng **4096 inode/nhóm** — đủ rộng cho phân vùng dữ liệu
 ///   và chia hết cho `block_size`.
 /// * `inode_table_blocks = ceil(inodes_per_group * inode_size / block_size)`.
-pub fn tinh_remove_cuc(bytes: u64, block_size: u32) -> Result<BoCuc, Ext4Error> {
+pub fn compute_layout(bytes: u64, block_size: u32) -> Result<BoCuc, Ext4Error> {
     if ![1024u32, 2048, 4096].contains(&block_size) {
         return Err(Ext4Error::BlockKhongHopLe(block_size));
     }
@@ -394,14 +394,14 @@ pub fn build_superblock(bc: &BoCuc, label: &str, uuid: [u8; 16], now: u32) -> Ve
 /// `GDT blocks = ceil(groups * 32 / block_size)`. Ngoài ra kernel/mkfs đặt
 /// **reserved GDT blocks** cho việc mở rộng (`resize_inode`) — ta **không** bật
 /// `resize_inode` nên không cần.
-pub fn tinh_gdt_blocks(bc: &BoCuc) -> u32 {
+pub fn compute_gdt_blocks(bc: &BoCuc) -> u32 {
     let gdt_bytes = bc.groups as u64 * 32;
     gdt_bytes.div_ceil(bc.block_size as u64) as u32
 }
 
 /// Số block **thật** mà nhóm 0 dùng cho metadata (1 super, GDT, 2 bitmap, inode table).
 pub fn meta_nhom_0(bc: &BoCuc) -> u32 {
-    1 + tinh_gdt_blocks(bc) + 2 + bc.inode_table_blocks
+    1 + compute_gdt_blocks(bc) + 2 + bc.inode_table_blocks
 }
 
 /// Dựng **block group descriptor** 32 byte cho một nhóm.
@@ -461,7 +461,7 @@ pub fn build_gdt_entry(
 /// * Nhóm khác: bắt đầu ngay bằng block bitmap.
 pub fn vi_tri_metadata(bc: &BoCuc, nhom: u32) -> (u32, u32, u32) {
     let start = nhom * bc.blocks_per_group;
-    let gdt_blocks = tinh_gdt_blocks(bc);
+    let gdt_blocks = compute_gdt_blocks(bc);
     // ⚠️ **LOI GOC lam e2fsck bao `bitmap conflicts`:**
     //   `Group 2's block bitmap at 65536 conflicts with some other fs block`
     //   (65536 = 2 * 32768 = **block dau cua nhom 2**)
@@ -796,7 +796,7 @@ pub const BLOCK_DU_LIEU_NHOM_0: u64 = 1 + 1 + 1024 + 1;
 /// ⚠️ **MOI nhóm** có superblock + GDT, không chỉ nhóm sparse: ta không bật
 /// `sparse_super` (feature_compat chỉ có HAS_JOURNAL). Xem [`vi_tri_metadata`].
 pub fn meta_of_nhom(bc: &BoCuc, nhom: u32) -> u64 {
-    let mut meta = 1 + tinh_gdt_blocks(bc) as u64 + 2 + bc.inode_table_blocks as u64;
+    let mut meta = 1 + compute_gdt_blocks(bc) as u64 + 2 + bc.inode_table_blocks as u64;
     if nhom == 0 {
         meta += BLOCK_DU_LIEU_NHOM_0;
     }
@@ -836,7 +836,7 @@ pub fn format<D: Write + Seek>(
     // Muốn journal 1024 block với block 1024 phải dùng **gián tiếp kép**.
     // Với block 4096: 12 + 1024 = 1036 >= 1024 ⇒ đủ bằng gián tiếp đơn.
     let block_size: u32 = if bytes >= 64 * 1024 * 1024 { 4096 } else { 1024 };
-    let bc = tinh_remove_cuc(bytes, block_size)?;
+    let bc = compute_layout(bytes, block_size)?;
     let bs = bc.block_size as u64;
 
     let write = |f: &mut D, vi: u64, d: &[u8]| -> Result<(), Ext4Error> {
@@ -888,7 +888,7 @@ pub fn format<D: Write + Seek>(
             // (d) superblock + GDT — MOI nhom deu co.
             {
                 let at = nhom as u64 * bc.blocks_per_group as u64 * bbs;
-                let total = (tinh_gdt_blocks(&bc) as u64 + 1) * bbs;
+                let total = (compute_gdt_blocks(&bc) as u64 + 1) * bbs;
                 let mut done: u64 = 0;
                 while done < total {
                     let n = (total - done).min(zero_buf.len() as u64);
@@ -958,7 +958,7 @@ pub fn format<D: Write + Seek>(
             &bc, nhom, bb, ib, it, free_blocks, free_inodes,
         ));
     }
-    if gdt.len() as u32 > tinh_gdt_blocks(&bc) * bc.block_size {
+    if gdt.len() as u32 > compute_gdt_blocks(&bc) * bc.block_size {
         return Err(Ext4Error::HinhHoc("bang GDT vuot so block da tinh".into()));
     }
 
@@ -1169,13 +1169,13 @@ mod tests {
 
     /// Cỡ block và số nhóm tính đúng cho các dung lượng thật.
     #[test]
-    fn remove_cuc_for_cac_build_flow_that() {
+    fn layout_for_every_real_flow() {
         for (bytes, mong_rename_bs) in [
             (1u64 << 30, 4096u32),
             (16 << 30, 4096),
             (256 << 30, 4096),
         ] {
-            let bc = tinh_remove_cuc(bytes, mong_rename_bs).unwrap();
+            let bc = compute_layout(bytes, mong_rename_bs).unwrap();
             assert_eq!(bc.block_size, mong_rename_bs);
             assert_eq!(bc.blocks_per_group, mong_rename_bs * 8);
             // blocks_count * block_size <= bytes
@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn moi_nhom_du_for_metadata() {
         for bs in [1024u32, 2048, 4096] {
-            let bc = tinh_remove_cuc(4 << 30, bs).unwrap();
+            let bc = compute_layout(4 << 30, bs).unwrap();
             assert!(
                 2 + bc.inode_table_blocks + 1 <= bc.blocks_per_group,
                 "block {bs}: 2+{} +1 > {}",
@@ -1206,21 +1206,21 @@ mod tests {
     /// Cỡ block lạ ⇒ từ chối.
     #[test]
     fn block_not_hop_le_bi_tu_choi() {
-        assert!(tinh_remove_cuc(1 << 30, 512).is_err());
-        assert!(tinh_remove_cuc(1 << 30, 8192).is_err());
-        assert!(tinh_remove_cuc(1 << 30, 1000).is_err());
+        assert!(compute_layout(1 << 30, 512).is_err());
+        assert!(compute_layout(1 << 30, 8192).is_err());
+        assert!(compute_layout(1 << 30, 1000).is_err());
     }
 
     /// Phân vùng quá nhỏ ⇒ từ chối.
     #[test]
     fn qua_small_bi_tu_choi() {
-        assert!(tinh_remove_cuc(4096, 4096).is_err());
+        assert!(compute_layout(4096, 4096).is_err());
     }
 
     /// `s_magic = 0xEF53` tại offset `0x38` — kernel dò chính chỗ này.
     #[test]
     fn superblock_magic_build_offset() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let sb = build_superblock(&bc, "SEZOY", [0x11; 16], 0);
         assert_eq!(sb.len(), 1024);
         assert_eq!(u16::from_le_bytes([sb[0x38], sb[0x39]]), EXT4_MAGIC);
@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn log_block_size_va_cluster_table_mutual() {
         for (bs, mong_rename) in [(1024u32, 0u32), (2048, 1), (4096, 2)] {
-            let bc = tinh_remove_cuc(1 << 30, bs).unwrap();
+            let bc = compute_layout(1 << 30, bs).unwrap();
             assert_eq!(bc.log_block_size, mong_rename, "block {bs}");
             let sb = build_superblock(&bc, "X", [0; 16], 0);
             let lb = u32::from_le_bytes([sb[0x18], sb[0x19], sb[0x1A], sb[0x1B]]);
@@ -1247,7 +1247,7 @@ mod tests {
     /// trúc tương ứng, kernel từ chối mount.
     #[test]
     fn feature_compat_only_has_journal_incompat_only_filetype() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let sb = build_superblock(&bc, "X", [0; 16], 0);
         let get = |off: usize| {
             u32::from_le_bytes([sb[off], sb[off + 1], sb[off + 2], sb[off + 3]])
@@ -1277,8 +1277,8 @@ mod tests {
     /// `s_journal_inum` = **8** (đặc tả `special_inodes`: *"8 — Journal inode"*)
     /// khi bật `HAS_JOURNAL`.
     #[test]
-    fn journal_inum_la_8_khi_bat_has_journal() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+    fn journal_inum_is_8_when_has_journal() {
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let sb = build_superblock(&bc, "X", [0; 16], 0);
         let compat = u32::from_le_bytes([sb[0x5C], sb[0x5D], sb[0x5E], sb[0x5F]]);
         let jinum = u32::from_le_bytes([sb[0xE0], sb[0xE1], sb[0xE2], sb[0xE3]]);
@@ -1294,7 +1294,7 @@ mod tests {
     /// magic thành `0x98393BC0` và từ chối journal.
     #[test]
     fn journal_superblock_big_endian() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let j = build_journal_superblock(&bc, [0x11; 16], 12);
         assert_eq!(j.len(), 1024);
         // `h_magic = 0xC03B3998` ghi BIG-endian ⇒ byte dau la `C0`.
@@ -1359,7 +1359,7 @@ mod tests {
     /// truc ma ta **chua dung** ⇒ bat len la kernel tu choi mount.
     #[test]
     fn incompat_only_filetype() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let sb = build_superblock(&bc, "X", [0; 16], 0);
         let v = u32::from_le_bytes([sb[0x60], sb[0x61], sb[0x62], sb[0x63]]);
         const FILETYPE: u32 = 0x2;
@@ -1388,29 +1388,29 @@ mod tests {
     #[test]
     fn free_blocks_table_total_moi_nhom() {
         for bytes in [1u64 << 30, 8 << 30, 64 << 30] {
-            let bc = tinh_remove_cuc(bytes, 4096).unwrap();
+            let bc = compute_layout(bytes, 4096).unwrap();
             let sb = build_superblock(&bc, "X", [0; 16], 0);
             let total = u32::from_le_bytes([sb[4], sb[5], sb[6], sb[7]]);
-            let tu_do = u32::from_le_bytes([sb[0x0C], sb[0x0D], sb[0x0E], sb[0x0F]]);
+            let from_that = u32::from_le_bytes([sb[0x0C], sb[0x0D], sb[0x0E], sb[0x0F]]);
 
             let total_follow_nhom: u64 = (0..bc.groups)
                 .map(|n| block_inside_of_nhom(&bc, n) as u64)
                 .sum();
             assert_eq!(
-                tu_do as u64, total_follow_nhom,
+                from_that as u64, total_follow_nhom,
                 "free_blocks phai = tong moi nhom"
             );
-            assert!(tu_do <= total, "{tu_do} > {total}");
+            assert!(from_that <= total, "{from_that} > {total}");
         }
     }
 
     /// `s_first_data_block` = 1 với block 1024, = 0 với block khác (theo bảng).
     #[test]
     fn first_data_block_follow_co_block() {
-        let b1 = tinh_remove_cuc(1 << 30, 1024).unwrap();
+        let b1 = compute_layout(1 << 30, 1024).unwrap();
         let s1 = build_superblock(&b1, "X", [0; 16], 0);
         assert_eq!(u32::from_le_bytes([s1[0x14], s1[0x15], s1[0x16], s1[0x17]]), 1);
-        let b4 = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let b4 = compute_layout(1 << 30, 4096).unwrap();
         let s4 = build_superblock(&b4, "X", [0; 16], 0);
         assert_eq!(u32::from_le_bytes([s4[0x14], s4[0x15], s4[0x16], s4[0x17]]), 0);
     }
@@ -1418,7 +1418,7 @@ mod tests {
     /// `s_inode_size` = 256 và `s_rev_level` = DYNAMIC_REV (bắt buộc để có trường này).
     #[test]
     fn inode_size_va_rev_level() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let sb = build_superblock(&bc, "X", [0; 16], 0);
         assert_eq!(u16::from_le_bytes([sb[0x58], sb[0x59]]), 256);
         assert_eq!(
@@ -1435,7 +1435,7 @@ mod tests {
     /// Nhãn volume ghi đúng, tối đa 15 ký tự + NUL.
     #[test]
     fn label_volume_toi_da_15_ky_tu() {
-        let bc = tinh_remove_cuc(1 << 30, 4096).unwrap();
+        let bc = compute_layout(1 << 30, 4096).unwrap();
         let sb = build_superblock(&bc, "SEZOY_DATA_PARTITION_LONG", [0; 16], 0);
         let vn = &sb[0x78..0x88];
         assert_eq!(vn[15], 0, "phai co NUL cuoi");
@@ -1467,9 +1467,9 @@ mod tests {
     #[test]
     fn gdt_du_for_moi_nhom() {
         for bytes in [1u64 << 30, 64 << 30, 1024 << 30] {
-            let bc = tinh_remove_cuc(bytes, 4096).unwrap();
+            let bc = compute_layout(bytes, 4096).unwrap();
             let gdt_bytes = bc.groups as u64 * 32;
-            let co = tinh_gdt_blocks(&bc) as u64 * 4096;
+            let co = compute_gdt_blocks(&bc) as u64 * 4096;
             assert!(co >= gdt_bytes, "GDT {co} < can {gdt_bytes}");
             assert!(co - gdt_bytes < 4096, "GDT thua qua nhieu");
         }
@@ -1478,7 +1478,7 @@ mod tests {
     /// Vị trí metadata **không được chồng** lên nhau và nằm trong nhóm.
     #[test]
     fn vi_tri_metadata_not_chong() {
-        let bc = tinh_remove_cuc(64 << 30, 4096).unwrap();
+        let bc = compute_layout(64 << 30, 4096).unwrap();
         for nhom in [0u32, 1, 2, 3] {
             let (bb, ib, it) = vi_tri_metadata(&bc, nhom);
             let start = nhom * bc.blocks_per_group;

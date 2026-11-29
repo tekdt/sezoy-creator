@@ -282,8 +282,8 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
 
     let mut write_subject = Vec::new();
     for (i, v) in vols.iter().enumerate() {
-        let la_esp = i == 0 && vols.len() > 1;
-        if la_esp {
+        let is_esp = i == 0 && vols.len() > 1;
+        if is_esp {
             // ESP: gỡ mọi ký tự đã bị kernel gán.
             if let Some(kt) = drivemount::drive_letter_of(v) {
                 match drivemount::remove_drive_letter(v) {
@@ -602,12 +602,12 @@ fn write_esp_content<D: Read + Write + Seek>(
     })?;
 
     // ---------- Giai đoạn B: sửa `.`/`..` theo đặc tả ----------
-    let mut vung2 = VungPhanVung::new(&mut *d, offset, bytes).map_err(|e| error_io(g, e))?;
-    crate::fatfix::fix_entry_dot(&mut vung2).map_err(|e| WorkflowError::GiaiDoanThatBai {
+    let mut region2 = VungPhanVung::new(&mut *d, offset, bytes).map_err(|e| error_io(g, e))?;
+    crate::fatfix::fix_dot_entries(&mut region2).map_err(|e| WorkflowError::GiaiDoanThatBai {
         phase: g,
         reason_do: format!("sua muc '.'/'..': {e}"),
     })?;
-    crate::fatfix::write_fsinfo(&mut vung2).map_err(|e| WorkflowError::GiaiDoanThatBai {
+    crate::fatfix::write_fsinfo(&mut region2).map_err(|e| WorkflowError::GiaiDoanThatBai {
         phase: g,
         reason_do: format!("ghi FSInfo: {e}"),
     })?;
@@ -694,7 +694,7 @@ mod tests {
     /// Lỗi `OD-158`: USB 4 GB chỉ có ESP vì phân vùng DATA không bao giờ được
     /// tạo. Test này ghim rằng DATA luôn tồn tại và luôn được định dạng.
     #[test]
-    fn luon_create_ca_esp_va_data() {
+    fn always_creates_both_esp_and_data() {
         let file = vec![(
             "boot/grub/grub.cfg".to_string(),
             b"set default=0\n".to_vec(),

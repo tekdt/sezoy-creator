@@ -70,7 +70,7 @@ impl core::fmt::Display for DonError {
             DonError::KhongPhaiThietBi(d) => write!(f, "khong phai thiet bi: {d:?}"),
             DonError::KhongBietDoDai => write!(
                 f,
-                "khong biet do dai thiet bi — khong xoa duoc vung du phong o cuoi"
+                "khong biet do dai thiet bi — khong xoa duoc vung du phong o tail_of"
             ),
             DonError::QuaNho { bytes, need } => {
                 write!(f, "thiet bi {bytes} byte qua nho (can >= {need})")
@@ -153,7 +153,7 @@ pub fn wipe_device(path: &str, total_byte: u64, ss: SectorSize) -> Result<KetQua
     let not_start = vec![0u8; (SECTOR_DAU * ssb) as usize];
     write_build_block(&mut f, 0, &not_start, ssb)?;
 
-    // Vung cuoi: header + mang entry du phong.
+    // Vung tail_of: header + mang entry du phong.
     let vi_tri_end = (total_sector - end) * ssb;
     let not_end = vec![0u8; (end * ssb) as usize];
     write_build_block(&mut f, vi_tri_end, &not_end, ssb)?;
@@ -264,7 +264,7 @@ mod tests {
             v[511] = 0xAA;
             // Dat "EFI PART" @LBA1.
             v[512..520].copy_from_slice(b"EFI PART");
-            // Dat GPT du phong o cuoi.
+            // Dat GPT du phong o tail_of.
             let n = v.len();
             v[n - 512..n - 504].copy_from_slice(b"EFI PART");
         }
@@ -275,13 +275,13 @@ mod tests {
         let n = v.len();
         assert!(
             v[n - 33 * 512..].iter().all(|x| *x == 0),
-            "vung cuoi phai sach"
+            "vung tail_of phai sach"
         );
     }
 
     /// **Bat bien voi 4Kn**: tren sector 4096, vung xoa tinh theo 4096.
     #[test]
-    fn tinh_build_on_4kn() {
+    fn works_on_4kn() {
         let mut a = Cursor::new(vec![0u8; 8 * 1024 * 1024]);
         {
             let v = a.get_mut();
@@ -303,9 +303,9 @@ mod tests {
         assert!(matches!(e, Err(DonError::QuaNho { .. })), "{e:?}");
     }
 
-    /// `tong_byte = 0` => tu choi (khong biet do dai thi khong xoa duoc cuoi).
+    /// `tong_byte = 0` => tu choi (khong biet do dai thi khong xoa duoc tail_of).
     #[test]
-    fn not_known_do_dai_bi_tu_choi() {
+    fn unknown_length_is_rejected() {
         let mut a = anh(1024 * 1024);
         let e = wipe_device_cursor(&mut a, 0, SectorSize::S512);
         assert_eq!(e, Err(DonError::KhongBietDoDai));
@@ -325,8 +325,8 @@ mod tests {
     fn tail_region_covers_32_sectors() {
         for ss in [SectorSize::S512, SectorSize::S4096] {
             let ssb = ss.bytes_u64();
-            let tong = 1024 * 1024 * 1024u64 / ssb * ssb;
-            let c = tail_region(tong, ss);
+            let buf_len = 1024 * 1024 * 1024u64 / ssb * ssb;
+            let c = tail_region(buf_len, ss);
             assert!(c >= 33, "must extra header + 32 sector carry, duoc {c}");
         }
     }
@@ -339,26 +339,26 @@ mod tests {
         ss: SectorSize,
     ) -> Result<KetQuaDon, DonError> {
         let ssb = ss.bytes_u64();
-        let tong_sector = tong_byte / ssb;
-        let cuoi = tail_region(tong_byte, ss);
+        let total_sector = tong_byte / ssb;
+        let tail_of = tail_region(tong_byte, ss);
         if tong_byte == 0 {
             return Err(DonError::KhongBietDoDai);
         }
-        if cuoi == 0 || tong_sector <= SECTOR_DAU {
+        if tail_of == 0 || total_sector <= SECTOR_DAU {
             return Err(DonError::QuaNho {
                 bytes: tong_byte,
                 need: (SECTOR_DAU + 33) * ssb,
             });
         }
-        let khong_dau = vec![0u8; (SECTOR_DAU * ssb) as usize];
-        write_build_block(a, 0, &khong_dau, ssb)?;
-        let vi_tri_cuoi = (tong_sector - cuoi) * ssb;
-        let khong_cuoi = vec![0u8; (cuoi * ssb) as usize];
-        write_build_block(a, vi_tri_cuoi, &khong_cuoi, ssb)?;
+        let zero_head = vec![0u8; (SECTOR_DAU * ssb) as usize];
+        write_build_block(a, 0, &zero_head, ssb)?;
+        let tail_pos = (total_sector - tail_of) * ssb;
+        let zero_tail = vec![0u8; (tail_of * ssb) as usize];
+        write_build_block(a, tail_pos, &zero_tail, ssb)?;
         Ok(KetQuaDon {
             sector_start: SECTOR_DAU,
-            sector_end: cuoi,
-            total_byte: (SECTOR_DAU + cuoi) * ssb,
+            sector_end: tail_of,
+            total_byte: (SECTOR_DAU + tail_of) * ssb,
         })
     }
 }

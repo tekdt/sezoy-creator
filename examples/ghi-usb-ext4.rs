@@ -115,8 +115,8 @@ fn run() -> Result<(), String> {
             println!("   {v} dang co {kt}:");
             // ESP la phan vung DAU; go het ky tu cua no.
             // Cach phan biet: doc kich thuoc — ESP 64 MB, DATA > 1 GB.
-            let la_esp = volume_small_hon(v, 128 * 1024 * 1024);
-            if la_esp {
+            let is_esp = volume_small_hon(v, 128 * 1024 * 1024);
+            if is_esp {
                 match sezoy_creator::drivemount::remove_drive_letter(v) {
                     Ok(n) => println!("   -> GO {kt}: (ESP, {n} diem gan)"),
                     Err(e) => println!("   -> go that bai: {e}"),

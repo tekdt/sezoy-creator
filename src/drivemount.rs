@@ -2,8 +2,8 @@
 //!
 //! # Nguyên tắc (owner, 2026-11-27)
 //!
-//! > *"theo hành vi thì khi vừa nhả ra, kernel windows sẽ tự gán ký tự. Nên tôi
-//! > nghĩ, có logic kiểm tra xem khi nhả handle ra thì windows có gán hay không,
+//! > *"theo hành vi thì khi vừa nhả out_buf, kernel windows sẽ tự gán ký tự. Nên tôi
+//! > nghĩ, có logic kiểm tra xem khi nhả handle out_buf thì windows có gán hay không,
 //! > nếu đã gán thì không cần gán nữa, chỉ khi chờ quá lâu mới gán thôi"*
 //!
 //! Đây mới là hành vi đúng. Bản trước gán **vô điều kiện** ngay sau khi nhả ⇒
@@ -112,7 +112,7 @@ pub fn pick_drive_letter(da_build: u32) -> Result<char, KyTuKetQua> {
 struct MountManager(HANDLE);
 
 impl MountManager {
-    fn mo() -> Result<Self, u32> {
+    fn open() -> Result<Self, u32> {
         let w = wide(MOUNTMGR_DEVICE);
         let h = unsafe {
             CreateFileW(
@@ -131,7 +131,7 @@ impl MountManager {
         Ok(MountManager(h))
     }
 
-    fn ioctl(&self, ma: u32, into: &[u8], ra: &mut [u8]) -> Result<u32, u32> {
+    fn ioctl(&self, ma: u32, into: &[u8], out_buf: &mut [u8]) -> Result<u32, u32> {
         let mut tra_ve: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
@@ -143,12 +143,12 @@ impl MountManager {
                     into.as_ptr() as *const c_void
                 },
                 into.len() as u32,
-                if ra.is_empty() {
+                if out_buf.is_empty() {
                     core::ptr::null_mut()
                 } else {
-                    ra.as_mut_ptr() as *mut c_void
+                    out_buf.as_mut_ptr() as *mut c_void
                 },
-                ra.len() as u32,
+                out_buf.len() as u32,
                 &mut tra_ve,
                 core::ptr::null_mut(),
             )
@@ -186,7 +186,7 @@ fn form_mount_manager(volume: &str) -> String {
 /// Hỏi Mount Manager: `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH` trả danh sách điểm
 /// gắn; điểm dạng `\??\X:` nghĩa là volume đang có ký tự `X:`.
 pub fn drive_letter_of(volume: &str) -> Option<char> {
-    let mm = MountManager::mo().ok()?;
+    let mm = MountManager::open().ok()?;
     let dev = form_mount_manager(volume);
     let b: Vec<u16> = dev.encode_utf16().collect();
 
@@ -200,17 +200,17 @@ pub fn drive_letter_of(volume: &str) -> Option<char> {
         push_u16(&mut q, *x);
     }
 
-    let mut ra = vec![0u8; 8 * 1024];
-    let n = mm.ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &q, &mut ra).ok()?;
+    let mut out_buf = vec![0u8; 8 * 1024];
+    let n = mm.ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &q, &mut out_buf).ok()?;
     if (n as usize) < 8 {
         return None;
     }
-    let msz = u16::from_le_bytes([ra[0], ra[1]]) as usize;
+    let msz = u16::from_le_bytes([out_buf[0], out_buf[1]]) as usize;
     if msz == 0 || 8 + msz > n as usize {
         return None;
     }
     // MultiSz: chuoi wide, ket thuc bang `\0`; quet tim `\??\X:`.
-    let region: Vec<u16> = ra[8..8 + msz]
+    let region: Vec<u16> = out_buf[8..8 + msz]
         .as_chunks::<2>().0.iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
@@ -240,7 +240,7 @@ pub fn drive_letter_of(volume: &str) -> Option<char> {
 /// WCHAR  SymbolicLinkNameAndDeviceName[];
 /// ```
 pub fn assign_drive_letter(volume: &str, drive_letter: char) -> Result<(), String> {
-    let mm = MountManager::mo().map_err(|e| format!("MountPointManager error {e}"))?;
+    let mm = MountManager::open().map_err(|e| format!("MountPointManager error {e}"))?;
     let diem = format!("\\??\\{}:", drive_letter.to_ascii_uppercase());
     let dev = form_mount_manager(volume);
 
@@ -274,7 +274,7 @@ pub fn assign_drive_letter(volume: &str, drive_letter: char) -> Result<(), Strin
 ///
 /// ## Cách làm (đã đo)
 ///
-/// Hỏi Mount Manager danh sách điểm gắn, **lọc ra điểm trỏ volume này** (so theo
+/// Hỏi Mount Manager danh sách điểm gắn, **lọc out_buf điểm trỏ volume này** (so theo
 /// đuôi `Volume{guid}`), rồi gửi `IOCTL_MOUNTMGR_DELETE_POINTS` với **chỉ các
 /// điểm đó**.
 ///
@@ -282,7 +282,7 @@ pub fn assign_drive_letter(volume: &str, drive_letter: char) -> Result<(), Strin
 /// **mọi** điểm gắn của cả máy, gửi lại sẽ **xoá ký tự của ổ khác** — thao tác
 /// phá hoại.
 pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
-    let mm = MountManager::mo().map_err(|e| format!("MountPointManager error {e}"))?;
+    let mm = MountManager::open().map_err(|e| format!("MountPointManager error {e}"))?;
     let dev = form_mount_manager(volume);
     // Chi lay phan `Volume{guid}` de so khop.
     let lock = dev
@@ -292,9 +292,9 @@ pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
 
     // B1: lay TOAN BO diem gan cua may.
     // `MOUNTMGR_MOUNT_POINT` rong = "tat ca".
-    let mut ra = vec![0u8; 64 * 1024];
+    let mut out_buf = vec![0u8; 64 * 1024];
     let n = mm
-        .ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &[], &mut ra)
+        .ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &[], &mut out_buf)
         .map_err(|e| format!("QUERY tat ca error {e}"))?;
     if (n as usize) < 8 {
         return Ok(0);
@@ -305,7 +305,7 @@ pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
     //   MOUNTMGR_MOUNT_POINT MountPoints[];
     // MOUNTMGR_MOUNT_POINT = 5 x u16 (Offset/Length cua 3 ten + Reserved) = 20 B.
     // Moi ten nam trong phan du lieu, offset TU DAU buffer.
-    let so_diem = u32::from_le_bytes([ra[0], ra[1], ra[2], ra[3]]) as usize;
+    let so_diem = u32::from_le_bytes([out_buf[0], out_buf[1], out_buf[2], out_buf[3]]) as usize;
     if so_diem == 0 {
         return Ok(0);
     }
@@ -337,20 +337,20 @@ pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
         if o + 20 > n as usize {
             break;
         }
-        let sl_name_off = u16::from_le_bytes([ra[o], ra[o + 1]]) as usize;
-        let sl_name_len = u16::from_le_bytes([ra[o + 2], ra[o + 3]]) as usize;
-        let dev_name_off = u16::from_le_bytes([ra[o + 4], ra[o + 5]]) as usize;
-        let dev_name_len = u16::from_le_bytes([ra[o + 6], ra[o + 7]]) as usize;
-        let dev = read_name(&ra[..n as usize], dev_name_off, dev_name_len);
+        let sl_name_off = u16::from_le_bytes([out_buf[o], out_buf[o + 1]]) as usize;
+        let sl_name_len = u16::from_le_bytes([out_buf[o + 2], out_buf[o + 3]]) as usize;
+        let dev_name_off = u16::from_le_bytes([out_buf[o + 4], out_buf[o + 5]]) as usize;
+        let dev_name_len = u16::from_le_bytes([out_buf[o + 6], out_buf[o + 7]]) as usize;
+        let dev = read_name(&out_buf[..n as usize], dev_name_off, dev_name_len);
         if !dev.contains(&lock) {
             continue;
         }
-        let diem = read_name(&ra[..n as usize], sl_name_off, sl_name_len);
+        let diem = read_name(&out_buf[..n as usize], sl_name_off, sl_name_len);
         // Chi quan tam diem dang `\??\X:`.
-        let la_ky_tu = diem.starts_with(r"\??\") && diem.ends_with(':');
-        if la_ky_tu {
+        let is_letter = diem.starts_with(r"\??\") && diem.ends_with(':');
+        if is_letter {
             // Dung lai chinh 20 byte nay (offset da tro dung vao buffer goc).
-            choose.push(ra[o..o + 20].to_vec());
+            choose.push(out_buf[o..o + 20].to_vec());
         }
     }
     if choose.is_empty() {
@@ -371,10 +371,10 @@ pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
         let sl_len = u16::from_le_bytes([d[2], d[3]]) as usize;
         let de_off = u16::from_le_bytes([d[4], d[5]]) as usize;
         let de_len = u16::from_le_bytes([d[6], d[7]]) as usize;
-        let sl = ra
+        let sl = out_buf
             .get(sl_off..sl_off + sl_len)
             .ok_or_else(|| format!("offset name diem assign {sl_off}+{sl_len} outside buffer"))?;
-        let de = ra
+        let de = out_buf
             .get(de_off..de_off + de_len)
             .ok_or_else(|| format!("offset name device bi {de_off}+{de_len} outside buffer"))?;
         let mut h = [0u8; 20];

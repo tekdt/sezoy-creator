@@ -1,4 +1,4 @@
-//! `mediapipe-test` — chay `tao_media` ra FILE ANH de kiem bang cong cu ngoai.
+//! `mediapipe-test` — chay `tao_media` out_path FILE ANH de kiem bang cong cu ngoai.
 use std::io::{Seek, SeekFrom};
 
 struct Tep {
@@ -44,7 +44,7 @@ impl Seek for Tep {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let ra = a
+    let out_path = a
         .get(1)
         .cloned()
         .unwrap_or("D:/sezoy-lab/partres/out/pipe.img".into());
@@ -64,7 +64,7 @@ fn main() {
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&ra)
+        .open(&out_path)
         .unwrap();
     f.set_len(bytes).unwrap();
     let mut t = Tep {
@@ -78,7 +78,7 @@ fn main() {
         b"set default=0\n".to_vec(),
     )];
     let y = sezoy_creator::mediapipe::YeuCauMedia {
-        device: &ra,
+        device: &out_path,
         total_byte: bytes,
         table: if gpt {
             sezoy_creator::table::TableKind::Gpt
@@ -96,7 +96,7 @@ fn main() {
         Ok(kq) => {
             println!(
                 "PASS {} ({mb} MB, {:?}, {})",
-                ra, kq.table, kq.determine_form_data
+                out_path, kq.table, kq.determine_form_data
             );
             println!(
                 "   ESP  @ {:>10} .. {:>10}  ({} B)",

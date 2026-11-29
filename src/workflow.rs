@@ -215,7 +215,7 @@ impl<'a> Chay<'a> {
     }
 
     /// Báo tiến độ theo **byte** — dạng chính cho bước chép file.
-    pub fn tien_do_byte(&mut self, da: u64, total: u64) -> Result<(), WorkflowError> {
+    pub fn progress_bytes(&mut self, da: u64, total: u64) -> Result<(), WorkflowError> {
         if self.follow_rename.cancelled() {
             return Err(WorkflowError::BiHuy(self.phase));
         }
@@ -299,7 +299,7 @@ mod tests {
     /// Thanh chạy mà giật lùi là lỗi thấy được. Test ghim điều đó qua **toàn
     /// bộ** các giai đoạn theo thứ tự thật.
     #[test]
-    fn tien_do_increase_don_condition_qua_moi_giai_doan() {
+    fn progress_increases_through_every_phase() {
         let mut g = GhiLai::default();
         {
             let mut c = Chay::moi(&mut g);
@@ -372,7 +372,7 @@ mod tests {
             let mut c = Chay::moi(&mut g);
             c.enter(GiaiDoan::GhiNoiDungBoot).unwrap();
             for da in [0u64, 25, 50, 75, 100] {
-                c.tien_do_byte(da, 100).unwrap();
+                c.progress_bytes(da, 100).unwrap();
             }
         }
         let a = GiaiDoan::GhiNoiDungBoot.part_tram_bat_start();
@@ -387,7 +387,7 @@ mod tests {
 
     /// Huỷ phải dừng **ngay** giai đoạn kế tiếp, báo đúng giai đoạn đã dừng.
     #[test]
-    fn huy_build_flow_va_report_build_giai_doan() {
+    fn cancel_stops_flow_and_reports_phase() {
         let mut g = GhiLai {
             huy_after: Some(2),
             ..Default::default()
@@ -434,7 +434,7 @@ mod tests {
 
     /// Nhãn hiển thị phải là **tiếng Anh** (plan: log/GUI tiếng Anh).
     #[test]
-    fn label_show_thi_la_language_anh() {
+    fn label_is_english() {
         for gd in [
             GiaiDoan::KiemTraThietBi,
             GiaiDoan::DinhDangData,

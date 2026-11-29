@@ -173,7 +173,7 @@ pub const MFTMIRR_ENTRIES: u64 = 4;
 /// `$Boot` — `$Boot` là entry 7 nhưng dữ liệu của nó ở cluster 0, và 4 cluster
 /// đầu dành cho metadata khởi động). Ta dùng **LCN 4** cho `$MFT` và
 /// `$MFTMirr` ở **giữa volume** (mẫu: `total_clusters/2`).
-pub fn tinh_remove_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
+pub fn compute_layout(bytes: u64) -> Result<BoCuc, NtfsError> {
     let sector_bytes = 512u32;
     let cluster_bytes: u32 = if bytes <= 512 * 1024 * 1024 {
         4096
@@ -623,8 +623,8 @@ pub fn fn_data(
     attrs: u32,
     name: &str,
 ) -> Vec<u8> {
-    let u16ten: Vec<u16> = name.encode_utf16().collect();
-    let mut d = vec![0u8; 66 + u16ten.len() * 2];
+    let name_u16: Vec<u16> = name.encode_utf16().collect();
+    let mut d = vec![0u8; 66 + name_u16.len() * 2];
     w64(&mut d, 0x00, parent_ref);
     for o in [0x08, 0x10, 0x18, 0x20] {
         w64(&mut d, o, filetime);
@@ -632,9 +632,9 @@ pub fn fn_data(
     w64(&mut d, 0x28, alloc_size);
     w64(&mut d, 0x30, file_size);
     w32(&mut d, 0x38, attrs);
-    d[0x40] = u16ten.len() as u8;
+    d[0x40] = name_u16.len() as u8;
     d[0x41] = 3; // WIN32_AND_DOS
-    for (k, c) in u16ten.iter().enumerate() {
+    for (k, c) in name_u16.iter().enumerate() {
         w16(&mut d, 0x42 + k * 2, *c);
     }
     d
@@ -880,7 +880,7 @@ pub fn format<D: Write + Seek>(
     serial: u64,
     filetime: u64,
 ) -> Result<BoCuc, NtfsError> {
-    let bc = tinh_remove_cuc(bytes)?;
+    let bc = compute_layout(bytes)?;
     let cs = bc.cluster_bytes as u64;
     let rec = bc.mft_record_bytes as usize;
 
@@ -1776,9 +1776,9 @@ mod tests {
 
     /// Bố cục: `$MFT` và `$MFTMirr` phải nằm **trong** volume, không chồng nhau.
     #[test]
-    fn remove_cuc_inside_volume_va_not_chong() {
+    fn layout_inside_volume_without_overlap() {
         for bytes in [200u64 << 20, 1 << 30, 8 << 30] {
-            let bc = tinh_remove_cuc(bytes).unwrap();
+            let bc = compute_layout(bytes).unwrap();
             assert_eq!(bc.sector_bytes, 512);
             assert!(bc.cluster_bytes.is_power_of_two());
             assert_eq!(
@@ -1801,7 +1801,7 @@ mod tests {
     /// Volume header: cac truong **hang so** theo dac ta + mau `mkntfs`.
     #[test]
     fn volume_header_build_hang_so() {
-        let bc = tinh_remove_cuc(200 << 20).unwrap();
+        let bc = compute_layout(200 << 20).unwrap();
         let v = build_volume_header(&bc, 0x5fe9ce3563a4257c);
         assert_eq!(&v[0..3], &[0xEB, 0x52, 0x90], "jmp 0x52 + nop");
         assert_eq!(&v[3..11], b"NTFS    ", "OEM");
@@ -1832,7 +1832,7 @@ mod tests {
     /// `total_sectors`, `MFT cluster`, `MFTMirr cluster` ghi đúng.
     #[test]
     fn volume_header_write_build_vi_tri_mft() {
-        let bc = tinh_remove_cuc(200 << 20).unwrap();
+        let bc = compute_layout(200 << 20).unwrap();
         let v = build_volume_header(&bc, 0x1234);
         assert_eq!(
             u64::from_le_bytes(v[40..48].try_into().unwrap()),

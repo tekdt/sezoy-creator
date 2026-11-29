@@ -93,15 +93,15 @@ fn read_bpb<D: Read + Seek>(v: &mut D) -> Result<Option<Bpb>, String> {
 /// chỉ gắn với **một** mục tên ngắn nên **không** áp dụng cho `.`/`..`.
 ///
 /// Trả số thư mục đã sửa (`0` nếu volume không phải FAT32 — bỏ qua, không lỗi).
-pub fn fix_entry_dot<D: Read + Write + Seek>(v: &mut D) -> Result<usize, String> {
+pub fn fix_dot_entries<D: Read + Write + Seek>(v: &mut D) -> Result<usize, String> {
     let Some(bp) = read_bpb(v)? else {
         return Ok(0);
     };
     let cs = bp.bps * bp.spc;
     let limit = {
-        let cu = v.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        let cur_pos = v.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         v.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        cu
+        cur_pos
     };
 
     // --- Kiểm biên bắt buộc: trả lỗi rõ thay vì `failed to fill whole buffer` ---

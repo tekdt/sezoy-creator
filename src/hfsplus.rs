@@ -175,7 +175,7 @@ impl BoCuc {
 ///
 /// Số node mỗi B-tree: đủ để cây hoạt động và để `fsck` chấp nhận, nhưng không
 /// phí như `mkfs` (nó cấp 400 node ≈ 1.6 MB cho mỗi cây).
-pub fn tinh_remove_cuc(bytes: u64) -> Result<BoCuc, HfsError> {
+pub fn compute_layout(bytes: u64) -> Result<BoCuc, HfsError> {
     const BLOCK: u32 = 4096;
     let total_blocks = (bytes / BLOCK as u64) as u32;
     if total_blocks < MIN_BLOCKS {
@@ -552,7 +552,7 @@ pub fn format<D: Write + Seek>(
     label: &str,
     now: u32,
 ) -> Result<BoCuc, HfsError> {
-    let bc = tinh_remove_cuc(bytes)?;
+    let bc = compute_layout(bytes)?;
     let bs = bc.block_size as u64;
     let ns = bc.node_size as u64;
     let ngay = now.wrapping_add(HFS_EPOCH_OFFSET);
@@ -660,8 +660,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remove_cuc_200mb_build_geometry_geometry() {
-        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+    fn layout_200mb_geometry() {
+        let bc = compute_layout(200 * 1024 * 1024).unwrap();
         assert_eq!(bc.block_size, 4096);
         assert_eq!(bc.total_blocks, 51200);
         // Metadata khong duoc chong len nhau.
@@ -674,12 +674,12 @@ mod tests {
 
     #[test]
     fn tu_choi_volume_qua_small() {
-        assert!(tinh_remove_cuc(1024 * 1024).is_err());
+        assert!(compute_layout(1024 * 1024).is_err());
     }
 
     #[test]
     fn volume_header_build_hang_so() {
-        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let bc = compute_layout(200 * 1024 * 1024).unwrap();
         let v = build_volume_header(&bc, "SEZOY_DATA", 0);
         assert_eq!(v.len(), 512);
         assert_eq!(&v[0..2], &[0x48, 0x2B]); // 'H+'
@@ -695,7 +695,7 @@ mod tests {
     /// `freeBlocks` phai khop **chinh xac** so bit 0 trong bitmap.
     #[test]
     fn free_blocks_khop_bitmap() {
-        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let bc = compute_layout(200 * 1024 * 1024).unwrap();
         let v = build_volume_header(&bc, "X", 0);
         let free = u32::from_be_bytes([v[0x30], v[0x31], v[0x32], v[0x33]]);
         let bmp = build_allocation_file(&bc);
@@ -711,7 +711,7 @@ mod tests {
     /// Bitmap phai danh dau block 0 va block cuoi.
     #[test]
     fn bitmap_danh_start_block_0_va_end() {
-        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let bc = compute_layout(200 * 1024 * 1024).unwrap();
         let bmp = build_allocation_file(&bc);
         assert_ne!(bmp[0] & 0x80, 0, "block 0 phai da dung");
         let end = bc.total_blocks - 1;
@@ -725,7 +725,7 @@ mod tests {
     /// Bang offset doc nguoc tu cuoi node — kiem bang cach doc lai.
     #[test]
     fn table_offset_read_lai_build() {
-        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let bc = compute_layout(200 * 1024 * 1024).unwrap();
         let so = SoBTree {
             tree_depth: 0,
             root_node: 0,
@@ -749,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_key_build_do_dai() {
+    fn catalog_key_length() {
         let k = build_catalog_key(1, "SEZOY_DATA");
         // keyLength = 6 + 2*10 = 26
         assert_eq!(u16::from_be_bytes([k[0], k[1]]), 26);
@@ -759,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_record_empty_build_do_dai() {
+    fn thread_record_empty_length() {
         let t = build_thread_record(rec::FOLDER_THREAD, 1, "");
         assert_eq!(t.len(), 10);
         assert_eq!(u16::from_be_bytes([t[0], t[1]]), rec::FOLDER_THREAD);

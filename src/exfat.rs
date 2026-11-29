@@ -106,7 +106,7 @@ impl BoCuc {
 /// `FatLength` phụ thuộc `ClusterCount`, mà `ClusterCount` lại phụ thuộc
 /// `ClusterHeapOffset` (= sau FAT) tức phụ thuộc `FatLength` ⇒ **lặp** vài vòng
 /// cho tới khi ổn định. Làm một phát là ra số sai.
-pub fn tinh_remove_cuc(bytes: u64, sector: u64) -> Result<BoCuc, ExfatError> {
+pub fn compute_layout(bytes: u64, sector: u64) -> Result<BoCuc, ExfatError> {
     if !(512..=4096).contains(&sector) || !sector.is_power_of_two() {
         return Err(ExfatError::SectorKhongHopLe(sector));
     }
@@ -290,7 +290,7 @@ pub fn format<D: Write + Seek>(
     bytes: u64,
     serial: u32,
 ) -> Result<BoCuc, ExfatError> {
-    let bc = tinh_remove_cuc(bytes, SECTOR)?;
+    let bc = compute_layout(bytes, SECTOR)?;
     let ss = SECTOR;
     let spc = 1u64 << bc.cluster_shift;
 
@@ -336,11 +336,11 @@ pub fn format<D: Write + Seek>(
     let zero2 = vec![0u8; (2 * ss) as usize];
 
     // ---------- 4. Boot checksum (sector 11) ----------
-    let mut vung11 = Vec::with_capacity((11 * ss) as usize);
-    vung11.extend_from_slice(&boot);
-    vung11.extend_from_slice(&ext);
-    vung11.extend_from_slice(&zero2);
-    let ck = checksum_boot(&vung11, ss);
+    let mut region11 = Vec::with_capacity((11 * ss) as usize);
+    region11.extend_from_slice(&boot);
+    region11.extend_from_slice(&ext);
+    region11.extend_from_slice(&zero2);
+    let ck = checksum_boot(&region11, ss);
     let mut cks = vec![0u8; ss as usize];
     for i in 0..(ss as usize / 4) {
         cks[i * 4..i * 4 + 4].copy_from_slice(&ck.to_le_bytes());
@@ -459,7 +459,7 @@ mod tests {
     /// Đây là bất biến bản đầu vi phạm (`ClusterHeapOffset=1` trong khi FAT dài
     /// 720384 sector) ⇒ Windows coi volume là RAW.
     #[test]
-    fn remove_cuc_nhat_consistent() {
+    fn layout_is_consistent() {
         for bytes in [
             1u64 << 30,
             4 << 30,
@@ -467,7 +467,7 @@ mod tests {
             64 << 30,
             200 << 30,
         ] {
-            let bc = tinh_remove_cuc(bytes, 512).unwrap();
+            let bc = compute_layout(bytes, 512).unwrap();
             assert_eq!(
                 bc.cluster_heap_offset as u64,
                 bc.fat_offset as u64 + bc.fat_length as u64,
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn fat_du_for_moi_cluster() {
         for bytes in [1u64 << 30, 64 << 30, 2000 << 30] {
-            let bc = tinh_remove_cuc(bytes, 512).unwrap();
+            let bc = compute_layout(bytes, 512).unwrap();
             let need = (bc.cluster_count as u64 + 2) * 4;
             let co = bc.fat_length as u64 * 512;
             assert!(co >= need, "FAT {co} < can {need}");
@@ -501,24 +501,24 @@ mod tests {
     fn qua_small_bi_tu_choi() {
         // 1 MiB VAN du (256 cum 4 KiB) — do that trong lan dau chay test nay:
         // toi gia dinh no se fail va da sai. Nguong that phai nho hon ~100 KiB.
-        assert!(tinh_remove_cuc(1024 * 1024, 512).is_ok(), "1 MiB phai du");
+        assert!(compute_layout(1024 * 1024, 512).is_ok(), "1 MiB phai du");
 
         // Duoi nguong: 64 sector (32 KiB) — khong du cho boot+FAT+8 cum.
-        let e = tinh_remove_cuc(64 * 512, 512);
+        let e = compute_layout(64 * 512, 512);
         assert!(matches!(e, Err(ExfatError::QuaNho { .. })), "{e:?}");
     }
 
     #[test]
     fn sector_not_hop_le_bi_tu_choi() {
-        assert!(tinh_remove_cuc(1 << 30, 1000).is_err());
-        assert!(tinh_remove_cuc(1 << 30, 256).is_err());
-        assert!(tinh_remove_cuc(1 << 30, 65536).is_err());
+        assert!(compute_layout(1 << 30, 1000).is_err());
+        assert!(compute_layout(1 << 30, 256).is_err());
+        assert!(compute_layout(1 << 30, 65536).is_err());
     }
 
     /// `byte_cum(2)` phai **bang** `cluster_heap_offset` — cum 2 la cum dau.
     #[test]
     fn cluster_2_bat_start_at_heap() {
-        let bc = tinh_remove_cuc(32 << 30, 512).unwrap();
+        let bc = compute_layout(32 << 30, 512).unwrap();
         assert_eq!(bc.byte_cluster(2), bc.cluster_heap_offset as u64 * 512);
         let spc = 1u64 << bc.cluster_shift;
         assert_eq!(bc.byte_cluster(3), (bc.cluster_heap_offset as u64 + spc) * 512);

@@ -438,13 +438,13 @@ mod tests {
         let d = usb();
         let p = plan_for(d.clone(), Intent::WholeDevice, 1024 * 1024);
         let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
-        let tat_ca: Vec<String> = s
+        let all_formats: Vec<String> = s
             .pre
             .iter()
             .chain(s.post.iter())
             .map(|a| format!("{a:?}"))
             .collect();
-        for t in &tat_ca {
+        for t in &all_formats {
             assert!(
                 !t.contains("Diskpart") && !t.contains("assign") && !t.contains("CopyFile"),
                 "duong moi KHONG duoc dung diskpart/assign/CopyFile: {t}"

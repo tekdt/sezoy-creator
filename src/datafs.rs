@@ -171,7 +171,7 @@ impl core::fmt::Display for DataFs {
 /// Thứ tự có chủ đích: **khuyến nghị trước**. `exFAT` đứng đầu vì nó không có
 /// giới hạn 4 GB/file và chạy được cả ba nền.
 pub fn cac_determine_form_for_platform() -> Vec<DataFs> {
-    let tat_ca = [
+    let all_formats = [
         DataFs::Exfat,
         DataFs::Fat32,
         DataFs::Ntfs,
@@ -179,7 +179,7 @@ pub fn cac_determine_form_for_platform() -> Vec<DataFs> {
         DataFs::HfsPlus,
         DataFs::Raw,
     ];
-    tat_ca
+    all_formats
         .into_iter()
         .filter(|d| d.available_build_on_platform().0)
         .collect()

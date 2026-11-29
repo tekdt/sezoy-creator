@@ -371,10 +371,10 @@ fn write_fat16<D: Read + Write + Seek>(
     // ⚠️ `fatfs` 0.3.6 sinh mục LFN rác trước `.`/`..` của thư mục con và
     // không cập nhật `FSInfo` (xem [`crate::fatfix`] — có trích dẫn đặc tả
     // Microsoft FAT32 v1.03). Sửa ở tầng byte sau khi thư viện ghi xong.
-    let mut vung2 =
+    let mut region2 =
         VungPhanVung::new(&mut *dev, offset, len).map_err(|e| GhiError::Io(e.to_string()))?;
-    crate::fatfix::fix_entry_dot(&mut vung2).map_err(|e| GhiError::Fat(e))?;
-    crate::fatfix::write_fsinfo(&mut vung2).map_err(|e| GhiError::Fat(e))?;
+    crate::fatfix::fix_dot_entries(&mut region2).map_err(|e| GhiError::Fat(e))?;
+    crate::fatfix::write_fsinfo(&mut region2).map_err(|e| GhiError::Fat(e))?;
     Ok((so, total))
 }
 
