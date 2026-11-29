@@ -19,6 +19,17 @@
     "state_awaiting": "等待批准",
     "state_have_parent": "已有父令牌",
     "state_have_child": "已有子令牌",
-    "state_configured": "已配置"
+    "state_configured": "已配置",
+    "devices_title": "目标设备",
+    "select_device": "选择设备",
+    "devices_empty": "未检测到设备",
+    "btn_confirm": "格式化前确认",
+    "confirm1": "我明白现有分区可能被删除",
+    "confirm2": "我确认这不是我的系统盘，且没有我需要的数据",
+    "confirm_ok": "已确认",
+    "confirm_blocked": "已拒绝",
+    "verdict_non_destructive": "仅新增分区",
+    "verdict_destructive": "将删除分区",
+    "verdict_impossible": "无法使用"
   }
 }

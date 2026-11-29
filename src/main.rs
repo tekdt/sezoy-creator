@@ -30,7 +30,8 @@ fn usage() {
     eprintln!("              --password-file <path> | --password-stdin");
     eprintln!();
     eprintln!("  serve       --base-url <url> --label <ten> --out-dir <dir> \\");
-    eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765]");
+    eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765] \\");
+    eprintln!("              [--devices-json <snapshots.json>]");
     eprintln!("              (HTTP view noi bo, chi loopback, OD-014)");
     eprintln!();
     eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
@@ -200,6 +201,9 @@ struct AuthArgs {
     password_stdin: bool,
     /// Địa chỉ bind cho `serve` (mặc định `127.0.0.1:8765`).
     bind: Option<String>,
+    /// File JSON `Vec<DeviceSnapshot>` cho `serve` (`OD-133`). Chỉ dùng để chạy
+    /// thử/lab: nguồn thiết bị thật là đơn vị riêng. Thiếu ⇒ danh sách rỗng.
+    devices_json: Option<String>,
     spec: ClientSpec,
 }
 
@@ -217,6 +221,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
     let mut password_file = None;
     let mut password_stdin = false;
     let mut bind = None;
+    let mut devices_json = None;
     let mut spec = ClientSpec::default();
     let mut i = 0;
     while i < args.len() {
@@ -248,6 +253,10 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             }
             "--bind" => {
                 bind = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--devices-json" => {
+                devices_json = Some(next_val(args, i, key)?.to_string());
                 i += 2;
             }
             "--ticket-path" => {
@@ -299,6 +308,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         password_file,
         password_stdin,
         bind,
+        devices_json,
         spec,
     })
 }
@@ -450,6 +460,11 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }
     };
     let mut view = HttpView::new(eng, a.spec.clone(), std::path::PathBuf::from(&a.out_dir));
+    if let Some(p) = a.devices_json.as_ref() {
+        view = view.with_device_source(Box::new(sezoy_creator::devicesrc::JsonFileSource {
+            path: std::path::PathBuf::from(p),
+        }));
+    }
     // Kiểm loopback TRƯỚC khi in URL để không in địa chỉ sẽ bị từ chối.
     match bind.parse::<std::net::SocketAddr>() {
         Ok(addr) if addr.ip().is_loopback() => {}

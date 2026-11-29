@@ -19,6 +19,17 @@
     "state_awaiting": "awaiting approval",
     "state_have_parent": "have parent token",
     "state_have_child": "have child token",
-    "state_configured": "configured"
+    "state_configured": "configured",
+    "devices_title": "Target device",
+    "select_device": "Select device",
+    "devices_empty": "no device detected",
+    "btn_confirm": "Confirm before format",
+    "confirm1": "I understand existing partitions may be erased",
+    "confirm2": "I confirm this is not my system disk and holds no data I need",
+    "confirm_ok": "confirmed",
+    "confirm_blocked": "refused",
+    "verdict_non_destructive": "add partition only",
+    "verdict_destructive": "will erase partitions",
+    "verdict_impossible": "cannot use"
   }
 }

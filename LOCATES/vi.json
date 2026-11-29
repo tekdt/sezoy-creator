@@ -19,6 +19,17 @@
     "state_awaiting": "đang chờ duyệt",
     "state_have_parent": "đã có parent token",
     "state_have_child": "đã có child token",
-    "state_configured": "đã cấu hình"
+    "state_configured": "đã cấu hình",
+    "devices_title": "Thiết bị đích",
+    "select_device": "Chọn thiết bị",
+    "devices_empty": "chưa phát hiện thiết bị",
+    "btn_confirm": "Xác nhận trước khi format",
+    "confirm1": "Tôi hiểu phân vùng hiện có có thể bị xoá",
+    "confirm2": "Tôi xác nhận đây không phải ổ hệ thống và không chứa dữ liệu tôi cần",
+    "confirm_ok": "đã xác nhận",
+    "confirm_blocked": "bị từ chối",
+    "verdict_non_destructive": "chỉ thêm phân vùng",
+    "verdict_destructive": "sẽ xoá phân vùng",
+    "verdict_impossible": "không dùng được"
   }
 }

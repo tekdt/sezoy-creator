@@ -142,6 +142,36 @@ impl core::fmt::Display for Refusal {
     }
 }
 
+impl Refusal {
+    /// Nhãn **ổn định** cho JSON/GUI (`OD-014`). View HTTP dùng nhãn này làm
+    /// khoá i18n; đừng đổi chuỗi mà không sửa cả hai phía.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Refusal::NotAdmin => "not_admin",
+            Refusal::SystemDisk => "system_disk",
+            Refusal::NotRemovable => "not_removable",
+            Refusal::InsufficientConfirmations { .. } => "insufficient_confirmations",
+            Refusal::TooSmall { .. } => "too_small",
+            Refusal::NoMountedVolume => "no_mounted_volume",
+        }
+    }
+}
+
+/// **Tiền đề cứng của `Intent::WholeDevice`** (`OD-014`), tách khỏi [`Device`] để
+/// tầng liệt kê chỉ cần hai cờ bool của ảnh chụp (`assess::DeviceSnapshot`).
+///
+/// `None` = **đủ điều kiện** ghi toàn đĩa; `Some(refusal)` = từ chối cứng, không
+/// cờ xác nhận nào bỏ qua được (khớp thứ tự kiểm trong [`plan_write`]).
+pub fn format_precondition(system_disk: bool, removable: bool) -> Option<Refusal> {
+    if system_disk {
+        Some(Refusal::SystemDisk)
+    } else if !removable {
+        Some(Refusal::NotRemovable)
+    } else {
+        None
+    }
+}
+
 /// Một bước trong kế hoạch ghi. Tầng ghi thực thi **theo đúng thứ tự** này.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -549,6 +579,35 @@ mod tests {
     fn empty_expected_identity_is_refused() {
         // Không có định danh ⇒ không xác nhận được ⇒ dừng, không đoán.
         assert!(verify_identity("", &usb()).is_err());
+    }
+
+    // ---------- Tiền đề cứng cho WholeDevice (OD-014) ----------
+
+    #[test]
+    fn format_precondition_matches_whole_device_rules() {
+        // Đĩa hệ thống luôn bị từ chối, dù tháo rời được hay không.
+        assert_eq!(format_precondition(true, true), Some(Refusal::SystemDisk));
+        assert_eq!(format_precondition(true, false), Some(Refusal::SystemDisk));
+        // Đĩa cố định (không hệ thống) ⇒ từ chối vì không tháo rời.
+        assert_eq!(
+            format_precondition(false, false),
+            Some(Refusal::NotRemovable)
+        );
+        // USB tháo rời, không phải hệ thống ⇒ đủ điều kiện.
+        assert_eq!(format_precondition(false, true), None);
+    }
+
+    #[test]
+    fn refusal_kinds_are_stable() {
+        assert_eq!(Refusal::NotAdmin.kind(), "not_admin");
+        assert_eq!(Refusal::SystemDisk.kind(), "system_disk");
+        assert_eq!(Refusal::NotRemovable.kind(), "not_removable");
+        assert_eq!(
+            Refusal::InsufficientConfirmations { need: 2, have: 1 }.kind(),
+            "insufficient_confirmations"
+        );
+        assert_eq!(Refusal::TooSmall { need: 1, have: 0 }.kind(), "too_small");
+        assert_eq!(Refusal::NoMountedVolume.kind(), "no_mounted_volume");
     }
 
     // ---------- Thông điệp ----------

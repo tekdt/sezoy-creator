@@ -22,7 +22,10 @@
 //! `GET /` cố ý **không** đòi [`REQ_HEADER`] vì đó là trang cấp header đó cho
 //! JavaScript; nhưng vẫn chịu kiểm `Host`.
 
+use crate::assess::{self, DeviceSnapshot, Verdict};
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
+use crate::device;
+use crate::devicesrc::{DeviceSource, EmptySource};
 use crate::i18n;
 use crate::saas::{self, SaasError, Secret, WriteError};
 use serde_json::{json, Value};
@@ -118,6 +121,12 @@ pub struct HttpView<B: AuthBackend> {
     engine: AuthEngine<B>,
     spec: ClientSpec,
     out_dir: PathBuf,
+    /// Nguồn danh sách thiết bị (`OD-133`). Mặc định rỗng cho tới khi có
+    /// enumerator HĐH; test/lab cắm [`crate::devicesrc::StaticSource`] hoặc
+    /// [`crate::devicesrc::JsonFileSource`].
+    devices: Box<dyn DeviceSource>,
+    /// Định danh thiết bị người dùng đã chọn (chưa ghi gì ra đĩa).
+    selected: Option<String>,
 }
 
 impl<B: AuthBackend> HttpView<B> {
@@ -126,7 +135,15 @@ impl<B: AuthBackend> HttpView<B> {
             engine,
             spec,
             out_dir,
+            devices: Box::new(EmptySource),
+            selected: None,
         }
+    }
+
+    /// Đổi nguồn thiết bị (builder) — dùng cho `serve --devices-json` và test.
+    pub fn with_device_source(mut self, src: Box<dyn DeviceSource>) -> Self {
+        self.devices = src;
+        self
     }
 
     pub fn engine(&self) -> &AuthEngine<B> {
@@ -167,6 +184,9 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/auth/login"
                 | "/api/auth/child"
                 | "/api/auth/config"
+                | "/api/devices"
+                | "/api/device/select"
+                | "/api/device/confirm"
         );
         match (req.method.as_str(), path) {
             ("GET", "/") => HttpResponse::html(200, index_html()),
@@ -177,6 +197,9 @@ impl<B: AuthBackend> HttpView<B> {
             ("POST", "/api/auth/login") => self.login(&req.body),
             ("POST", "/api/auth/child") => self.child(&req.body),
             ("POST", "/api/auth/config") => self.write_config(),
+            ("GET", "/api/devices") => self.list_devices(),
+            ("POST", "/api/device/select") => self.select_device(&req.body),
+            ("POST", "/api/device/confirm") => self.confirm_device(&req.body),
             _ if known => err_json(405, "method_not_allowed", "sai method"),
             _ => err_json(404, "not_found", "khong co route"),
         }
@@ -272,6 +295,137 @@ impl<B: AuthBackend> HttpView<B> {
             },
         }
     }
+
+    // ─────────────────── Chọn thiết bị (OD-014/OD-133) ───────────────────
+
+    /// `GET /api/devices` — danh sách thiết bị + kết luận đánh giá cho mỗi cái.
+    ///
+    /// `assess` là hàm thuần nên chạy lại mỗi lần đọc là an toàn và luôn khớp
+    /// trạng thái mới. Không trả dữ liệu nhạy cảm.
+    fn list_devices(&self) -> HttpResponse {
+        match self.devices.list() {
+            Ok(devs) => {
+                let arr: Vec<Value> = devs.iter().map(device_view).collect();
+                HttpResponse::json(200, &json!({ "devices": arr, "selected": self.selected }))
+            }
+            Err(e) => err_json(500, "devices", &e),
+        }
+    }
+
+    /// `POST /api/device/select {"id": "..."}` — chọn thiết bị đích.
+    ///
+    /// Từ chối (`409`) thiết bị mà `assess` kết luận `Impossible` — không cho
+    /// người dùng "chọn" thứ không ghi được.
+    fn select_device(&mut self, body: &[u8]) -> HttpResponse {
+        let Some(id) = parse_id(body) else {
+            return err_json(400, "malformed", "thieu id thiet bi");
+        };
+        let devs = match self.devices.list() {
+            Ok(d) => d,
+            Err(e) => return err_json(500, "devices", &e),
+        };
+        let Some(dev) = devs.iter().find(|d| d.id == id) else {
+            return err_json(404, "unknown_device", "khong co thiet bi voi id nay");
+        };
+        let a = assess::assess(dev);
+        if matches!(&a.verdict, Verdict::Impossible(_)) {
+            return err_json(409, "not_selectable", &a.headline);
+        }
+        // `OD-014`: **từ chối cứng** nếu đích là ổ hệ thống / đĩa cố định — kể
+        // cả khi `assess` cho `NonDestructive` (ghi ké sidecar). Cổng format
+        // không được phép chọn thứ không thể format.
+        if let Some(r) = device::format_precondition(dev.system_disk, dev.removable) {
+            return err_json(409, r.kind(), &r.to_string());
+        }
+        self.selected = Some(id);
+        HttpResponse::json(200, &json!({ "selected": device_view(dev) }))
+    }
+
+    /// `POST /api/device/confirm {"confirmations": N}` — cổng xác nhận **trước**
+    /// khi format. Chỉ **kiểm và trả cảnh báo**, **không ghi** gì ra đĩa.
+    ///
+    /// Ngưỡng: `Destructive` cần ≥ 2 lần xác nhận (khớp `device.rs`); an toàn
+    /// (`NonDestructive`) không cần. Thiết bị `Impossible` ⇒ từ chối.
+    fn confirm_device(&mut self, body: &[u8]) -> HttpResponse {
+        let Some(id) = self.selected.clone() else {
+            return err_json(409, "wrong_state", "chua chon thiet bi");
+        };
+        let devs = match self.devices.list() {
+            Ok(d) => d,
+            Err(e) => return err_json(500, "devices", &e),
+        };
+        let Some(dev) = devs.iter().find(|d| d.id == id) else {
+            return err_json(409, "device_gone", "thiet bi da chon khong con");
+        };
+        let a = assess::assess(dev);
+        let required: u8 = match &a.verdict {
+            Verdict::NonDestructive => 0,
+            Verdict::Destructive => 2,
+            Verdict::Impossible(_) => return err_json(409, "not_selectable", &a.headline),
+        };
+        let have = parse_confirmations(body);
+        if have < required {
+            return HttpResponse::json(
+                409,
+                &json!({
+                    "error": "insufficient_confirmations",
+                    "need": required,
+                    "have": have,
+                    "headline": a.headline,
+                    "detail": a.detail,
+                }),
+            );
+        }
+        HttpResponse::json(
+            200,
+            &json!({
+                "confirmed": true,
+                "verdict": a.verdict.kind(),
+                "headline": a.headline,
+                "warnings": a.detail,
+            }),
+        )
+    }
+}
+
+/// Dựng JSON một thiết bị cho GUI: dữ liệu thô + kết luận đánh giá thuần.
+fn device_view(d: &DeviceSnapshot) -> Value {
+    let a = assess::assess(d);
+    let refusal = device::format_precondition(d.system_disk, d.removable);
+    json!({
+        "id": d.id.as_str(),
+        "path": d.path.as_str(),
+        "size": d.size,
+        "removable": d.removable,
+        "system_disk": d.system_disk,
+        "verdict": a.verdict.kind(),
+        "headline": a.headline,
+        "detail": a.detail,
+        "selectable": !matches!(&a.verdict, Verdict::Impossible(_)),
+        // `OD-014`: có được làm đích **format** không (không phải ổ hệ thống,
+        // tháo rời được). Khác `selectable` (có dùng được ở chế độ nào không).
+        "formattable": refusal.is_none(),
+        "refusal": refusal.as_ref().map(|r| r.kind()),
+    })
+}
+
+/// Bóc `id` (không rỗng) từ body JSON.
+fn parse_id(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Bóc số lần xác nhận; thiếu/sai ⇒ `0`.
+fn parse_confirmations(body: &[u8]) -> u8 {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("confirmations").and_then(Value::as_u64))
+        .map(|n| n.min(u8::MAX as u64) as u8)
+        .unwrap_or(0)
 }
 
 fn parse_login(body: &[u8]) -> Result<(String, String), &'static str> {
@@ -467,6 +621,15 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 <h1 data-i18n="app_title">SEZOY Bootstrap Creator</h1>
 <p><span data-i18n="status">Status</span>: <span id="state">...</span> <span id="code"></span></p>
 <p id="link"></p>
+<h2 data-i18n="devices_title">Target device</h2>
+<label for="target" data-i18n="select_device">Select device</label>
+<select id="target"></select>
+<p id="devsum"></p>
+<ul id="devdetail"></ul>
+<label><input type="checkbox" id="cf1"> <span data-i18n="confirm1"></span></label>
+<label><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
+<button id="cfm" data-i18n="btn_confirm">Confirm before format</button>
+<p id="cfmsg"></p>
 <button id="dev" data-i18n="btn_device">Sign in with device code</button>
 <button id="child" data-i18n="btn_child">Exchange child token</button>
 <button id="cfg" data-i18n="btn_config">Write sezoy-client.json</button>
@@ -532,7 +695,38 @@ function applyLang(){
   document.documentElement.lang=document.getElementById('lang').value;
   document.querySelectorAll('[data-i18n]').forEach(e=>{e.textContent=t(e.dataset.i18n);});
   show(lastS,lastV);
+  renderDev();
 }
+const targetSel=document.getElementById('target'),devSum=document.getElementById('devsum'),devDetail=document.getElementById('devdetail');
+let devList=[];
+async function loadDevices(){
+  const [s,v]=await j('GET','/api/devices');
+  devList=[]; targetSel.innerHTML='';
+  if(s>=400){devSum.textContent=t('err_prefix')+' '+s;devDetail.innerHTML='';return;}
+  devList=v.devices||[];
+  if(!devList.length){devSum.textContent=t('devices_empty');devDetail.innerHTML='';return;}
+  devList.forEach(d=>{const o=document.createElement('option');o.value=d.id;
+    o.textContent=(d.path||d.id)+'  ('+(d.size/1073741824).toFixed(1)+' GB)';targetSel.appendChild(o);});
+  if(v.selected) targetSel.value=v.selected;
+  renderDev();
+}
+function renderDev(){
+  devDetail.innerHTML='';
+  const d=devList.find(x=>x.id===targetSel.value);
+  if(!d){devSum.textContent='';return;}
+  devSum.textContent=t('verdict_'+d.verdict)+': '+d.headline;
+  (d.detail||[]).forEach(x=>{const li=document.createElement('li');li.textContent=x;devDetail.appendChild(li);});
+}
+targetSel.onchange=async()=>{
+  const [s,v]=await j('POST','/api/device/select',{id:targetSel.value});
+  if(s>=400){devSum.textContent=t('err_prefix')+' '+s+' '+(v.message||v.error||'');}
+  renderDev();
+};
+document.getElementById('cfm').onclick=async()=>{
+  const n=(document.getElementById('cf1').checked?1:0)+(document.getElementById('cf2').checked?1:0);
+  const [s]=await j('POST','/api/device/confirm',{confirmations:n});
+  document.getElementById('cfmsg').textContent=s>=400?t('confirm_blocked')+' ('+s+')':t('confirm_ok');
+};
 document.getElementById('dev').onclick=async()=>{
   const [s,v]=await j('POST','/api/auth/device/begin'); show(s,v);
   if(s<400 && v.state==='awaiting_approval') startPoll();
@@ -547,12 +741,15 @@ document.getElementById('login').onsubmit=async(ev)=>{ev.preventDefault();
   const [s,v]=await j('POST','/api/auth/login',{account:acc.value,password:pw.value});
   pw.value=''; show(s,v);};
 fillLangs();
+loadDevices();
 refresh().then(v=>{if(v&&v.state==='awaiting_approval') startPoll();});
 </script></body></html>"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assess::{ExistingPartition, TableKind};
+    use crate::devicesrc::StaticSource;
     use crate::saas::{DeviceAuthorization, PollOutcome};
     use std::collections::VecDeque;
 
@@ -910,5 +1107,192 @@ mod tests {
         assert_eq!(query_param("/api/i18n?x=1&lang=vi", "lang"), Some("vi"));
         assert_eq!(query_param("/api/i18n", "lang"), None);
         assert_eq!(query_param("/api/i18n?other=1", "lang"), None);
+    }
+
+    // ─────────────────── Chọn thiết bị (OD-014/OD-133) ───────────────────
+
+    fn snap(
+        id: &str,
+        system: bool,
+        table: TableKind,
+        parts: Vec<ExistingPartition>,
+    ) -> DeviceSnapshot {
+        DeviceSnapshot {
+            id: id.into(),
+            path: format!("/dev/{id}"),
+            size: 32 * 1024 * 1024 * 1024,
+            removable: !system,
+            system_disk: system,
+            table,
+            partitions: parts,
+            shrink_blocked: false,
+            free_in_largest: if system { 8 * 1024 * 1024 } else { 0 },
+        }
+    }
+
+    fn view_with(src: StaticSource) -> HttpView<Fake> {
+        view(Fake::default()).with_device_source(Box::new(src))
+    }
+
+    fn mbr_full() -> Vec<ExistingPartition> {
+        vec![
+            ExistingPartition {
+                offset: 1 << 20,
+                size: 100 << 20,
+                index: 0,
+            },
+            ExistingPartition {
+                offset: 101 << 20,
+                size: 100 << 20,
+                index: 1,
+            },
+            ExistingPartition {
+                offset: 201 << 20,
+                size: 100 << 20,
+                index: 2,
+            },
+            ExistingPartition {
+                offset: 301 << 20,
+                size: 100 << 20,
+                index: 3,
+            },
+        ]
+    }
+
+    #[test]
+    fn devices_lists_with_assessments_and_no_secret() {
+        let usb = snap("sdb", false, TableKind::Gpt { entries: 128 }, vec![]);
+        let sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
+        let mut v = view_with(StaticSource(vec![usb, sys]));
+        let r = v.handle(&req("GET", "/api/devices", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        assert_eq!(j["devices"].as_array().unwrap().len(), 2);
+        assert_eq!(j["devices"][0]["verdict"], "non_destructive");
+        assert_eq!(j["devices"][0]["selectable"], true);
+        assert_eq!(j["devices"][0]["formattable"], true);
+        assert_eq!(j["devices"][0]["refusal"], Value::Null);
+        assert_eq!(j["devices"][1]["verdict"], "impossible");
+        assert_eq!(j["devices"][1]["selectable"], false);
+        assert_eq!(j["devices"][1]["formattable"], false);
+        assert_eq!(j["devices"][1]["refusal"], "system_disk");
+        assert_eq!(j["selected"], Value::Null);
+        // Không lộ token.
+        assert!(!r.body.windows(4).any(|w| w == b"ptid"));
+    }
+
+    #[test]
+    fn select_then_confirm_requires_two_for_destructive() {
+        let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
+        let mut v = view_with(StaticSource(vec![dev]));
+        let r = v.handle(&req("GET", "/api/devices", ""));
+        assert_eq!(body_json(&r)["devices"][0]["verdict"], "destructive");
+
+        let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["selected"]["id"], "sdb");
+
+        let r = v.handle(&req(
+            "POST",
+            "/api/device/confirm",
+            r#"{"confirmations":1}"#,
+        ));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "insufficient_confirmations");
+        assert_eq!(body_json(&r)["need"], 2);
+
+        let r = v.handle(&req(
+            "POST",
+            "/api/device/confirm",
+            r#"{"confirmations":2}"#,
+        ));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["confirmed"], true);
+    }
+
+    #[test]
+    fn select_impossible_device_is_refused_and_confirm_needs_selection() {
+        let sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
+        let mut v = view_with(StaticSource(vec![sys]));
+        let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"sda"}"#));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "not_selectable");
+        // Chưa chọn được gì ⇒ confirm là `wrong_state`.
+        let r = v.handle(&req(
+            "POST",
+            "/api/device/confirm",
+            r#"{"confirmations":2}"#,
+        ));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "wrong_state");
+    }
+
+    /// `OD-014`: đĩa hệ thống **đủ chỗ ghi ké** vẫn bị từ chối làm đích format —
+    /// `assess` báo `non_destructive` (sidecar) nhưng cổng format phải chặn.
+    #[test]
+    fn select_refuses_system_disk_even_when_sidecar_is_possible() {
+        let mut sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
+        sys.free_in_largest = 200 * 1024 * 1024; // ≥ 64 MiB ⇒ assess = non_destructive
+        let mut v = view_with(StaticSource(vec![sys]));
+        let r = v.handle(&req("GET", "/api/devices", ""));
+        let j = body_json(&r);
+        assert_eq!(j["devices"][0]["verdict"], "non_destructive");
+        assert_eq!(j["devices"][0]["selectable"], true);
+        assert_eq!(j["devices"][0]["formattable"], false);
+        assert_eq!(j["devices"][0]["refusal"], "system_disk");
+
+        let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"sda"}"#));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "system_disk");
+    }
+
+    #[test]
+    fn select_unknown_id_is_404() {
+        let mut v = view_with(StaticSource(vec![snap(
+            "sdb",
+            false,
+            TableKind::None,
+            vec![],
+        )]));
+        let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"zzz"}"#));
+        assert_eq!(r.status, 404);
+        assert_eq!(body_json(&r)["error"], "unknown_device");
+    }
+
+    #[test]
+    fn device_routes_enforce_csrf_and_host() {
+        let mut v = view_with(StaticSource(vec![]));
+        let r = v.handle(&req_h(
+            "GET",
+            "/api/devices",
+            "",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+        let r = v.handle(&req_h(
+            "GET",
+            "/api/devices",
+            "",
+            &[("host", "evil.com"), (REQ_HEADER, "1")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "bad_host");
+    }
+
+    #[test]
+    fn empty_source_yields_empty_device_list() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/devices", ""));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["devices"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn index_html_has_device_selector_and_confirm() {
+        let h = index_html();
+        assert!(h.contains("id=\"target\""), "thieu select thiet bi");
+        assert!(h.contains("/api/devices"), "thieu loi goi /api/devices");
+        assert!(h.contains("id=\"cfm\""), "thieu nut xac nhan");
     }
 }

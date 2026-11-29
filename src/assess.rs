@@ -28,8 +28,10 @@
 //! **0 GB** (exFAT chặn bởi file 8.5 GB), vùng trống chưa cấp phát ~1 MB ⇒
 //! **KHÔNG** thêm được dù còn 125 slot. Vì vậy cả hai điều kiện đều phải đúng.
 
+use serde::{Deserialize, Serialize};
+
 /// Loại bảng phân vùng của thiết bị đích.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableKind {
     /// Chưa có bảng phân vùng (đĩa trắng hoặc RAW).
     None,
@@ -40,7 +42,7 @@ pub enum TableKind {
 }
 
 /// Một phân vùng đang có.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExistingPartition {
     /// Vị trí bắt đầu (byte) — để tính khoảng trống.
     pub offset: u64,
@@ -50,7 +52,7 @@ pub struct ExistingPartition {
 }
 
 /// Ảnh chụp thiết bị đích **tại thời điểm đánh giá**.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSnapshot {
     /// Định danh ổn định (GUID/serial) — dùng lại cho `device::verify_identity`.
     pub id: String,
@@ -89,6 +91,20 @@ pub enum Verdict {
     Destructive,
     /// **Không làm được**, kèm lý do.
     Impossible(String),
+}
+
+impl Verdict {
+    /// Nhãn **ổn định** cho JSON/GUI (`non_destructive`/`destructive`/`impossible`).
+    ///
+    /// View HTTP và CLI cùng dùng nhãn này làm khoá i18n (`verdict_<kind>`);
+    /// đừng đổi chuỗi mà không sửa cả hai phía.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Verdict::NonDestructive => "non_destructive",
+            Verdict::Destructive => "destructive",
+            Verdict::Impossible(_) => "impossible",
+        }
+    }
 }
 
 /// Một phương án ghi.
