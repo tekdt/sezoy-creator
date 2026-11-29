@@ -1,0 +1,18 @@
+[package]
+name = "pack-deb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Dong goi binary thanh goi .deb (thuan Rust, khong can dpkg-deb/ar)"
+publish = false
+
+[[bin]]
+name = "pack-deb"
+path = "src/main.rs"
+
+[dependencies]
+# Ghi `tar` + `gzip` chuan (khong tu viet tay de tranh sai checksum/format).
+tar = "0.4"
+flate2 = "1"
+# `md5sums` trong control archive (RustCrypto).
+md-5 = "0.10"

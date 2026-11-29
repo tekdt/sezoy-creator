@@ -1,0 +1,12 @@
+# Cau hinh build cho creator. Creator la repo cong khai, phat hanh binary tinh.
+#
+# D-004 (theo connector): EXE Windows phai dung CRT **tinh** de chay duoc trong
+# WinPE/OS toi gian — khong co VC++ Redistributable. Ap dung ca 3 kien truc.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

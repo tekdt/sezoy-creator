@@ -5,3 +5,5 @@ createKey_sezoy_creator.py
 private_key*
 !tests/*.der
 /target
+/dist
+/build

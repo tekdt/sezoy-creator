@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Script build: .sh va .py phai LF de chay duoc trong bash/WSL; .bat phai CRLF.
+*.sh  text eol=lf
+*.py  text eol=lf
+*.bat text eol=crlf

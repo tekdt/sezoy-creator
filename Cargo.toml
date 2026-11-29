@@ -52,3 +52,9 @@ panic = "abort"
 lto = true
 codegen-units = 1
 strip = true
+
+# Cong cu dong goi `.deb` la mot crate Rust rieng (khong keo dependency vao
+# binary chinh, khong build cho cac dich cross).
+[workspace]
+members = ["packaging/pack-deb"]
+resolver = "2"
