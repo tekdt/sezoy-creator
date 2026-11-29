@@ -1,0 +1,24 @@
+{
+  "metadata": { "name": "English", "code": "en" },
+  "translations": {
+    "app_title": "SEZOY Bootstrap Creator",
+    "lang_label": "Language",
+    "status": "Status",
+    "user_code": "Code",
+    "open_link": "Open",
+    "btn_device": "Sign in with device code",
+    "btn_child": "Exchange child token",
+    "btn_config": "Write sezoy-client.json",
+    "account": "Account",
+    "password": "Password",
+    "btn_login": "Sign in with password",
+    "err_prefix": "error",
+    "config_path": "config",
+    "ready_marker": "ready",
+    "state_idle": "idle",
+    "state_awaiting": "awaiting approval",
+    "state_have_parent": "have parent token",
+    "state_have_child": "have child token",
+    "state_configured": "configured"
+  }
+}

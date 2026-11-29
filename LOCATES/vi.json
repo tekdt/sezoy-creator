@@ -1,0 +1,24 @@
+{
+  "metadata": { "name": "Tiếng Việt", "code": "vi" },
+  "translations": {
+    "app_title": "SEZOY Bootstrap Creator",
+    "lang_label": "Ngôn ngữ",
+    "status": "Trạng thái",
+    "user_code": "Mã",
+    "open_link": "Mở",
+    "btn_device": "Đăng nhập bằng mã thiết bị",
+    "btn_child": "Đổi child token",
+    "btn_config": "Ghi sezoy-client.json",
+    "account": "Tài khoản",
+    "password": "Mật khẩu",
+    "btn_login": "Đăng nhập bằng mật khẩu",
+    "err_prefix": "lỗi",
+    "config_path": "cấu hình",
+    "ready_marker": "sẵn sàng",
+    "state_idle": "chờ",
+    "state_awaiting": "đang chờ duyệt",
+    "state_have_parent": "đã có parent token",
+    "state_have_child": "đã có child token",
+    "state_configured": "đã cấu hình"
+  }
+}

@@ -30,6 +30,7 @@ pub mod ghidja;
 pub mod grubcfg;
 pub mod hfsplus;
 pub mod httpview;
+pub mod i18n;
 pub mod ipxeauth;
 pub mod legacy;
 pub mod media;

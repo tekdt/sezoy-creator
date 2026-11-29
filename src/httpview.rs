@@ -23,6 +23,7 @@
 //! JavaScript; nhưng vẫn chịu kiểm `Host`.
 
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
+use crate::i18n;
 use crate::saas::{self, SaasError, Secret, WriteError};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -94,10 +95,19 @@ impl HttpResponse {
         }
     }
 
-    fn html(status: u16, s: &'static str) -> Self {
+    fn html(status: u16, body: String) -> Self {
         HttpResponse {
             status,
             content_type: "text/html; charset=utf-8",
+            body: body.into_bytes(),
+        }
+    }
+
+    /// JSON đã dựng sẵn (chuỗi hợp lệ) — không parse lại.
+    fn raw_json(status: u16, s: &str) -> Self {
+        HttpResponse {
+            status,
+            content_type: "application/json; charset=utf-8",
             body: s.as_bytes().to_vec(),
         }
     }
@@ -151,6 +161,7 @@ impl<B: AuthBackend> HttpView<B> {
         let known = matches!(
             path,
             "/" | "/api/status"
+                | "/api/i18n"
                 | "/api/auth/device/begin"
                 | "/api/auth/device/poll"
                 | "/api/auth/login"
@@ -158,8 +169,9 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/auth/config"
         );
         match (req.method.as_str(), path) {
-            ("GET", "/") => HttpResponse::html(200, INDEX_HTML),
+            ("GET", "/") => HttpResponse::html(200, index_html()),
             ("GET", "/api/status") => HttpResponse::json(200, &self.snapshot()),
+            ("GET", "/api/i18n") => self.locale(&req.path),
             ("POST", "/api/auth/device/begin") => self.begin_device(),
             ("POST", "/api/auth/device/poll") => self.poll_device(),
             ("POST", "/api/auth/login") => self.login(&req.body),
@@ -200,6 +212,17 @@ impl<B: AuthBackend> HttpView<B> {
         match self.engine.begin_device_grant() {
             Ok(_) => HttpResponse::json(200, &self.snapshot()),
             Err(e) => err_json_saas(&e),
+        }
+    }
+
+    /// `GET /api/i18n?lang=<code>` — trả JSON một ngôn ngữ; mã lạ ⇒ `404`.
+    ///
+    /// View cũng nhúng sẵn cả bundle vào HTML, route này để client tải riêng.
+    fn locale(&self, path: &str) -> HttpResponse {
+        let lang = query_param(path, "lang").unwrap_or(i18n::DEFAULT_LANG);
+        match i18n::locale_json(lang) {
+            Some(j) => HttpResponse::raw_json(200, j),
+            None => err_json(404, "unknown_lang", "ngon ngu khong ho tro"),
         }
     }
 
@@ -274,6 +297,27 @@ fn parse_label(body: &[u8]) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Bóc `key=value` trong query string (không giải mã `%`; mã ngôn ngữ ASCII).
+fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = path.split_once('?')?;
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        if k == key {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+/// Dựng HTML với bundle i18n nhúng sẵn tại [`I18N_PLACEHOLDER`].
+fn index_html() -> String {
+    INDEX_HTML.replace(
+        I18N_PLACEHOLDER,
+        &format!("const I18N={};", i18n::bundle_json()),
+    )
 }
 
 fn err_json(status: u16, code: &str, message: &str) -> HttpResponse {
@@ -406,6 +450,9 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()>
     stream.flush()
 }
 
+/// Chỗ chèn bundle i18n (`const I18N=...;`) trong [`INDEX_HTML`].
+const I18N_PLACEHOLDER: &str = "/*__I18N__*/";
+
 const INDEX_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -413,23 +460,35 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem}
 label{display:block;margin:.6rem 0 .2rem}input{width:100%;padding:.4rem}
 button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:1rem;overflow:auto}
-#err{color:#b00}#state{font-weight:700}</style></head>
+#err{color:#b00}#state{font-weight:700}.lang{float:right}</style></head>
 <body>
-<h1>SEZOY Bootstrap Creator</h1>
-<p>Status: <span id="state">...</span> <span id="code"></span></p>
+<div class="lang"><label for="lang" data-i18n="lang_label">Language</label>
+<select id="lang"></select></div>
+<h1 data-i18n="app_title">SEZOY Bootstrap Creator</h1>
+<p><span data-i18n="status">Status</span>: <span id="state">...</span> <span id="code"></span></p>
 <p id="link"></p>
-<button id="dev">Sign in with device code</button>
-<button id="child">Exchange child token</button>
-<button id="cfg">Write sezoy-client.json</button>
-<form id="login"><label>Account<input id="acc" autocomplete="username"></label>
-<label>Password<input id="pw" type="password" autocomplete="current-password"></label>
-<button type="submit">Sign in with password</button></form>
+<button id="dev" data-i18n="btn_device">Sign in with device code</button>
+<button id="child" data-i18n="btn_child">Exchange child token</button>
+<button id="cfg" data-i18n="btn_config">Write sezoy-client.json</button>
+<form id="login"><label><span data-i18n="account">Account</span>
+<input id="acc" autocomplete="username"></label>
+<label><span data-i18n="password">Password</span>
+<input id="pw" type="password" autocomplete="current-password"></label>
+<button type="submit" data-i18n="btn_login">Sign in with password</button></form>
 <p id="err"></p>
 <pre id="out"></pre>
 <script>
+/*__I18N__*/
 const H={'X-SEZOY-Request':'1'};
 const out=document.getElementById('out'),er=document.getElementById('err');
-let timer=null;
+const stateEl=document.getElementById('state'),codeEl=document.getElementById('code');
+let timer=null,lastS=0,lastV={};
+function t(k){
+  const lang=document.getElementById('lang').value||'en';
+  const f=(I18N[lang]&&I18N[lang].translations)||{};
+  const b=(I18N.en&&I18N.en.translations)||{};
+  return f[k]||b[k]||k;
+}
 async function j(method,path,body){
   const h=Object.assign({},H); if(body) h['Content-Type']='application/json';
   const r=await fetch(path,{method:method,headers:h,cache:'no-store',
@@ -438,24 +497,41 @@ async function j(method,path,body){
   return [r.status,v];
 }
 function show(s,v){
-  document.getElementById('state').textContent=v.state||'?';
-  document.getElementById('code').textContent=v.user_code?('code '+v.user_code):'';
+  lastS=s; lastV=v||{};
+  stateEl.textContent=t('state_'+(v.state||'idle'));
+  codeEl.textContent=v.user_code?(t('user_code')+' '+v.user_code):'';
   const l=document.getElementById('link');
-  if(v.verification_uri){l.innerHTML='Open: <a target="_blank" rel="noopener" href="'+v.verification_uri+'"></a>';
-    l.querySelector('a').textContent=v.verification_uri;}
+  if(v.verification_uri){l.innerHTML='<a target="_blank" rel="noopener"></a>';
+    const a=l.querySelector('a'); a.textContent=t('open_link')+': '+v.verification_uri;
+    a.href=v.verification_uri;}
   else l.textContent='';
-  if(v.config_path){out.textContent='config: '+v.config_path+(v.ready_marker?'\nready: '+v.ready_marker:'');}
-  er.textContent=s>=400?('error '+s+' '+(v.error||'')):'';
+  if(v.config_path){out.textContent=t('config_path')+': '+v.config_path+
+    (v.ready_marker?'\n'+t('ready_marker')+': '+v.ready_marker:'');}
+  er.textContent=s>=400?(t('err_prefix')+' '+s+' '+(v.error||'')):'';
 }
 async function refresh(){const [s,v]=await j('GET','/api/status');show(s,v);return v;}
 function stopPoll(){if(timer){clearInterval(timer);timer=null;}}
 function startPoll(){
   stopPoll();
   timer=setInterval(async()=>{
-    const [s,v]=await j('POST','/api/auth/device/poll');
-    show(s,v);
+    const [s,v]=await j('POST','/api/auth/device/poll'); show(s,v);
     if(v.state!=='awaiting_approval'){stopPoll();}
   },3000);
+}
+function fillLangs(){
+  const sel=document.getElementById('lang');
+  Object.keys(I18N).forEach(code=>{
+    const o=document.createElement('option'); o.value=code;
+    o.textContent=(I18N[code].metadata&&I18N[code].metadata.name)||code;
+    sel.appendChild(o);
+  });
+  sel.value=localStorage.getItem('sezoy-lang')||'en';
+  sel.onchange=()=>{localStorage.setItem('sezoy-lang',sel.value);applyLang();};
+}
+function applyLang(){
+  document.documentElement.lang=document.getElementById('lang').value;
+  document.querySelectorAll('[data-i18n]').forEach(e=>{e.textContent=t(e.dataset.i18n);});
+  show(lastS,lastV);
 }
 document.getElementById('dev').onclick=async()=>{
   const [s,v]=await j('POST','/api/auth/device/begin'); show(s,v);
@@ -470,6 +546,7 @@ document.getElementById('cfg').onclick=async()=>{
 document.getElementById('login').onsubmit=async(ev)=>{ev.preventDefault();
   const [s,v]=await j('POST','/api/auth/login',{account:acc.value,password:pw.value});
   pw.value=''; show(s,v);};
+fillLangs();
 refresh().then(v=>{if(v&&v.state==='awaiting_approval') startPoll();});
 </script></body></html>"#;
 
@@ -788,5 +865,50 @@ mod tests {
         assert!(origin_is_loopback("http://127.0.0.1:9"));
         assert!(!origin_is_loopback("https://127.0.0.1:9"));
         assert!(!origin_is_loopback("http://evil.com"));
+    }
+
+    #[test]
+    fn index_html_embeds_all_locales_and_language_selector() {
+        let h = index_html();
+        for code in ["en", "cn", "vi"] {
+            assert!(h.contains(&format!("\"{code}\":")), "thieu bundle {code}");
+        }
+        assert!(h.contains("id=\"lang\""), "thieu select ngon ngu");
+        assert!(h.contains("data-i18n=\"app_title\""), "thieu data-i18n");
+        assert!(!h.contains(I18N_PLACEHOLDER), "placeholder chua duoc thay");
+        assert!(h.contains("localStorage.getItem('sezoy-lang')"));
+    }
+
+    #[test]
+    fn i18n_route_returns_selected_locale() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/i18n?lang=vi", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        assert_eq!(j["metadata"]["code"], "vi");
+        assert!(j["translations"]["btn_device"]
+            .as_str()
+            .unwrap()
+            .contains("Đăng nhập"));
+    }
+
+    #[test]
+    fn i18n_route_defaults_to_en_and_rejects_unknown() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/i18n", ""));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["metadata"]["code"], "en");
+
+        let r = v.handle(&req("GET", "/api/i18n?lang=fr", ""));
+        assert_eq!(r.status, 404);
+        assert_eq!(body_json(&r)["error"], "unknown_lang");
+    }
+
+    #[test]
+    fn query_param_extracts_value() {
+        assert_eq!(query_param("/api/i18n?lang=cn", "lang"), Some("cn"));
+        assert_eq!(query_param("/api/i18n?x=1&lang=vi", "lang"), Some("vi"));
+        assert_eq!(query_param("/api/i18n", "lang"), None);
+        assert_eq!(query_param("/api/i18n?other=1", "lang"), None);
     }
 }

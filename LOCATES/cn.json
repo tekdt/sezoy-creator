@@ -1,0 +1,24 @@
+{
+  "metadata": { "name": "简体中文", "code": "cn" },
+  "translations": {
+    "app_title": "SEZOY 启动盘创建器",
+    "lang_label": "语言",
+    "status": "状态",
+    "user_code": "代码",
+    "open_link": "打开",
+    "btn_device": "使用设备码登录",
+    "btn_child": "换取子令牌",
+    "btn_config": "写入 sezoy-client.json",
+    "account": "账号",
+    "password": "密码",
+    "btn_login": "使用密码登录",
+    "err_prefix": "错误",
+    "config_path": "配置",
+    "ready_marker": "就绪",
+    "state_idle": "空闲",
+    "state_awaiting": "等待批准",
+    "state_have_parent": "已有父令牌",
+    "state_have_child": "已有子令牌",
+    "state_configured": "已配置"
+  }
+}
