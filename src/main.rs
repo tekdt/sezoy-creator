@@ -13,6 +13,7 @@
 //! nguoi dung chi dinh. Mat khau doc tu file/stdin, **khong** qua argv.
 
 use sezoy_creator::auth::{AuthEngine, ClientSpec, SaasBackend};
+use sezoy_creator::httpview::HttpView;
 use sezoy_creator::saas::{CurlTransport, Secret};
 use std::process::ExitCode;
 
@@ -28,6 +29,10 @@ fn usage() {
     eprintln!("              --out-dir <dir> --resource-id <id> \\");
     eprintln!("              --password-file <path> | --password-stdin");
     eprintln!();
+    eprintln!("  serve       --base-url <url> --label <ten> --out-dir <dir> \\");
+    eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765]");
+    eprintln!("              (HTTP view noi bo, chi loopback, OD-014)");
+    eprintln!();
     eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
 }
 
@@ -42,6 +47,7 @@ fn main() -> ExitCode {
         "mok-check" => cmd_mok_check(&a[2..]),
         "auth-device" => cmd_auth(&a[2..], AuthMode::Device),
         "auth-login" => cmd_auth(&a[2..], AuthMode::Password),
+        "serve" => cmd_serve(&a[2..]),
         "help" | "--help" | "-h" => {
             usage();
             ExitCode::SUCCESS
@@ -192,6 +198,8 @@ struct AuthArgs {
     account: Option<String>,
     password_file: Option<String>,
     password_stdin: bool,
+    /// Địa chỉ bind cho `serve` (mặc định `127.0.0.1:8765`).
+    bind: Option<String>,
     spec: ClientSpec,
 }
 
@@ -208,6 +216,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
     let mut account = None;
     let mut password_file = None;
     let mut password_stdin = false;
+    let mut bind = None;
     let mut spec = ClientSpec::default();
     let mut i = 0;
     while i < args.len() {
@@ -236,6 +245,10 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             "--password-stdin" => {
                 password_stdin = true;
                 i += 1;
+            }
+            "--bind" => {
+                bind = Some(next_val(args, i, key)?.to_string());
+                i += 2;
             }
             "--ticket-path" => {
                 spec.ticket_path = next_val(args, i, key)?.to_string();
@@ -285,6 +298,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         account,
         password_file,
         password_stdin,
+        bind,
         spec,
     })
 }
@@ -409,4 +423,51 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
     println!("da ghi cau hinh: {}", path.display());
     println!("connector se ghi bao san sang: {}", ready.display());
     ExitCode::SUCCESS
+}
+
+/// `serve` — HTTP view nội bộ trên **cùng** [`AuthEngine`] (`OD-014`).
+///
+/// Chỉ bind loopback (module `httpview` từ chối địa chỉ khác). Không mở trình
+/// duyệt tự động; in URL để người dùng tự mở.
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let a = match parse_auth_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[serve] {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let bind = a
+        .bind
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:8765".to_string());
+    let backend = SaasBackend::new(CurlTransport::default());
+    let eng = match AuthEngine::new(backend, a.base_url.clone(), a.label.clone()) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[serve] {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut view = HttpView::new(eng, a.spec.clone(), std::path::PathBuf::from(&a.out_dir));
+    // Kiểm loopback TRƯỚC khi in URL để không in địa chỉ sẽ bị từ chối.
+    match bind.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.ip().is_loopback() => {}
+        Ok(_) => {
+            eprintln!("[serve] chi bind 127.0.0.1");
+            return ExitCode::from(1);
+        }
+        Err(_) => {
+            eprintln!("[serve] bind khong hop le: {bind}");
+            return ExitCode::from(1);
+        }
+    }
+    println!("HTTP view: http://{bind}/  (chi loopback; Ctrl+C de dung)");
+    match sezoy_creator::httpview::serve(&bind, &mut view) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[serve] {e}");
+            ExitCode::from(1)
+        }
+    }
 }

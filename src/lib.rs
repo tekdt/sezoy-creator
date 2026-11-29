@@ -29,6 +29,7 @@ pub mod fetch;
 pub mod ghidja;
 pub mod grubcfg;
 pub mod hfsplus;
+pub mod httpview;
 pub mod ipxeauth;
 pub mod legacy;
 pub mod media;
