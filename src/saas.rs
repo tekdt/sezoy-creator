@@ -267,6 +267,10 @@ pub enum SaasError {
     Expired,
     /// Mã thiết bị không hợp lệ / đã dùng (`invalid_grant`).
     InvalidGrant,
+    /// `base_url` không phải `https://` (hay loopback lab) — chặn trước khi gửi.
+    InsecureUrl,
+    /// Gọi sai thứ tự trong máy trạng thái xác thực (`auth.rs`).
+    WrongState(&'static str),
 }
 
 impl fmt::Display for SaasError {
@@ -285,6 +289,8 @@ impl fmt::Display for SaasError {
             SaasError::AccessDenied => write!(f, "nguoi dung da tu choi (access_denied)"),
             SaasError::Expired => write!(f, "luot uy quyen het han (expired_token)"),
             SaasError::InvalidGrant => write!(f, "ma thiet bi khong hop le (invalid_grant)"),
+            SaasError::InsecureUrl => write!(f, "base_url khong phai https (hoac loopback lab)"),
+            SaasError::WrongState(s) => write!(f, "sai thu tu trang thai xac thuc: {s}"),
         }
     }
 }
@@ -508,6 +514,25 @@ fn parse_child_token_payload(status: u16, p: &Value) -> Result<Secret, SaasError
     })
 }
 
+/// Parse response của `parent-token` (đăng nhập account/password, `OD-135`) —
+/// **không verify** (unit test). Token cũ đã bị xoay phía SaaS.
+pub fn parse_parent_token(status: u16, raw: &str) -> Result<Secret, SaasError> {
+    parse_parent_token_payload(status, &payload_of(raw)?)
+}
+
+fn parse_parent_token_payload(status: u16, p: &Value) -> Result<Secret, SaasError> {
+    if status == 200 && get_str(p, "status") == Some("ok") {
+        let token = get_str(p, "parent_token")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(SaasError::Malformed("parent_token"))?;
+        return Ok(Secret::new(token));
+    }
+    Err(SaasError::Http {
+        status,
+        code: error_code(p),
+    })
+}
+
 // ───────────────────────────── Gọi endpoint ─────────────────────────────
 
 /// Ghép `base_url` với một path API (bỏ `/` thừa).
@@ -519,12 +544,22 @@ pub fn endpoint(base_url: &str, path: &str) -> String {
     )
 }
 
+/// Chặn `http://` trần (trừ loopback lab) TRƯỚC khi gửi token ra mạng.
+fn ensure_secure_base(base_url: &str) -> Result<(), SaasError> {
+    if is_secure_url(base_url) {
+        Ok(())
+    } else {
+        Err(SaasError::InsecureUrl)
+    }
+}
+
 /// `POST /api/v1/device/authorize`.
 pub fn device_authorize<T: Transport>(
     transport: &mut T,
     base_url: &str,
     client_label: &str,
 ) -> Result<DeviceAuthorization, SaasError> {
+    ensure_secure_base(base_url)?;
     let body = serde_json::json!({ "client_label": client_label }).to_string();
     let r = transport.post_json(&endpoint(base_url, "/api/v1/device/authorize"), &body)?;
     let p = payload_of_verified(&r.body)?;
@@ -537,6 +572,7 @@ pub fn poll_device_token<T: Transport>(
     base_url: &str,
     device_code: &Secret,
 ) -> Result<PollOutcome, SaasError> {
+    ensure_secure_base(base_url)?;
     let body = serde_json::json!({ "device_code": device_code.expose() }).to_string();
     let r = transport.post_json(&endpoint(base_url, "/api/v1/device/token"), &body)?;
     let p = payload_of_verified(&r.body)?;
@@ -550,11 +586,36 @@ pub fn issue_child_token<T: Transport>(
     parent_token: &Secret,
     label: &str,
 ) -> Result<Secret, SaasError> {
+    ensure_secure_base(base_url)?;
     let body =
         serde_json::json!({ "parent_token": parent_token.expose(), "label": label }).to_string();
     let r = transport.post_json(&endpoint(base_url, "/api/v1/child-token"), &body)?;
     let p = payload_of_verified(&r.body)?;
     parse_child_token_payload(r.status, &p)
+}
+
+/// `POST /api/v1/parent-token` — đăng nhập `client_account`/`client_password`
+/// rồi CẤP LẠI `parent_token` (`OD-135`). Token cũ bị SaaS xoay.
+///
+/// Mật khẩu chỉ đi trong body (không lên URL/argv); `CurlTransport` đẩy body
+/// qua stdin. Response **vẫn verify envelope** trước parse (`OD-008`).
+pub fn login_parent_token<T: Transport>(
+    transport: &mut T,
+    base_url: &str,
+    account: &str,
+    password: &Secret,
+) -> Result<Secret, SaasError> {
+    ensure_secure_base(base_url)?;
+    let body = serde_json::json!({
+        // Tenant suy từ `saas_url` phía SaaS; KHÔNG nhận `tenant_id` từ body.
+        "saas_url": base_url.trim_end_matches('/'),
+        "client_account": account,
+        "client_password": password.expose(),
+    })
+    .to_string();
+    let r = transport.post_json(&endpoint(base_url, "/api/v1/parent-token"), &body)?;
+    let p = payload_of_verified(&r.body)?;
+    parse_parent_token_payload(r.status, &p)
 }
 
 // ───────────────────────────── Luồng grant ─────────────────────────────
@@ -813,7 +874,7 @@ pub fn ready_marker_path(config_path: &Path, ready_dir: &str) -> PathBuf {
 // ───────────────────────────── Kiểm giá trị ─────────────────────────────
 
 /// `https://` bất kỳ, hoặc `http://` chỉ tới loopback (lab).
-fn is_secure_url(url: &str) -> bool {
+pub(crate) fn is_secure_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     if lower.starts_with("https://") {
         return true;
@@ -872,6 +933,11 @@ mod tests {
     const G_DENIED: &str = r#"{"payload":{"code":"access_denied","kid":"saas-dev-r1","status":"error"},"signature":"2rZloPSet01DpzrpQIFf/ILiIBA0xvu/0l9h6SuitIGzY+gwt7zPiOBp1Mgb6gZvBL9mQHzAjuh5+0cXyT2oELdcH+DJuNwP7sCiqfc1cEkqzmgmDHc9u1t+UE8rArko3kcZ0SsxK9s+PqmlbOYeGRnDl9LzdNRHeA7sxPe8GdxvQ5tltb6NrZSIpmlFJRSPNUVTqYWOeXadG2h7s4TfC5Gi7My8d3ZYYFS7bY3HM2wn+Amf5JH1YzifH6qL6ca60oV8bJVAsKtHABhCSyaUgejlR7xEV4Qc6UTrmDWiTg/b1MTHDceYT9LYgGYKGgAYjIdjochcqsXOf7aLR29Mdw=="}"#;
     const G_CHILD_NESTED: &str = r#"{"payload":{"child_token":"cid.csecret","kid":"saas-dev-r1","status":"ok","quota":{"used":1,"limit":10,"tier":{"rank":2,"name":"pro"}}},"signature":"f04bD+LZDN2TNBacobXLa0yJ7zrB6lCBljufX/ThObnVGi/RRQ3wzOOHXaHr7hdZgKMvTdXbmNum0EOAaJSwUsobHfjRNPJNHWnQ9MkRR2tFyyvSa+kzsX+xh4pGS5ZST9A/6GAQcncLANPDANCmkUXg6Wz551gT4QD852V+kgZRzNaBB08CWn/TadF18uuAOIzLeJ9zbJnhV+mCGHBoi0y0ZOK8iTgwVtkRLWJrtiZJ50FrAXmwJJfqZzx4uOey19wCF5FtHK77R+Ggx6n9YI+4JrvquJnyP0tE9+6bv5kPB10uNLwfL5xPTvfCRGLjmPpr1nAO2JTS0FjmUZM2pg=="}"#;
     const G_CHILD_ERROR: &str = r#"{"payload":{"code":"revoked","kid":"saas-dev-r1","status":"error"},"signature":"KoM//jakY9FXwscoyPWuwv/dZ9EvbVEebqrDXg7YZ5MqV2af5kRlsGfrBC4m3GUZ+z2mvuLlhRTQGPgo6aRtb3BgjVaJlsPqITR3gyIVVun63NbtzgGDlRQ3KQHfIUjC2/gJaXV2JShxbibOarTwf1SNri2V38QLt4RY6b/KwfrUnX3SrdPGSWCuJUNWNzIseEiih4Y3vxV4oCFGMjaA5LhY91cnwPlGAQ1AH+k0Xhz2D9r7vPAQwvv8F3ss4qkpvkqwXawVEM2choSO6IDgWPcxO8m57gLSUQ3L8m89dORPV63+yaR5vEshqivoTLqPjaa2c0cLDNBcZJ4m9+vQBw=="}"#;
+    /// Vector **PHP ký thật** (`private_key_r1.pem`, `kid=saas-dev-r1`) cho
+    /// `POST /api/v1/parent-token` (`OD-135`): đăng nhập account/password rồi
+    /// cấp lại `parent_token` (token cũ đã xoay). Ký bằng cùng khoá r1.
+    const G_PARENT_LOGIN: &str = r#"{"payload":{"parent_token":"ptid.ptsecret","client_account":"creator-lab","rotated":true,"status":"ok","kid":"saas-dev-r1"},"signature":"eeJhOWqQbn+v1Sqf1Vml4tNUPsgQjhsoomgMkNbZWy0JJreGPdmD+UvxQgLp1bFCOHrPNwHU05ncEEAsxTJh0CX7ammQkt0/uZoDyjEr48mrIRPBVYdpKsnoeRvyrIsxk+pwE8SPlAbFHHKt6jbJLDy8BRd4gICkDFmjJ0Obqo+UeJDiAxnke93oyKYhMu1vka2UnuQrJiTt0yLNJEFcBQWiXSRsIrLrBKGHS3drRBJ2VARFihxQj2ePSWi3/UcNnD4SfRGDeJjBGHAvYCUDEZwYoxwmgUP0R0kQRYG/EICwa9pN7jGDbGZfIfa8eGknZj8lD+yfq04Ji+C6WSJZeg=="}"#;
+
     /// Canonical do **PHP** in ra cho payload của `G_CHILD_NESTED` (đã sắp đệ quy).
     const G_CHILD_NESTED_CANON: &str = r#"{"child_token":"cid.csecret","kid":"saas-dev-r1","quota":{"limit":10,"tier":{"name":"pro","rank":2},"used":1},"status":"ok"}"#;
     /// Vector **PHP ký thật** (`private_key_r1.pem`, `kid=saas-dev-r1`) — dùng
@@ -949,6 +1015,58 @@ mod tests {
         assert_eq!(a.device_code.expose(), "DC_test_43");
         assert_eq!(a.user_code, "ABCD-EFGH");
         assert_eq!(a.expires_in, 600);
+    }
+
+    #[test]
+    fn parent_token_login_verifies_golden_end_to_end() {
+        let mut t = Fake::new(vec![(200, G_PARENT_LOGIN.to_string())]);
+        let token = login_parent_token(
+            &mut t,
+            "https://tekdt.org",
+            "creator-lab",
+            &Secret::new("lab-password"),
+        )
+        .expect("vector PHP r1 của parent-token phải verify");
+        assert_eq!(token.expose(), "ptid.ptsecret");
+        let calls = t.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with("https://tekdt.org/api/v1/parent-token :: "));
+        assert!(calls[0].contains("\"client_account\":\"creator-lab\""));
+    }
+
+    #[test]
+    fn parse_parent_token_reads_ok_payload() {
+        let raw = r#"{"payload":{"parent_token":"ptid.secret","client_account":"a","rotated":true,"status":"ok","kid":"saas-dev-r1"},"signature":"x"}"#;
+        let tok = parse_parent_token(200, raw).expect("hình dạng đúng");
+        assert_eq!(tok.expose(), "ptid.secret");
+    }
+
+    #[test]
+    fn parse_parent_token_rejects_invalid_credentials() {
+        let raw = r#"{"payload":{"status":"error","code":"invalid_credentials","kid":"saas-dev-r1"},"signature":"x"}"#;
+        assert_eq!(
+            parse_parent_token(401, raw),
+            Err(SaasError::Http {
+                status: 401,
+                code: "invalid_credentials".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn insecure_base_is_rejected_before_any_request() {
+        // Queue rỗng: nếu hàm kịp gọi `post_json`, Fake sẽ panic.
+        let mut t = Fake::new(vec![]);
+        assert_eq!(
+            login_parent_token(
+                &mut t,
+                "http://example.com",
+                "creator-lab",
+                &Secret::new("pw")
+            ),
+            Err(SaasError::InsecureUrl)
+        );
+        assert!(t.calls.borrow().is_empty(), "không được gửi token ra http");
     }
 
     #[test]

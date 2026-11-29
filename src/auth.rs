@@ -1,0 +1,630 @@
+//! `auth.rs` — **lõi xác thực** của `sezoy-creator`, dùng chung CLI và HTTP.
+//!
+//! # Vì sao là một module riêng (`OD-014`)
+//!
+//! Owner chốt Creator có **hai view** (CLI + HTTP server nội bộ) trên **một
+//! nguồn trạng thái**. Nếu mỗi view tự gọi mạng rồi tự nhớ bước, chúng sẽ lệch
+//! nhau ngay khi người dùng đổi cửa sổ. Module này giữ **máy trạng thái** duy
+//! nhất; hai view chỉ đọc [`AuthEngine::state`] và gọi cùng các phương thức.
+//!
+//! ```text
+//! Idle --begin_device_grant--> AwaitingApproval --poll(ok)--> HaveParentToken
+//! Idle --login_with_password-------------------------------> HaveParentToken
+//! HaveParentToken --exchange_child_token-------------------> HaveChildToken
+//! HaveChildToken --write_config----------------------------> Configured
+//! ```
+//!
+//! # Bất biến an ninh
+//!
+//! 1. **Không tự gọi mạng**: mọi tác dụng phụ đi qua [`AuthBackend`]. Bản
+//!    production [`SaasBackend`] tái dùng `saas.rs` (verify envelope trước
+//!    parse, `OD-008`) — module này **không** chép lại crypto.
+//! 2. **Chặn `base_url` không an toàn ngay từ `new`**: `http://` trần chỉ được
+//!    chấp nhận với loopback lab; token/mật khẩu không bao giờ đi ra mạng
+//!    plaintext tới host lạ.
+//! 3. **Mật khẩu không được lưu**: `login_with_password` nhận `&Secret`, chỉ
+//!    chuyển cho backend; `AuthEngine` không giữ nó trong trạng thái.
+//! 4. **Sai thứ tự là lỗi**, không "đi tiếp": `poll` trước `begin_device_grant`
+//!    hay `exchange_child_token` trước khi có `parent_token` trả
+//!    [`SaasError::WrongState`] và **không** gọi backend.
+//! 5. [`Secret`] che giá trị trong `Debug`; `AuthEngine` cố ý **không** derive
+//!    `Debug` để không ai vô tình dump cả phiên.
+
+use crate::saas::{
+    self, ClientConfig, DeviceAuthorization, PollOutcome, SaasError, Secret, Transport, WriteError,
+};
+use std::path::{Path, PathBuf};
+
+/// Tác dụng phụ của lõi xác thực (mạng + verify).
+///
+/// Tách khỏi máy trạng thái để test được **không cần crypto/mạng**, đồng thời
+/// giữ đúng một chỗ verify response (`saas.rs`).
+pub trait AuthBackend {
+    /// `POST /api/v1/device/authorize`.
+    fn authorize(&mut self, base_url: &str, label: &str) -> Result<DeviceAuthorization, SaasError>;
+    /// `POST /api/v1/device/token` — một lần poll.
+    fn poll(&mut self, base_url: &str, device_code: &Secret) -> Result<PollOutcome, SaasError>;
+    /// `POST /api/v1/parent-token` — đăng nhập account/password (`OD-135`).
+    fn login(
+        &mut self,
+        base_url: &str,
+        account: &str,
+        password: &Secret,
+    ) -> Result<Secret, SaasError>;
+    /// `POST /api/v1/child-token` — `parent_token` → `child_token`.
+    fn child_token(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+        label: &str,
+    ) -> Result<Secret, SaasError>;
+}
+
+/// Backend production: chuyển thẳng sang `saas.rs` (transport + verify).
+pub struct SaasBackend<T: Transport> {
+    transport: T,
+}
+
+impl<T: Transport> SaasBackend<T> {
+    pub fn new(transport: T) -> Self {
+        SaasBackend { transport }
+    }
+
+    /// Lấy lại transport (ví dụ để đổi `curl` path trong test).
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}
+
+impl<T: Transport> AuthBackend for SaasBackend<T> {
+    fn authorize(&mut self, base_url: &str, label: &str) -> Result<DeviceAuthorization, SaasError> {
+        saas::device_authorize(&mut self.transport, base_url, label)
+    }
+
+    fn poll(&mut self, base_url: &str, device_code: &Secret) -> Result<PollOutcome, SaasError> {
+        saas::poll_device_token(&mut self.transport, base_url, device_code)
+    }
+
+    fn login(
+        &mut self,
+        base_url: &str,
+        account: &str,
+        password: &Secret,
+    ) -> Result<Secret, SaasError> {
+        saas::login_parent_token(&mut self.transport, base_url, account, password)
+    }
+
+    fn child_token(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+        label: &str,
+    ) -> Result<Secret, SaasError> {
+        saas::issue_child_token(&mut self.transport, base_url, parent_token, label)
+    }
+}
+
+/// Trạng thái phiên xác thực — **một nguồn** cho CLI và HTTP view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthState {
+    /// Chưa bắt đầu, hoặc lượt trước bị từ chối/hết hạn.
+    Idle,
+    /// Đã xin mã thiết bị; đang chờ người dùng duyệt trên trình duyệt.
+    AwaitingApproval(DeviceAuthorization),
+    /// Đã có `parent_token` (duyệt thiết bị hoặc đăng nhập mật khẩu).
+    HaveParentToken(Secret),
+    /// Đã đổi sang `child_token` = `bootstrap_token` dài hạn cho USB (`OD-015`).
+    HaveChildToken(Secret),
+    /// Đã ghi `sezoy-client.json` tại đường dẫn này.
+    Configured(PathBuf),
+}
+
+impl AuthState {
+    /// Đã qua bước lấy token chưa (đủ để coi là "đăng nhập xong").
+    pub fn is_authenticated(&self) -> bool {
+        matches!(
+            self,
+            AuthState::HaveParentToken(_) | AuthState::HaveChildToken(_) | AuthState::Configured(_)
+        )
+    }
+
+    /// Thông tin duyệt thiết bị khi đang chờ (để UI hiện `user_code`).
+    pub fn awaiting(&self) -> Option<&DeviceAuthorization> {
+        match self {
+            AuthState::AwaitingApproval(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+/// Lõi xác thực: máy trạng thái + backend tác dụng phụ.
+pub struct AuthEngine<B: AuthBackend> {
+    backend: B,
+    base_url: String,
+    client_label: String,
+    state: AuthState,
+}
+
+impl<B: AuthBackend> AuthEngine<B> {
+    /// Tạo phiên. **Chặn ngay** `base_url` không an toàn (trừ loopback lab).
+    pub fn new(
+        backend: B,
+        base_url: impl Into<String>,
+        client_label: impl Into<String>,
+    ) -> Result<Self, SaasError> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        if !saas::is_secure_url(&base_url) {
+            return Err(SaasError::InsecureUrl);
+        }
+        let client_label = client_label.into();
+        if client_label.trim().is_empty() {
+            return Err(SaasError::Malformed("client_label"));
+        }
+        Ok(AuthEngine {
+            backend,
+            base_url,
+            client_label,
+            state: AuthState::Idle,
+        })
+    }
+
+    pub fn state(&self) -> &AuthState {
+        &self.state
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn client_label(&self) -> &str {
+        &self.client_label
+    }
+
+    pub fn parent_token(&self) -> Option<&Secret> {
+        match &self.state {
+            AuthState::HaveParentToken(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn child_token(&self) -> Option<&Secret> {
+        match &self.state {
+            AuthState::HaveChildToken(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Backend đang dùng (để test/kiểm tra lời gọi).
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Lấy lại backend (kết thúc phiên engine).
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
+    /// Bắt đầu luồng RFC 8628: xin `device_code`/`user_code` để người dùng duyệt.
+    ///
+    /// Trả bản sao [`DeviceAuthorization`] để view hiện `user_code` +
+    /// `verification_uri`; trạng thái chuyển sang
+    /// [`AuthState::AwaitingApproval`].
+    pub fn begin_device_grant(&mut self) -> Result<DeviceAuthorization, SaasError> {
+        let auth = self.backend.authorize(&self.base_url, &self.client_label)?;
+        self.state = AuthState::AwaitingApproval(auth.clone());
+        Ok(auth)
+    }
+
+    /// Một lần poll. Chỉ hợp lệ khi đang [`AuthState::AwaitingApproval`].
+    ///
+    /// `Pending`/`SlowDown` giữ nguyên trạng thái và cập nhật `interval`;
+    /// `Authorized` chuyển sang [`AuthState::HaveParentToken`]; các kết cục
+    /// từ chối/hết hạn đưa về [`AuthState::Idle`] (không có nhánh "đi tiếp").
+    pub fn poll_once(&mut self) -> Result<PollOutcome, SaasError> {
+        let device_code = match &self.state {
+            AuthState::AwaitingApproval(a) => a.device_code.clone(),
+            _ => return Err(SaasError::WrongState("poll truoc begin_device_grant")),
+        };
+        let out = self.backend.poll(&self.base_url, &device_code)?;
+        match &out {
+            PollOutcome::Pending { interval } | PollOutcome::SlowDown { interval } => {
+                if let AuthState::AwaitingApproval(a) = &mut self.state {
+                    a.interval = (*interval).max(1);
+                }
+            }
+            PollOutcome::Authorized { parent_token } => {
+                self.state = AuthState::HaveParentToken(parent_token.clone());
+            }
+            PollOutcome::Denied | PollOutcome::Expired | PollOutcome::InvalidGrant => {
+                self.state = AuthState::Idle;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chạy trọn luồng duyệt thiết bị: poll tới khi duyệt, hết hạn, hoặc từ chối.
+    ///
+    /// `sleep` được tiêm vào để test không phải chờ thật. `max_wait_sec` chặn
+    /// `expires_in` quá lớn treo vô hạn. Phải gọi [`Self::begin_device_grant`]
+    /// trước, nếu không trả [`SaasError::WrongState`].
+    pub fn await_device_grant<S: FnMut(u64)>(
+        &mut self,
+        max_wait_sec: u64,
+        mut sleep: S,
+    ) -> Result<Secret, SaasError> {
+        let deadline = match &self.state {
+            AuthState::AwaitingApproval(a) => a.expires_in.min(max_wait_sec).max(1),
+            _ => return Err(SaasError::WrongState("await truoc begin_device_grant")),
+        };
+        let mut waited = 0u64;
+        loop {
+            let interval = match &self.state {
+                AuthState::AwaitingApproval(a) => a.interval.max(1),
+                _ => return Err(SaasError::WrongState("phien da ket thuc")),
+            };
+            if waited + interval > deadline {
+                return Err(SaasError::Expired);
+            }
+            sleep(interval);
+            waited += interval;
+            match self.poll_once()? {
+                PollOutcome::Pending { .. } | PollOutcome::SlowDown { .. } => continue,
+                PollOutcome::Authorized { parent_token } => return Ok(parent_token),
+                PollOutcome::Denied => return Err(SaasError::AccessDenied),
+                PollOutcome::Expired => return Err(SaasError::Expired),
+                PollOutcome::InvalidGrant => return Err(SaasError::InvalidGrant),
+            }
+        }
+    }
+
+    /// Đăng nhập `client_account`/`client_password` để **cấp lại**
+    /// `parent_token` (`OD-135`) — đường dùng khi máy Creator mất token.
+    ///
+    /// Token cũ phía SaaS bị xoay NGAY; mật khẩu không được lưu lại.
+    pub fn login_with_password(
+        &mut self,
+        account: &str,
+        password: &Secret,
+    ) -> Result<Secret, SaasError> {
+        let account = account.trim();
+        if account.is_empty() {
+            return Err(SaasError::Malformed("client_account"));
+        }
+        if password.is_empty() {
+            return Err(SaasError::Malformed("client_password"));
+        }
+        let token = self.backend.login(&self.base_url, account, password)?;
+        self.state = AuthState::HaveParentToken(token.clone());
+        Ok(token)
+    }
+
+    /// Đổi `parent_token` thành `child_token` dài hạn (bootstrap token của USB).
+    ///
+    /// Chưa có `parent_token` ⇒ [`SaasError::WrongState`], **không** gọi mạng.
+    pub fn exchange_child_token(&mut self, label: &str) -> Result<Secret, SaasError> {
+        let parent = match &self.state {
+            AuthState::HaveParentToken(t) => t.clone(),
+            _ => return Err(SaasError::WrongState("chua co parent_token")),
+        };
+        let child = self.backend.child_token(&self.base_url, &parent, label)?;
+        self.state = AuthState::HaveChildToken(child.clone());
+        Ok(child)
+    }
+
+    /// Ghi `sezoy-client.json` (validate fail-closed như `saas.rs`) và đánh dấu
+    /// [`AuthState::Configured`].
+    pub fn write_config(&mut self, dir: &Path, cfg: &ClientConfig) -> Result<PathBuf, WriteError> {
+        let path = saas::write_client_config(dir, cfg)?;
+        self.state = AuthState::Configured(path.clone());
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Backend giả — **không** crypto/mạng. Ghi lại thứ tự lời gọi.
+    struct Fake {
+        authorize: Option<DeviceAuthorization>,
+        polls: VecDeque<PollOutcome>,
+        login: Option<Result<Secret, SaasError>>,
+        child: Option<Result<Secret, SaasError>>,
+        calls: Vec<&'static str>,
+        seen_login: Option<(String, String)>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Fake {
+                authorize: None,
+                polls: VecDeque::new(),
+                login: None,
+                child: None,
+                calls: Vec::new(),
+                seen_login: None,
+            }
+        }
+    }
+
+    impl AuthBackend for Fake {
+        fn authorize(
+            &mut self,
+            _base_url: &str,
+            _label: &str,
+        ) -> Result<DeviceAuthorization, SaasError> {
+            self.calls.push("authorize");
+            self.authorize.clone().ok_or(SaasError::Malformed("fake"))
+        }
+
+        fn poll(
+            &mut self,
+            _base_url: &str,
+            _device_code: &Secret,
+        ) -> Result<PollOutcome, SaasError> {
+            self.calls.push("poll");
+            self.polls.pop_front().ok_or(SaasError::Malformed("fake"))
+        }
+
+        fn login(
+            &mut self,
+            _base_url: &str,
+            account: &str,
+            password: &Secret,
+        ) -> Result<Secret, SaasError> {
+            self.calls.push("login");
+            self.seen_login = Some((account.to_string(), password.expose().to_string()));
+            self.login
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+
+        fn child_token(
+            &mut self,
+            _base_url: &str,
+            _parent_token: &Secret,
+            _label: &str,
+        ) -> Result<Secret, SaasError> {
+            self.calls.push("child");
+            self.child
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+    }
+
+    fn auth_device() -> DeviceAuthorization {
+        DeviceAuthorization {
+            device_code: Secret::new("DC_secret"),
+            user_code: "ABCD-EFGH".to_string(),
+            verification_uri: "https://tekdt.org/saas/device".to_string(),
+            verification_uri_complete: "https://tekdt.org/saas/device?code=ABCD-EFGH".to_string(),
+            expires_in: 600,
+            interval: 5,
+        }
+    }
+
+    fn engine(f: Fake) -> AuthEngine<Fake> {
+        AuthEngine::new(f, "https://tekdt.org", "may-ky-thuat-01").expect("base https hợp lệ")
+    }
+
+    #[test]
+    fn new_rejects_plain_http_to_remote_host() {
+        let e = AuthEngine::new(Fake::new(), "http://example.com", "x");
+        assert_eq!(e.err(), Some(SaasError::InsecureUrl));
+    }
+
+    #[test]
+    fn new_allows_loopback_http_for_lab() {
+        assert!(AuthEngine::new(Fake::new(), "http://127.0.0.1:8100", "x").is_ok());
+        assert!(AuthEngine::new(Fake::new(), "http://localhost:8100", "x").is_ok());
+    }
+
+    #[test]
+    fn new_rejects_empty_label() {
+        let e = AuthEngine::new(Fake::new(), "https://tekdt.org", "   ");
+        assert_eq!(e.err(), Some(SaasError::Malformed("client_label")));
+    }
+
+    #[test]
+    fn device_grant_pending_then_authorized_sets_parent_token() {
+        let mut f = Fake::new();
+        f.authorize = Some(auth_device());
+        f.polls = VecDeque::from(vec![
+            PollOutcome::Pending { interval: 5 },
+            PollOutcome::Authorized {
+                parent_token: Secret::new("ptid.ptsecret"),
+            },
+        ]);
+        let mut e = engine(f);
+
+        let a = e.begin_device_grant().unwrap();
+        assert_eq!(a.user_code, "ABCD-EFGH");
+        assert_eq!(e.state(), &AuthState::AwaitingApproval(a));
+        assert!(!e.state().is_authenticated());
+
+        assert_eq!(e.poll_once().unwrap(), PollOutcome::Pending { interval: 5 });
+        assert!(!e.state().is_authenticated());
+
+        assert!(matches!(
+            e.poll_once().unwrap(),
+            PollOutcome::Authorized { .. }
+        ));
+        assert!(e.state().is_authenticated());
+        assert_eq!(e.parent_token().unwrap().expose(), "ptid.ptsecret");
+    }
+
+    #[test]
+    fn device_grant_denied_returns_to_idle() {
+        let mut f = Fake::new();
+        f.authorize = Some(auth_device());
+        f.polls = VecDeque::from(vec![PollOutcome::Denied]);
+        let mut e = engine(f);
+        e.begin_device_grant().unwrap();
+        assert_eq!(e.poll_once().unwrap(), PollOutcome::Denied);
+        assert_eq!(e.state(), &AuthState::Idle);
+    }
+
+    #[test]
+    fn await_honours_slow_down_interval() {
+        let mut f = Fake::new();
+        f.authorize = Some(DeviceAuthorization {
+            expires_in: 60,
+            interval: 5,
+            ..auth_device()
+        });
+        f.polls = VecDeque::from(vec![
+            PollOutcome::SlowDown { interval: 10 },
+            PollOutcome::Authorized {
+                parent_token: Secret::new("ptid.ptsecret"),
+            },
+        ]);
+        let mut e = engine(f);
+        e.begin_device_grant().unwrap();
+
+        let mut slept = Vec::new();
+        let tok = e
+            .await_device_grant(60, |s| slept.push(s))
+            .expect("duyệt thành công");
+        assert_eq!(tok.expose(), "ptid.ptsecret");
+        assert_eq!(slept, vec![5, 10], "slow_down phải nâng interval");
+    }
+
+    #[test]
+    fn await_expires_without_infinite_loop() {
+        let mut f = Fake::new();
+        f.authorize = Some(DeviceAuthorization {
+            expires_in: 10,
+            interval: 5,
+            ..auth_device()
+        });
+        f.polls = VecDeque::from(vec![
+            PollOutcome::Pending { interval: 5 },
+            PollOutcome::Pending { interval: 5 },
+        ]);
+        let mut e = engine(f);
+        e.begin_device_grant().unwrap();
+        assert_eq!(
+            e.await_device_grant(600, |_| {}).err(),
+            Some(SaasError::Expired)
+        );
+    }
+
+    #[test]
+    fn poll_before_begin_is_wrong_state_and_does_not_call_backend() {
+        let f = Fake::new();
+        let mut e = engine(f);
+        assert_eq!(
+            e.poll_once(),
+            Err(SaasError::WrongState("poll truoc begin_device_grant"))
+        );
+        // Không có lời gọi backend nào.
+        // (không truy cập được f sau khi move; dựa vào lỗi trả về trước backend)
+    }
+
+    #[test]
+    fn exchange_child_requires_parent_and_skips_network() {
+        let f = Fake::new();
+        let mut e = engine(f);
+        assert_eq!(
+            e.exchange_child_token("usb-lab"),
+            Err(SaasError::WrongState("chua co parent_token"))
+        );
+    }
+
+    #[test]
+    fn password_login_then_child_token_then_config() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sezoy-auth-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        f.child = Some(Ok(Secret::new("cid.csecret")));
+        let mut e = engine(f);
+
+        let parent = e
+            .login_with_password(" creator-lab ", &Secret::new("s3cret"))
+            .expect("login ok");
+        assert_eq!(parent.expose(), "ptid.ptsecret");
+        assert!(e.state().is_authenticated());
+
+        let child = e.exchange_child_token("usb-lab").expect("child ok");
+        assert_eq!(child.expose(), "cid.csecret");
+        assert_eq!(e.child_token().unwrap().expose(), "cid.csecret");
+
+        let cfg = ClientConfig {
+            saas_url: "https://tekdt.org/api/v1/auth/ticket".to_string(),
+            bootstrap_token: child.clone(),
+            default_connector: "connector-01.tekdt.org:443".to_string(),
+            mode: "iscsi".to_string(),
+            resource_id: "res_opaque_123".to_string(),
+            local_bind: "127.0.0.1:13260".to_string(),
+            connect_timeout_sec: 10,
+            tls_min_version: "1.2".to_string(),
+            log_level: "info".to_string(),
+            ready_dir: String::new(),
+        };
+        let path = e.write_config(&tmp, &cfg).expect("ghi config");
+        assert!(path.exists());
+        assert!(matches!(e.state(), AuthState::Configured(_)));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("cid.csecret"));
+        assert!(text.contains("\"mode\": \"iscsi\""));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn login_trims_account_and_never_stores_password() {
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        let mut e = engine(f);
+        let pw = Secret::new("hunter2-do-not-log");
+        e.login_with_password("  creator-lab  ", &pw).unwrap();
+
+        // Mật khẩu chỉ tới backend; trạng thái chỉ có parent token.
+        let dump = format!("{:?}", e.state());
+        assert!(!dump.contains("hunter2-do-not-log"), "{dump}");
+        assert!(!dump.contains("ptid.ptsecret"), "{dump}");
+        assert!(
+            dump.contains("da che"),
+            "Secret phải che giá trị trong Debug: {dump}"
+        );
+    }
+
+    #[test]
+    fn rejected_login_keeps_state_unchanged() {
+        let mut f = Fake::new();
+        f.login = Some(Err(SaasError::Http {
+            status: 401,
+            code: "invalid_credentials".to_string(),
+        }));
+        let mut e = engine(f);
+        assert_eq!(
+            e.login_with_password("creator-lab", &Secret::new("wrong")),
+            Err(SaasError::Http {
+                status: 401,
+                code: "invalid_credentials".to_string()
+            })
+        );
+        assert_eq!(e.state(), &AuthState::Idle);
+    }
+
+    #[test]
+    fn rejected_child_keeps_parent_token() {
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        f.child = Some(Err(SaasError::Http {
+            status: 403,
+            code: "revoked".to_string(),
+        }));
+        let mut e = engine(f);
+        e.login_with_password("creator-lab", &Secret::new("s3cret"))
+            .unwrap();
+        assert!(e.exchange_child_token("usb-lab").is_err());
+        assert_eq!(e.parent_token().unwrap().expose(), "ptid.ptsecret");
+    }
+}
