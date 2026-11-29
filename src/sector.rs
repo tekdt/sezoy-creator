@@ -102,17 +102,17 @@ impl SectorSize {
     }
 
     /// Số sector chứa `bytes` byte, **làm tròn LÊN**.
-    pub const fn sector_cua(&self, bytes: u64) -> u64 {
+    pub const fn sector_of(&self, bytes: u64) -> u64 {
         bytes.div_ceil(self.bytes_u64())
     }
 
     /// `true` nếu `vi_tri` căn theo sector này.
-    pub const fn can(&self, vi_tri: u64) -> bool {
+    pub const fn need(&self, vi_tri: u64) -> bool {
         vi_tri.is_multiple_of(self.bytes_u64())
     }
 
     /// Làm tròn `vi_tri` **lên** mốc sector kế tiếp.
-    pub const fn can_len(&self, vi_tri: u64) -> u64 {
+    pub const fn need_len(&self, vi_tri: u64) -> u64 {
         vi_tri.div_ceil(self.bytes_u64()) * self.bytes_u64()
     }
 }
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bon_gia_tri_thuc_te_deu_hop_le() {
+    fn four_gia_tri_thuc_te_every_hop_le() {
         // 512 (HDD/USB), 1024 (flash cu), 2048 (CD/ISO9660), 4096 (4Kn).
         for b in [512u32, 1024, 2048, 4096] {
             let ss = SectorSize::new(b).unwrap_or_else(|e| panic!("{b} phai hop le: {e}"));
@@ -181,7 +181,7 @@ mod tests {
 
     /// Ngoai dai ⇒ tu choi, va noi RO vi sao.
     #[test]
-    fn ngoai_dai_bi_tu_choi() {
+    fn outside_dai_bi_tu_choi() {
         assert_eq!(SectorSize::new(256), Err(SectorError::QuaNho(256)));
         assert_eq!(SectorSize::new(0), Err(SectorError::QuaNho(0)));
         assert_eq!(SectorSize::new(65536), Err(SectorError::QuaLon(65536)));
@@ -193,37 +193,37 @@ mod tests {
     ///
     /// Day chinh la ly do khong duoc hard-code.
     #[test]
-    fn cung_byte_khac_so_sector() {
+    fn same_byte_differ_so_sector() {
         let mot_mib = 1024 * 1024u64;
-        assert_eq!(SectorSize::S512.sector_cua(mot_mib), 2048);
-        assert_eq!(SectorSize::S2048.sector_cua(mot_mib), 512);
-        assert_eq!(SectorSize::S4096.sector_cua(mot_mib), 256);
+        assert_eq!(SectorSize::S512.sector_of(mot_mib), 2048);
+        assert_eq!(SectorSize::S2048.sector_of(mot_mib), 512);
+        assert_eq!(SectorSize::S4096.sector_of(mot_mib), 256);
     }
 
     #[test]
     fn lam_tron_len() {
-        assert_eq!(SectorSize::S512.sector_cua(513), 2);
-        assert_eq!(SectorSize::S4096.sector_cua(4097), 2);
-        assert_eq!(SectorSize::S4096.sector_cua(1), 1);
-        assert_eq!(SectorSize::S4096.sector_cua(0), 0);
+        assert_eq!(SectorSize::S512.sector_of(513), 2);
+        assert_eq!(SectorSize::S4096.sector_of(4097), 2);
+        assert_eq!(SectorSize::S4096.sector_of(1), 1);
+        assert_eq!(SectorSize::S4096.sector_of(0), 0);
     }
 
     #[test]
-    fn can_va_can_len() {
+    fn need_va_need_len() {
         let ss = SectorSize::S4096;
-        assert!(ss.can(0));
-        assert!(ss.can(8192));
-        assert!(!ss.can(1));
-        assert!(!ss.can(4095));
-        assert_eq!(ss.can_len(0), 0);
-        assert_eq!(ss.can_len(1), 4096);
-        assert_eq!(ss.can_len(4096), 4096);
-        assert_eq!(ss.can_len(4097), 8192);
+        assert!(ss.need(0));
+        assert!(ss.need(8192));
+        assert!(!ss.need(1));
+        assert!(!ss.need(4095));
+        assert_eq!(ss.need_len(0), 0);
+        assert_eq!(ss.need_len(1), 4096);
+        assert_eq!(ss.need_len(4096), 4096);
+        assert_eq!(ss.need_len(4097), 8192);
     }
 
     /// `tu_u64` ghep dung: gia tri vuot `u32` bi coi la qua lon.
     #[test]
-    fn tu_u64_xu_ly_tran() {
+    fn tu_u64_xu_reason_tran() {
         assert_eq!(SectorSize::tu_u64(512).unwrap(), SectorSize::S512);
         assert!(SectorSize::tu_u64(u64::MAX).is_err());
     }

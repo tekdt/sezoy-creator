@@ -56,7 +56,7 @@ fn main() {
         .and_then(|i| a.get(i + 1))
         .cloned()
         .unwrap_or("ntfs".into());
-    let dinh_dang = sezoy_creator::datafs::DataFs::tu_chuoi(&fs).expect("fs");
+    let format = sezoy_creator::datafs::DataFs::tu_string(&fs).expect("fs");
 
     let bytes = mb * 1024 * 1024;
     let f = std::fs::OpenOptions::new()
@@ -73,30 +73,30 @@ fn main() {
         pos: 0,
     };
 
-    let tep = vec![(
+    let file = vec![(
         "boot/grub/grub.cfg".to_string(),
         b"set default=0\n".to_vec(),
     )];
     let y = sezoy_creator::mediapipe::YeuCauMedia {
-        thiet_bi: &ra,
-        tong_byte: bytes,
-        bang: if gpt {
+        device: &ra,
+        total_byte: bytes,
+        table: if gpt {
             sezoy_creator::table::TableKind::Gpt
         } else {
             sezoy_creator::table::TableKind::Mbr
         },
-        dinh_dang_data: dinh_dang,
-        nhan_data: "SEZOY_DATA",
-        tep_boot: &tep,
-        can_ky_tu: false,
-        thiet_bi_de_gan_ky_tu: None,
+        determine_form_data: format,
+        label_data: "SEZOY_DATA",
+        file_boot: &file,
+        need_ky_tu: false,
+        device_bi_de_assign_ky_tu: None,
     };
     let mut td = sezoy_creator::workflow::KhongTheoDoi;
-    match sezoy_creator::mediapipe::tao_media(&mut t, &y, &mut td) {
+    match sezoy_creator::mediapipe::create_media(&mut t, &y, &mut td) {
         Ok(kq) => {
             println!(
                 "PASS {} ({mb} MB, {:?}, {})",
-                ra, kq.bang, kq.dinh_dang_data
+                ra, kq.table, kq.determine_form_data
             );
             println!(
                 "   ESP  @ {:>10} .. {:>10}  ({} B)",

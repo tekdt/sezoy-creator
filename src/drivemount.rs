@@ -91,7 +91,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Ký tự ổ đã bị chiếm, dạng bitmask (`GetLogicalDrives`).
-pub fn ky_tu_da_dung() -> u32 {
+pub fn used_drive_letters() -> u32 {
     unsafe { GetLogicalDrives() }
 }
 
@@ -99,10 +99,10 @@ pub fn ky_tu_da_dung() -> u32 {
 ///
 /// `A:`/`B:` là đĩa mềm truyền thống; `C:` gần như luôn là ổ hệ thống. Gan nham
 /// `C:` là thao tác phá hoại.
-pub fn chon_ky_tu(da_dung: u32) -> Result<char, KyTuKetQua> {
+pub fn pick_drive_letter(da_build: u32) -> Result<char, KyTuKetQua> {
     for c in b'E'..=b'Z' {
         let bit = (c - b'A') as u32;
-        if da_dung & (1 << bit) == 0 {
+        if da_build & (1 << bit) == 0 {
             return Ok(c as char);
         }
     }
@@ -131,18 +131,18 @@ impl MountManager {
         Ok(MountManager(h))
     }
 
-    fn ioctl(&self, ma: u32, vao: &[u8], ra: &mut [u8]) -> Result<u32, u32> {
+    fn ioctl(&self, ma: u32, into: &[u8], ra: &mut [u8]) -> Result<u32, u32> {
         let mut tra_ve: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
                 self.0,
                 ma,
-                if vao.is_empty() {
+                if into.is_empty() {
                     core::ptr::null()
                 } else {
-                    vao.as_ptr() as *const c_void
+                    into.as_ptr() as *const c_void
                 },
-                vao.len() as u32,
+                into.len() as u32,
                 if ra.is_empty() {
                     core::ptr::null_mut()
                 } else {
@@ -172,7 +172,7 @@ impl Drop for MountManager {
 }
 
 /// Đổi `\\?\Volume{..}\` sang `\??\Volume{..}` (dạng Mount Manager).
-fn dang_mount_manager(volume: &str) -> String {
+fn form_mount_manager(volume: &str) -> String {
     let v = volume.trim_end_matches('\\');
     if let Some(rest) = v.strip_prefix(r"\\?\") {
         format!(r"\??\{rest}")
@@ -185,9 +185,9 @@ fn dang_mount_manager(volume: &str) -> String {
 ///
 /// Hỏi Mount Manager: `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH` trả danh sách điểm
 /// gắn; điểm dạng `\??\X:` nghĩa là volume đang có ký tự `X:`.
-pub fn ky_tu_cua_volume(volume: &str) -> Option<char> {
+pub fn drive_letter_of(volume: &str) -> Option<char> {
     let mm = MountManager::mo().ok()?;
-    let dev = dang_mount_manager(volume);
+    let dev = form_mount_manager(volume);
     let b: Vec<u16> = dev.encode_utf16().collect();
 
     let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
@@ -210,13 +210,13 @@ pub fn ky_tu_cua_volume(volume: &str) -> Option<char> {
         return None;
     }
     // MultiSz: chuoi wide, ket thuc bang `\0`; quet tim `\??\X:`.
-    let vung: Vec<u16> = ra[8..8 + msz]
+    let region: Vec<u16> = ra[8..8 + msz]
         .as_chunks::<2>().0.iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
-    let s = String::from_utf16_lossy(&vung);
-    for phan in s.split('\0') {
-        let p = phan.trim_end_matches(':');
+    let s = String::from_utf16_lossy(&region);
+    for part in s.split('\0') {
+        let p = part.trim_end_matches(':');
         if p.starts_with(r"\??\") && p.len() == 7 {
             let c = p.chars().last()?;
             if c.is_ascii_alphabetic() {
@@ -239,31 +239,31 @@ pub fn ky_tu_cua_volume(volume: &str) -> Option<char> {
 /// USHORT Reserved2;
 /// WCHAR  SymbolicLinkNameAndDeviceName[];
 /// ```
-pub fn gan_ky_tu(volume: &str, ky_tu: char) -> Result<(), String> {
-    let mm = MountManager::mo().map_err(|e| format!("MountPointManager loi {e}"))?;
-    let diem = format!("\\??\\{}:", ky_tu.to_ascii_uppercase());
-    let dev = dang_mount_manager(volume);
+pub fn assign_drive_letter(volume: &str, drive_letter: char) -> Result<(), String> {
+    let mm = MountManager::mo().map_err(|e| format!("MountPointManager error {e}"))?;
+    let diem = format!("\\??\\{}:", drive_letter.to_ascii_uppercase());
+    let dev = form_mount_manager(volume);
 
     let a: Vec<u16> = diem.encode_utf16().collect();
     let b: Vec<u16> = dev.encode_utf16().collect();
 
     let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
-    let mut vao = Vec::with_capacity(12 + (a.len() + b.len()) * 2);
-    push_u16(&mut vao, 12);
-    push_u16(&mut vao, (a.len() * 2) as u16);
-    push_u16(&mut vao, 0);
-    push_u16(&mut vao, (12 + a.len() * 2) as u16);
-    push_u16(&mut vao, (b.len() * 2) as u16);
-    push_u16(&mut vao, 0);
+    let mut into = Vec::with_capacity(12 + (a.len() + b.len()) * 2);
+    push_u16(&mut into, 12);
+    push_u16(&mut into, (a.len() * 2) as u16);
+    push_u16(&mut into, 0);
+    push_u16(&mut into, (12 + a.len() * 2) as u16);
+    push_u16(&mut into, (b.len() * 2) as u16);
+    push_u16(&mut into, 0);
     for x in &a {
-        push_u16(&mut vao, *x);
+        push_u16(&mut into, *x);
     }
     for x in &b {
-        push_u16(&mut vao, *x);
+        push_u16(&mut into, *x);
     }
 
-    mm.ioctl(IOCTL_MOUNTMGR_CREATE_POINT, &vao, &mut [])
-        .map_err(|e| format!("CREATE_POINT loi {e}"))?;
+    mm.ioctl(IOCTL_MOUNTMGR_CREATE_POINT, &into, &mut [])
+        .map_err(|e| format!("CREATE_POINT error {e}"))?;
     Ok(())
 }
 
@@ -281,21 +281,21 @@ pub fn gan_ky_tu(volume: &str, ky_tu: char) -> Result<(), String> {
 /// ⚠️ Không gửi lại toàn bộ buffer query (bản đầu tôi làm vậy): buffer chứa
 /// **mọi** điểm gắn của cả máy, gửi lại sẽ **xoá ký tự của ổ khác** — thao tác
 /// phá hoại.
-pub fn go_ky_tu(volume: &str) -> Result<usize, String> {
-    let mm = MountManager::mo().map_err(|e| format!("MountPointManager loi {e}"))?;
-    let dev = dang_mount_manager(volume);
+pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
+    let mm = MountManager::mo().map_err(|e| format!("MountPointManager error {e}"))?;
+    let dev = form_mount_manager(volume);
     // Chi lay phan `Volume{guid}` de so khop.
-    let khoa = dev
+    let lock = dev
         .rsplit_once("Volume")
         .map(|(_, g)| format!("Volume{g}"))
-        .ok_or_else(|| format!("volume khong co dang Volume{{..}}: {dev}"))?;
+        .ok_or_else(|| format!("volume not co form Volume{{..}}: {dev}"))?;
 
     // B1: lay TOAN BO diem gan cua may.
     // `MOUNTMGR_MOUNT_POINT` rong = "tat ca".
     let mut ra = vec![0u8; 64 * 1024];
     let n = mm
         .ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &[], &mut ra)
-        .map_err(|e| format!("QUERY tat ca loi {e}"))?;
+        .map_err(|e| format!("QUERY tat ca error {e}"))?;
     if (n as usize) < 8 {
         return Ok(0);
     }
@@ -317,7 +317,7 @@ pub fn go_ky_tu(volume: &str) -> Result<usize, String> {
         return Ok(0);
     }
     let so_diem = so_diem_that;
-    let doc_ten = |buf: &[u8], off: usize, len: usize| -> String {
+    let read_name = |buf: &[u8], off: usize, len: usize| -> String {
         if off + len > buf.len() || len == 0 {
             return String::new();
         }
@@ -331,7 +331,7 @@ pub fn go_ky_tu(volume: &str) -> Result<usize, String> {
     };
 
     // Gom cac diem thuoc volume nay.
-    let mut chon: Vec<Vec<u8>> = Vec::new();
+    let mut choose: Vec<Vec<u8>> = Vec::new();
     for i in 0..so_diem {
         let o = 4 + i * 20;
         if o + 20 > n as usize {
@@ -341,31 +341,31 @@ pub fn go_ky_tu(volume: &str) -> Result<usize, String> {
         let sl_name_len = u16::from_le_bytes([ra[o + 2], ra[o + 3]]) as usize;
         let dev_name_off = u16::from_le_bytes([ra[o + 4], ra[o + 5]]) as usize;
         let dev_name_len = u16::from_le_bytes([ra[o + 6], ra[o + 7]]) as usize;
-        let dev = doc_ten(&ra[..n as usize], dev_name_off, dev_name_len);
-        if !dev.contains(&khoa) {
+        let dev = read_name(&ra[..n as usize], dev_name_off, dev_name_len);
+        if !dev.contains(&lock) {
             continue;
         }
-        let diem = doc_ten(&ra[..n as usize], sl_name_off, sl_name_len);
+        let diem = read_name(&ra[..n as usize], sl_name_off, sl_name_len);
         // Chi quan tam diem dang `\??\X:`.
         let la_ky_tu = diem.starts_with(r"\??\") && diem.ends_with(':');
         if la_ky_tu {
             // Dung lai chinh 20 byte nay (offset da tro dung vao buffer goc).
-            chon.push(ra[o..o + 20].to_vec());
+            choose.push(ra[o..o + 20].to_vec());
         }
     }
-    if chon.is_empty() {
+    if choose.is_empty() {
         return Ok(0);
     }
 
     // B2: gui DELETE_POINTS chi voi cac diem da chon.
     // Phai DUNG LAI buffer: offset trong MOUNTMGR_MOUNT_POINT tinh tu DAU buffer.
-    let mut lai = Vec::with_capacity(chon.len() * 64);
-    lai.extend_from_slice(&(chon.len() as u32).to_le_bytes());
+    let mut lai = Vec::with_capacity(choose.len() * 64);
+    lai.extend_from_slice(&(choose.len() as u32).to_le_bytes());
     // Ghi lai buffer tu dau: header 4 byte + N x 20 + du lieu ten.
-    let mut ten_vung: Vec<u8> = Vec::new();
-    let base = 4 + chon.len() * 20;
-    let mut dau = Vec::with_capacity(chon.len() * 20);
-    for d in &chon {
+    let mut name_region: Vec<u8> = Vec::new();
+    let base = 4 + choose.len() * 20;
+    let mut start = Vec::with_capacity(choose.len() * 20);
+    for d in &choose {
         // `d` la 20 byte header cu; lay lai ten tu buffer goc theo offset cu.
         let sl_off = u16::from_le_bytes([d[0], d[1]]) as usize;
         let sl_len = u16::from_le_bytes([d[2], d[3]]) as usize;
@@ -373,54 +373,54 @@ pub fn go_ky_tu(volume: &str) -> Result<usize, String> {
         let de_len = u16::from_le_bytes([d[6], d[7]]) as usize;
         let sl = ra
             .get(sl_off..sl_off + sl_len)
-            .ok_or_else(|| format!("offset ten diem gan {sl_off}+{sl_len} ngoai buffer"))?;
+            .ok_or_else(|| format!("offset name diem assign {sl_off}+{sl_len} outside buffer"))?;
         let de = ra
             .get(de_off..de_off + de_len)
-            .ok_or_else(|| format!("offset ten thiet bi {de_off}+{de_len} ngoai buffer"))?;
+            .ok_or_else(|| format!("offset name device bi {de_off}+{de_len} outside buffer"))?;
         let mut h = [0u8; 20];
-        let sl_new = base + ten_vung.len();
+        let sl_new = base + name_region.len();
         h[0..2].copy_from_slice(&(sl_new as u16).to_le_bytes());
         h[2..4].copy_from_slice(&(sl_len as u16).to_le_bytes());
         // h[4..6] = Reserved1, h[10..12] = Reserved2, h[16..18] = Reserved3.
         // `MOUNTMGR_MOUNT_POINT` co 3 cap (Offset,Length) + 2 u16 Reserved;
         // ta chi dung cap 1 (diem gan) va cap 2 (thiet bi) — cap 3 de 0.
-        ten_vung.extend_from_slice(sl);
-        let de_new = base + ten_vung.len();
+        name_region.extend_from_slice(sl);
+        let de_new = base + name_region.len();
         h[4..6].copy_from_slice(&(de_new as u16).to_le_bytes());
         h[6..8].copy_from_slice(&(de_len as u16).to_le_bytes());
-        ten_vung.extend_from_slice(de);
-        dau.extend_from_slice(&h);
+        name_region.extend_from_slice(de);
+        start.extend_from_slice(&h);
     }
-    lai.extend_from_slice(&dau);
-    lai.extend_from_slice(&ten_vung);
+    lai.extend_from_slice(&start);
+    lai.extend_from_slice(&name_region);
 
     mm.ioctl(IOCTL_MOUNTMGR_DELETE_POINTS, &lai, &mut [])
-        .map_err(|e| format!("DELETE_POINTS loi {e}"))?;
-    Ok(chon.len())
+        .map_err(|e| format!("DELETE_POINTS error {e}"))?;
+    Ok(choose.len())
 }
 
 /// **Bảo đảm** phân vùng DATA có ký tự ổ — chờ kernel trước, chỉ gán khi quá hạn.
 ///
 /// `cho_toi_da` cho phép test dùng hạn ngắn (ví dụ 0) để không phải chờ 4 giây.
-pub fn dam_bao_ky_tu(volume: &str, cho_toi_da: Duration) -> KyTuKetQua {
-    let bat_dau = Instant::now();
+pub fn ensure_drive_letter(volume: &str, for_toi_da: Duration) -> KyTuKetQua {
+    let start = Instant::now();
     loop {
         // Kernel đã gán chưa?
-        if let Some(c) = ky_tu_cua_volume(volume) {
+        if let Some(c) = drive_letter_of(volume) {
             return KyTuKetQua::KernelTuGan(c);
         }
-        if bat_dau.elapsed() >= cho_toi_da {
+        if start.elapsed() >= for_toi_da {
             break;
         }
-        std::thread::sleep(NHIP_KIEM.min(cho_toi_da));
+        std::thread::sleep(NHIP_KIEM.min(for_toi_da));
     }
 
     // Hết hạn — tự gán.
-    let kt = match chon_ky_tu(ky_tu_da_dung()) {
+    let kt = match pick_drive_letter(used_drive_letters()) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    match gan_ky_tu(volume, kt) {
+    match assign_drive_letter(volume, kt) {
         Ok(()) => KyTuKetQua::TaDaGan(kt),
         Err(m) => KyTuKetQua::Loi(m),
     }
@@ -432,7 +432,7 @@ mod tests {
 
     /// Hằng số IOCTL giải mã đúng theo `CTL_CODE(0x6D, fn, 0, 0)`.
     #[test]
-    fn hang_so_ioctl_giai_ma_dung() {
+    fn hang_so_ioctl_giai_ma_build() {
         let ctl = |dt: u32, fn_: u32| (dt << 16) | (fn_ << 2);
         assert_eq!(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, ctl(0x6D, 0x0));
         assert_eq!(IOCTL_MOUNTMGR_CREATE_POINT, ctl(0x6D, 0x2));
@@ -442,34 +442,34 @@ mod tests {
 
     /// **Bất biến an toàn**: không bao giờ chọn `A:`, `B:`, `C:`.
     #[test]
-    fn khong_bao_gio_chon_a_b_c() {
-        let c = chon_ky_tu(0).unwrap();
-        assert!(c >= 'E', "phai tu E: tro di, duoc {c}");
+    fn not_report_hour_choose_a_b_c() {
+        let c = pick_drive_letter(0).unwrap();
+        assert!(c >= 'E', "must tu E: point di, duoc {c}");
         // Dù A..D trống nhưng E..Z đã dùng ⇒ báo hết, KHÔNG rơi về A/B/C.
         let mut m = 0u32;
         for c in b'E'..=b'Z' {
             m |= 1 << (c - b'A') as u32;
         }
-        assert_eq!(chon_ky_tu(m), Err(KyTuKetQua::HetKyTu));
+        assert_eq!(pick_drive_letter(m), Err(KyTuKetQua::HetKyTu));
     }
 
     /// Bỏ qua ký tự đã dùng.
     #[test]
-    fn bo_qua_ky_tu_da_dung() {
+    fn remove_qua_ky_tu_da_build() {
         let mut m = 0u32;
         m |= 1 << (b'E' - b'A') as u32;
         m |= 1 << (b'F' - b'A') as u32;
-        assert_eq!(chon_ky_tu(m).unwrap(), 'G');
+        assert_eq!(pick_drive_letter(m).unwrap(), 'G');
     }
 
     /// `dang_mount_manager` đổi đúng dạng, và **không** sinh `X:\`.
     #[test]
-    fn doi_dang_mount_manager() {
+    fn rename_form_mount_manager() {
         assert_eq!(
-            dang_mount_manager(r"\\?\Volume{abc}\"),
+            form_mount_manager(r"\\?\Volume{abc}\"),
             r"\??\Volume{abc}"
         );
-        assert!(!dang_mount_manager(r"\\?\Volume{abc}\").contains(":\\"));
+        assert!(!form_mount_manager(r"\\?\Volume{abc}\").contains(":\\"));
     }
 
     /// **Hạn 0 ⇒ gán ngay** (không chờ) — kiểm nhánh "quá hạn".
@@ -477,12 +477,12 @@ mod tests {
     /// Dùng một volume **không tồn tại** để không phải chạm USB thật: hàm phải
     /// trả `Loi`/`HetKyTu` chứ không treo.
     #[test]
-    fn han_0_khong_treo() {
+    fn han_0_not_hang() {
         let t = Instant::now();
-        let r = dam_bao_ky_tu(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\", Duration::ZERO);
+        let r = ensure_drive_letter(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\", Duration::ZERO);
         assert!(
             t.elapsed() < Duration::from_secs(3),
-            "phai tra ve nhanh, da mat {:?}",
+            "must tra ve nhanh, da mat {:?}",
             t.elapsed()
         );
         // Khong the la KernelTuGan vi volume khong ton tai.
@@ -492,7 +492,7 @@ mod tests {
     /// Hằng thời gian phải hợp lý: chờ kernel ít nhất 2 giây (Windows cần
     /// 1..2 giây để mount), nhưng không quá 10 giây (GUI không được treo lâu).
     #[test]
-    fn han_cho_hop_ly() {
+    fn han_for_hop_reason() {
         assert!(CHO_TOI_DA >= Duration::from_secs(2), "{CHO_TOI_DA:?}");
         assert!(CHO_TOI_DA <= Duration::from_secs(10), "{CHO_TOI_DA:?}");
         assert!(NHIP_KIEM < CHO_TOI_DA);

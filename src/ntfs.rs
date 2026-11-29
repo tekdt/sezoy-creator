@@ -105,7 +105,7 @@ fn w64(b: &mut [u8], o: usize, v: u64) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NtfsError {
     /// Phân vùng quá nhỏ.
-    QuaNho { bytes: u64, can: u64 },
+    QuaNho { bytes: u64, need: u64 },
     /// Cỡ cụm không hợp lệ.
     CumKhongHopLe(u32),
     /// Số học bố cục sai (lỗi nội bộ).
@@ -117,8 +117,8 @@ pub enum NtfsError {
 impl core::fmt::Display for NtfsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            NtfsError::QuaNho { bytes, can } => {
-                write!(f, "phan vung {bytes} byte qua nho (can >= {can})")
+            NtfsError::QuaNho { bytes, need } => {
+                write!(f, "phan vung {bytes} byte qua nho (can >= {need})")
             }
             NtfsError::CumKhongHopLe(c) => write!(
                 f,
@@ -173,7 +173,7 @@ pub const MFTMIRR_ENTRIES: u64 = 4;
 /// `$Boot` — `$Boot` là entry 7 nhưng dữ liệu của nó ở cluster 0, và 4 cluster
 /// đầu dành cho metadata khởi động). Ta dùng **LCN 4** cho `$MFT` và
 /// `$MFTMirr` ở **giữa volume** (mẫu: `total_clusters/2`).
-pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
+pub fn tinh_remove_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
     let sector_bytes = 512u32;
     let cluster_bytes: u32 = if bytes <= 512 * 1024 * 1024 {
         4096
@@ -199,7 +199,7 @@ pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
     if total_clusters < 64 {
         return Err(NtfsError::QuaNho {
             bytes,
-            can: 64 * cluster_bytes as u64,
+            need: 64 * cluster_bytes as u64,
         });
     }
     let mft_record_bytes = 1024u32;
@@ -215,7 +215,7 @@ pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
     if mft_lcn + mft_clusters >= total_clusters || mftmirr_lcn + mft_clusters >= total_clusters {
         return Err(NtfsError::QuaNho {
             bytes,
-            can: (mft_lcn + mft_clusters + 1) * cluster_bytes as u64,
+            need: (mft_lcn + mft_clusters + 1) * cluster_bytes as u64,
         });
     }
     Ok(BoCuc {
@@ -235,7 +235,7 @@ pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, NtfsError> {
 ///
 /// Offset theo bảng chính thức (đặc tả libyal §"The volume header"), **đã đo
 /// lại** với mẫu `mkntfs`.
-pub fn dung_volume_header(bc: &BoCuc, serial: u64) -> Vec<u8> {
+pub fn build_volume_header(bc: &BoCuc, serial: u64) -> Vec<u8> {
     let mut v = vec![0u8; 512];
     // 0x00 jmp 0x52 + nop (theo mau: eb 52 90).
     v[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
@@ -300,23 +300,23 @@ pub fn dung_volume_header(bc: &BoCuc, serial: u64) -> Vec<u8> {
 ///
 /// ⚠️ Entry 1024 B dùng `usa_count = 3`, **không phải 2**: phần tử đầu là số thứ
 /// tự, rồi `usa_count - 1` giá trị gốc.
-pub fn ap_usa(entry: &mut [u8], usa_offset: usize, usa_count: u16, so_thu_tu: u16) {
-    let so_sector = (usa_count - 1) as usize;
+pub fn ap_usa(entry: &mut [u8], usa_offset: usize, usa_count: u16, so_attempt_tu: u16) {
+    let sector_count = (usa_count - 1) as usize;
     // Luu gia tri goc roi ghi so thu tu vao cuoi MOI sector.
-    for i in 0..so_sector {
-        let vi_tri_cuoi = (i + 1) * 512 - 2;
-        if vi_tri_cuoi + 2 > entry.len() {
+    for i in 0..sector_count {
+        let vi_tri_end = (i + 1) * 512 - 2;
+        if vi_tri_end + 2 > entry.len() {
             break;
         }
-        let goc = [entry[vi_tri_cuoi], entry[vi_tri_cuoi + 1]];
+        let goc = [entry[vi_tri_end], entry[vi_tri_end + 1]];
         entry[usa_offset + 2 + i * 2] = goc[0];
         entry[usa_offset + 2 + i * 2 + 1] = goc[1];
-        entry[vi_tri_cuoi] = so_thu_tu as u8;
-        entry[vi_tri_cuoi + 1] = (so_thu_tu >> 8) as u8;
+        entry[vi_tri_end] = so_attempt_tu as u8;
+        entry[vi_tri_end + 1] = (so_attempt_tu >> 8) as u8;
     }
     // So thu tu o VI TRI DAU cua USA.
-    entry[usa_offset] = so_thu_tu as u8;
-    entry[usa_offset + 1] = (so_thu_tu >> 8) as u8;
+    entry[usa_offset] = so_attempt_tu as u8;
+    entry[usa_offset + 1] = (so_attempt_tu >> 8) as u8;
 }
 
 /// Dựng **header 48 byte** của một MFT entry (trước khi thêm attribute).
@@ -328,7 +328,7 @@ pub fn ap_usa(entry: &mut [u8], usa_offset: usize, usa_count: u16, so_thu_tu: u1
 /// 0x14 attribute offset  0x16 flags               0x18 used size
 /// 0x1C allocated size    0x20 base record         0x28 next attribute id
 /// ```
-pub fn dung_mft_header(
+pub fn build_mft_header(
     flags: u16,
     used_size: u32,
     alloc_size: u32,
@@ -372,13 +372,13 @@ pub const ATTR_HEADER_BYTES: usize = 16;
 /// ```text
 /// 0x00 u32 data_size    0x04 u16 data_offset    0x06 u8 indexed    0x07 u8 pad
 /// ```
-pub fn dung_attr_resident(
+pub fn build_attr_resident(
     loai: u32,
     du_lieu: &[u8],
     id: u16,
     name_utf16: Option<&[u16]>,
 ) -> Vec<u8> {
-    dung_attr_resident_flags(loai, du_lieu, id, name_utf16, 0)
+    build_attr_resident_flags(loai, du_lieu, id, name_utf16, 0)
 }
 
 /// `dung_attr_resident_flags` — attribute **resident** có tên.
@@ -397,25 +397,25 @@ pub fn dung_attr_resident(
 ///
 /// Ban đầu tôi đặt tên **trước** header resident ⇒ `ntfsfix`:
 /// `Corrupt resident attribute 0x80 in MFT record 10`.
-pub fn dung_attr_resident_flags(
+pub fn build_attr_resident_flags(
     loai: u32,
     du_lieu: &[u8],
     id: u16,
     name_utf16: Option<&[u16]>,
     data_flags: u16,
 ) -> Vec<u8> {
-    let ten_len = name_utf16.map(|n| n.len()).unwrap_or(0);
+    let name_len = name_utf16.map(|n| n.len()).unwrap_or(0);
     // 16 header + 8 resident header + ten + du lieu.
     let name_off = 16 + 8;
-    let data_off = name_off + ten_len * 2;
-    let tong = data_off + du_lieu.len();
-    let tong_can = (tong + 7) / 8 * 8;
+    let data_off = name_off + name_len * 2;
+    let total = data_off + du_lieu.len();
+    let total_need = (total + 7) / 8 * 8;
 
-    let mut a = vec![0u8; tong_can];
+    let mut a = vec![0u8; total_need];
     w32(&mut a, 0x00, loai);
-    w32(&mut a, 0x04, tong_can as u32);
+    w32(&mut a, 0x04, total_need as u32);
     a[0x08] = 0; // resident
-    a[0x09] = ten_len as u8;
+    a[0x09] = name_len as u8;
     // ⚠️ `name_offset` luon = 24 (sau header resident), ke ca khi khong co ten.
     w16(&mut a, 0x0A, name_off as u16);
     w16(&mut a, 0x0C, data_flags);
@@ -430,7 +430,7 @@ pub fn dung_attr_resident_flags(
             w16(&mut a, name_off + k * 2, *c);
         }
     }
-    a[data_off..tong].copy_from_slice(du_lieu);
+    a[data_off..total].copy_from_slice(du_lieu);
     a
 }
 
@@ -443,14 +443,14 @@ pub fn dung_attr_resident_flags(
 /// 0x18 u64 allocated   0x20 u64 data_size  0x28 u64 valid_size
 /// ```
 /// `runs_offset` tính **từ đầu attribute** (không phải từ đầu khối 48 byte).
-pub fn dung_attr_nonresident(
+pub fn build_attr_nonresident(
     loai: u32,
     runs: &[u8],
     allocated: u64,
     data_size: u64,
     id: u16,
 ) -> Vec<u8> {
-    dung_attr_nonresident_ten(loai, runs, allocated, data_size, id, None, data_size)
+    build_attr_nonresident_name(loai, runs, allocated, data_size, id, None, data_size)
 }
 
 /// Như [`dung_attr_nonresident`] nhưng **có tên** và **valid_size riêng**.
@@ -464,23 +464,23 @@ pub fn dung_attr_nonresident(
 /// sau tên     runlist
 /// ```
 /// `runs_offset` vì vậy = `0x40 + n*2` (không phải luôn `0x40`).
-pub fn dung_attr_nonresident_ten(
+pub fn build_attr_nonresident_name(
     loai: u32,
     runs: &[u8],
     allocated: u64,
     data_size: u64,
     id: u16,
-    ten: Option<&[u16]>,
+    name: Option<&[u16]>,
     valid_size: u64,
 ) -> Vec<u8> {
-    let ten_len = ten.map(|t| t.len()).unwrap_or(0);
-    let runs_off = 16 + 48 + ten_len * 2;
-    let tong_can = (runs_off + runs.len() + 7) / 8 * 8;
-    let mut a = vec![0u8; tong_can];
+    let name_len = name.map(|t| t.len()).unwrap_or(0);
+    let runs_off = 16 + 48 + name_len * 2;
+    let total_need = (runs_off + runs.len() + 7) / 8 * 8;
+    let mut a = vec![0u8; total_need];
     w32(&mut a, 0x00, loai);
-    w32(&mut a, 0x04, tong_can as u32);
+    w32(&mut a, 0x04, total_need as u32);
     a[0x08] = 1; // non-resident
-    a[0x09] = ten_len as u8;
+    a[0x09] = name_len as u8;
     // ⚠️ `name_offset` phai = **vi tri khoi non-resident header** = 16 + 48 = 64
     // (`0x40`). Do duoc (`tests/raw-attr.py`, entry 10 attr[2]):
     //   TA = 00  |  CHUAN = 0x40
@@ -505,7 +505,7 @@ pub fn dung_attr_nonresident_ten(
     w64(&mut a, K + 0x18, allocated);
     w64(&mut a, K + 0x20, data_size);
     w64(&mut a, K + 0x28, valid_size);
-    if let Some(n) = ten {
+    if let Some(n) = name {
         for (k, c) in n.iter().enumerate() {
             w16(&mut a, 0x40 + k * 2, *c);
         }
@@ -517,7 +517,7 @@ pub fn dung_attr_nonresident_ten(
 /// Đặt `last_vcn` cho attribute non-resident.
 ///
 /// ⚠️ Offset **`16 + 0x08`** = 24, không phải 0x18 tuyệt đối.
-pub fn dat_last_vcn(a: &mut [u8], last_vcn: u64) {
+pub fn set_last_vcn(a: &mut [u8], last_vcn: u64) {
     w64(a, 16 + 0x08, last_vcn);
 }
 
@@ -528,23 +528,23 @@ pub fn dat_last_vcn(a: &mut [u8], last_vcn: u64) {
 /// offset là số **có dấu** và **tương đối** so với offset trước.
 ///
 /// Trả `(bytes, offset_moi)` — caller truyền `offset_truoc` và nhận offset mới.
-pub fn ma_hoa_run(so_cum: u64, cluster_bat_dau: u64, cluster_truoc: i64) -> (Vec<u8>, i64) {
-    let len_bytes = so_byte_nho_nhat(so_cum);
-    let delta = cluster_bat_dau as i64 - cluster_truoc;
-    let off_bytes = if delta == 0 { 0 } else { so_byte_co_dau(delta) };
+pub fn ma_hoa_run(so_cluster: u64, cluster_bat_start: u64, cluster_before: i64) -> (Vec<u8>, i64) {
+    let len_bytes = so_byte_small_nhat(so_cluster);
+    let delta = cluster_bat_start as i64 - cluster_before;
+    let off_bytes = if delta == 0 { 0 } else { so_byte_co_start(delta) };
     let mut v = Vec::with_capacity(1 + len_bytes + off_bytes);
     v.push(((off_bytes as u8) << 4) | (len_bytes as u8));
     for k in 0..len_bytes {
-        v.push((so_cum >> (8 * k)) as u8);
+        v.push((so_cluster >> (8 * k)) as u8);
     }
     for k in 0..off_bytes {
         v.push((delta >> (8 * k)) as u8);
     }
-    (v, cluster_bat_dau as i64)
+    (v, cluster_bat_start as i64)
 }
 
 /// Số byte nhỏ nhất để chứa `v` **không dấu** (0 ⇒ 0 byte theo NTFS).
-fn so_byte_nho_nhat(v: u64) -> usize {
+fn so_byte_small_nhat(v: u64) -> usize {
     if v == 0 {
         return 0;
     }
@@ -558,7 +558,7 @@ fn so_byte_nho_nhat(v: u64) -> usize {
 }
 
 /// Số byte nhỏ nhất để chứa `v` **có dấu** (dùng bit dấu).
-fn so_byte_co_dau(v: i64) -> usize {
+fn so_byte_co_start(v: i64) -> usize {
     for n in 1..=8usize {
         let bits = n * 8;
         let min = -(1i64 << (bits - 1));
@@ -621,9 +621,9 @@ pub fn fn_data(
     alloc_size: u64,
     file_size: u64,
     attrs: u32,
-    ten: &str,
+    name: &str,
 ) -> Vec<u8> {
-    let u16ten: Vec<u16> = ten.encode_utf16().collect();
+    let u16ten: Vec<u16> = name.encode_utf16().collect();
     let mut d = vec![0u8; 66 + u16ten.len() * 2];
     w64(&mut d, 0x00, parent_ref);
     for o in [0x08, 0x10, 0x18, 0x20] {
@@ -694,7 +694,7 @@ pub enum Attr<'a> {
         loai: u32,
         du_lieu: Vec<u8>,
         id: u16,
-        ten: Option<&'a str>,
+        name: Option<&'a str>,
     },
     /// Như [`Attr::Res`] nhưng **ghim `data_flags`**.
     ///
@@ -705,7 +705,7 @@ pub enum Attr<'a> {
         loai: u32,
         du_lieu: Vec<u8>,
         id: u16,
-        ten: Option<&'a str>,
+        name: Option<&'a str>,
         data_flags: u16,
     },
     /// Attribute **non-resident**: dữ liệu ở cluster khác, mô tả bằng runlist.
@@ -715,7 +715,7 @@ pub enum Attr<'a> {
         runs: Vec<(u64, u64)>,
         data_size: u64,
         id: u16,
-        ten: Option<&'a str>,
+        name: Option<&'a str>,
     },
 }
 
@@ -774,7 +774,7 @@ pub fn rap_mft_entry_full(
     let mut e = vec![0u8; record_bytes as usize];
     // Header + USA chiem 56 byte dau (48 header + 8 USA cho entry 1024).
     let mut o = 56usize;
-    let mut id_lon_nhat: u16 = 0;
+    let mut id_large_nhat: u16 = 0;
 
     for a in attrs {
         let bytes = match a {
@@ -782,45 +782,45 @@ pub fn rap_mft_entry_full(
                 loai,
                 du_lieu,
                 id,
-                ten,
+                name,
             } => {
-                id_lon_nhat = id_lon_nhat.max(*id);
-                let n: Option<Vec<u16>> = ten.map(|t| t.encode_utf16().collect());
-                dung_attr_resident(*loai, du_lieu, *id, n.as_deref())
+                id_large_nhat = id_large_nhat.max(*id);
+                let n: Option<Vec<u16>> = name.map(|t| t.encode_utf16().collect());
+                build_attr_resident(*loai, du_lieu, *id, n.as_deref())
             }
             Attr::ResFlags {
                 loai,
                 du_lieu,
                 id,
-                ten,
+                name,
                 data_flags,
             } => {
-                id_lon_nhat = id_lon_nhat.max(*id);
-                let n: Option<Vec<u16>> = ten.map(|t| t.encode_utf16().collect());
-                dung_attr_resident_flags(*loai, du_lieu, *id, n.as_deref(), *data_flags)
+                id_large_nhat = id_large_nhat.max(*id);
+                let n: Option<Vec<u16>> = name.map(|t| t.encode_utf16().collect());
+                build_attr_resident_flags(*loai, du_lieu, *id, n.as_deref(), *data_flags)
             }
             Attr::NonRes {
                 loai,
                 runs,
                 data_size,
                 id,
-                ten,
+                name,
             } => {
-                id_lon_nhat = id_lon_nhat.max(*id);
-                let n: Option<Vec<u16>> = ten.map(|t| t.encode_utf16().collect());
+                id_large_nhat = id_large_nhat.max(*id);
+                let n: Option<Vec<u16>> = name.map(|t| t.encode_utf16().collect());
                 let mut rl = Vec::new();
-                let mut truoc: i64 = 0;
+                let mut before: i64 = 0;
                 for (so, bat) in runs {
-                    let (b, moi) = ma_hoa_run(*so, *bat, truoc);
+                    let (b, moi) = ma_hoa_run(*so, *bat, before);
                     rl.extend_from_slice(&b);
-                    truoc = moi;
+                    before = moi;
                 }
                 rl.push(RUNLIST_END);
                 // ⚠️ `allocated` phai theo CLUSTER BYTE cua volume, khong duoc
                 // hardcode 4096. Ban dau toi viet `so * 4096` ⇒ chi dung khi
                 // cluster = 4096; o cluster khac thi `allocated` sai.
                 let alloc: u64 = runs.iter().map(|(so, _)| so).sum::<u64>() * cluster_bytes;
-                let mut at = dung_attr_nonresident_ten(
+                let mut at = build_attr_nonresident_name(
                     *loai,
                     &rl,
                     alloc,
@@ -831,7 +831,7 @@ pub fn rap_mft_entry_full(
                 );
                 let last = runs.iter().map(|(so, _)| so).sum::<u64>();
                 let last_vcn = if last == 0 { 0 } else { last - 1 };
-                dat_last_vcn(&mut at, last_vcn);
+                set_last_vcn(&mut at, last_vcn);
                 at
             }
         };
@@ -848,8 +848,8 @@ pub fn rap_mft_entry_full(
     // `used_size` gom ca END va duoc lam tron len 8 (NTFS can).
     let used = ((o + 7) / 8) * 8;
 
-    let next_id = next_attr_id.unwrap_or(id_lon_nhat + 1);
-    let h = dung_mft_header(flags, used as u32, record_bytes, next_id, sequence);
+    let next_id = next_attr_id.unwrap_or(id_large_nhat + 1);
+    let h = build_mft_header(flags, used as u32, record_bytes, next_id, sequence);
     e[..48].copy_from_slice(&h);
     // USA: 2 byte cuoi MOI sector 512 phai la so thu tu.
     ap_usa(&mut e, 48, 3, sequence);
@@ -872,19 +872,19 @@ pub fn rap_mft_entry_full(
 ///
 /// `$AttrDef`, `$UpCase`, `$Bitmap` nằm **rải** trong vùng dữ liệu; ta cấp từ
 /// LCN kế sau `$MFT`.
-pub fn dinh_dang<D: Write + Seek>(
+pub fn format<D: Write + Seek>(
     f: &mut D,
     offset: u64,
     bytes: u64,
-    nhan: &str,
+    label: &str,
     serial: u64,
     filetime: u64,
 ) -> Result<BoCuc, NtfsError> {
-    let bc = tinh_bo_cuc(bytes)?;
+    let bc = tinh_remove_cuc(bytes)?;
     let cs = bc.cluster_bytes as u64;
     let rec = bc.mft_record_bytes as usize;
 
-    let ghi = |f: &mut D, vi: u64, d: &[u8]| -> Result<(), NtfsError> {
+    let write = |f: &mut D, vi: u64, d: &[u8]| -> Result<(), NtfsError> {
         f.seek(SeekFrom::Start(offset + vi))
             .map_err(|e| NtfsError::Io(e.to_string()))?;
         f.write_all(d).map_err(|e| NtfsError::Io(e.to_string()))
@@ -893,67 +893,67 @@ pub fn dinh_dang<D: Write + Seek>(
     // ---------- 0. Xoa vung metadata (tranh rac tu lan ghi truoc) ----------
     // NTFS doc MFT entry theo LCN co dinh; rac cu o do lam `ntfsinfo` bao loi.
     {
-        let khong = vec![0u8; cs as usize];
+        let not = vec![0u8; cs as usize];
         // $Boot (2 cum) + $MFT + $MFTMirr + vung du lieu dau (cho AttrDef/UpCase/Bitmap).
         for lcn in 0..(bc.mft_lcn + bc.mft_clusters + 1024).min(bc.total_clusters) {
-            ghi(f, lcn * cs, &khong)?;
+            write(f, lcn * cs, &not)?;
         }
         for lcn in bc.mftmirr_lcn..(bc.mftmirr_lcn + bc.mft_clusters).min(bc.total_clusters) {
-            ghi(f, lcn * cs, &khong)?;
+            write(f, lcn * cs, &not)?;
         }
     }
 
     // ---------- 1. Volume header ----------
-    let vh = dung_volume_header(&bc, serial);
-    ghi(f, 0, &vh)?;
+    let vh = build_volume_header(&bc, serial);
+    write(f, 0, &vh)?;
 
     // ---------- 2. Cap phat vung du lieu cho cac file metadata ----------
     // Bat dau ngay sau $MFT.
-    let mut lcn_tiep = bc.mft_lcn + bc.mft_clusters;
+    let mut lcn_next = bc.mft_lcn + bc.mft_clusters;
     // Tra ve **(lcn_bat_dau, so_cum)**: ban dau ham chi tra LCN, va code dung
     // gia tri do nhu the la **so byte** ⇒ `$LogFile` duoc ghi `lcn*cs` byte
     // thay vi `512*cs` byte (do duoc: chi 44/512 cum = 180224 byte, phan con
     // lai la `00` ⇒ ntfs-3g bao "not empty").
-    let mut cap = |so_cum: u64| -> (u64, u64) {
-        let r = lcn_tiep;
-        lcn_tiep += so_cum;
-        (r, so_cum)
+    let mut alloc = |so_cluster: u64| -> (u64, u64) {
+        let r = lcn_next;
+        lcn_next += so_cluster;
+        (r, so_cluster)
     };
-    let (c_attrdef, n_attrdef) = cap(BANG_ATTRDEF.len().div_ceil(cs as usize) as u64);
-    let (c_upcase, n_upcase) = cap(BANG_UPCASE.len().div_ceil(cs as usize) as u64);
-    let (c_bitmap, n_bitmap) = cap((bc.total_clusters / 8).div_ceil(cs) + 1);
-    let (c_root_idx, n_root_idx) = cap(1); // INDEX_ALLOCATION cua thu muc goc
-    let (c_logfile, n_logfile) = cap(512); // 2 MB
-    let (c_sds, n_sds) = cap(BANG_SDS.len().div_ceil(cs as usize) as u64);
+    let (c_attrdef, n_attrdef) = alloc(BANG_ATTRDEF.len().div_ceil(cs as usize) as u64);
+    let (c_upcase, n_upcase) = alloc(BANG_UPCASE.len().div_ceil(cs as usize) as u64);
+    let (c_bitmap, n_bitmap) = alloc((bc.total_clusters / 8).div_ceil(cs) + 1);
+    let (c_root_idx, n_root_idx) = alloc(1); // INDEX_ALLOCATION cua thu muc goc
+    let (c_logfile, n_logfile) = alloc(512); // 2 MB
+    let (c_sds, n_sds) = alloc(BANG_SDS.len().div_ceil(cs as usize) as u64);
     let _ = (n_attrdef, n_upcase, n_bitmap, n_root_idx);
 
-    if lcn_tiep >= bc.mftmirr_lcn {
+    if lcn_next >= bc.mftmirr_lcn {
         return Err(NtfsError::QuaNho {
             bytes,
-            can: (lcn_tiep + bc.mft_clusters + 1) * cs,
+            need: (lcn_next + bc.mft_clusters + 1) * cs,
         });
     }
 
     // ---------- 3. Ghi du lieu cac file metadata ----------
-    ghi(f, c_attrdef * cs, BANG_ATTRDEF)?;
-    ghi(f, c_upcase * cs, BANG_UPCASE)?;
-    ghi(f, c_sds * cs, BANG_SDS)?;
+    write(f, c_attrdef * cs, BANG_ATTRDEF)?;
+    write(f, c_upcase * cs, BANG_UPCASE)?;
+    write(f, c_sds * cs, BANG_SDS)?;
     // $Boot: 8192 B (boot stub chuan).
-    ghi(f, 0, BOOT_STUB)?;
+    write(f, 0, BOOT_STUB)?;
     // Ghi lai volume header SAU boot stub (BOOT_STUB chua header cua mkntfs voi
     // serial khac; ta ghi de bang header cua ta).
-    ghi(f, 0, &vh)?;
+    write(f, 0, &vh)?;
 
     // $Bitmap: mot cum, cac bit 0..lcn_tiep = da dung.
     let mut bmp = vec![0u8; (c_bitmap * cs) as usize];
-    for lcn in 0..lcn_tiep {
+    for lcn in 0..lcn_next {
         bmp[(lcn / 8) as usize] |= 1 << (lcn % 8);
     }
-    ghi(f, c_bitmap * cs, &bmp)?;
+    write(f, c_bitmap * cs, &bmp)?;
 
     // $LogFile: KHONG de rong. Xem [`dung_logfile`] — phai la empty record
     // (`FF FF FF FF`), khong phai `00`.
-    ghi(f, c_logfile * cs, &dung_logfile(n_logfile * cs))?;
+    write(f, c_logfile * cs, &build_logfile(n_logfile * cs))?;
 
     // ---------- 4. Rap 12 MFT entry ----------
     // Thu tu va attribute theo mau `mkntfs` (xem `tests/dump-mft.py`).
@@ -961,7 +961,7 @@ pub fn dinh_dang<D: Write + Seek>(
     let a_dir = 0x1000_0000u32; // FILE_ATTRIBUTE_DIRECTORY
     let p_root = tham_chieu_file(5, 5); // thu muc goc = entry 5
 
-    let ten_up16 = |s: &str| -> u64 { s.encode_utf16().count() as u64 };
+    let name_up16 = |s: &str| -> u64 { s.encode_utf16().count() as u64 };
 
     let mut entries: Vec<Vec<u8>> = Vec::new();
 
@@ -976,7 +976,7 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_archive, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
@@ -989,21 +989,21 @@ pub fn dinh_dang<D: Write + Seek>(
                         "$MFT",
                     ),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(bc.mft_clusters, bc.mft_lcn)],
                     data_size: bc.mft_clusters * cs,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::BITMAP,
                     runs: vec![(1, c_bitmap)],
                     data_size: ((SO_MFT_ENTRY + 7) / 8).max(8),
                     id: 3,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1021,7 +1021,7 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_archive, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
@@ -1034,14 +1034,14 @@ pub fn dinh_dang<D: Write + Seek>(
                         "$MFTMirr",
                     ),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(bc.mft_clusters, bc.mftmirr_lcn)],
                     data_size: bc.mft_clusters * cs,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1059,20 +1059,20 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_archive, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 512 * cs, 512 * cs, a_archive, "$LogFile"),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(512, c_logfile)],
                     data_size: 512 * cs,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1090,13 +1090,13 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, 0, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 0, 0, a_archive, "$Volume"),
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
                 // SECURITY_DESCRIPTOR (0x50) — mau mkntfs dat TRUOC VOLUME_NAME.
                 // Thieu ⇒ ntfs-3g khong lay duoc SD mac dinh cua volume.
@@ -1104,25 +1104,25 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::SECURITY_DESCRIPTOR,
                     du_lieu: VOLUME_SD.to_vec(),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::VOLUME_NAME,
-                    du_lieu: nhan.encode_utf16().flat_map(|c| c.to_le_bytes()).collect(),
+                    du_lieu: label.encode_utf16().flat_map(|c| c.to_le_bytes()).collect(),
                     id: 4,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::VOLUME_INFORMATION,
                     du_lieu: volume_information_data(),
                     id: 5,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::DATA,
                     du_lieu: Vec::new(),
                     id: 3,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1140,20 +1140,20 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, 0, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 0, 0, a_archive, "$AttrDef"),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(BANG_ATTRDEF.len().div_ceil(cs as usize) as u64, c_attrdef)],
                     data_size: BANG_ATTRDEF.len() as u64,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1167,7 +1167,7 @@ pub fn dinh_dang<D: Write + Seek>(
     // (`libntfs-3g/security.c:4499`), tuc **tim theo ten trong index thu muc
     // goc**. Index rong ⇒ `ENOENT` ⇒ `Failed to open $Secure` ⇒ mount hong,
     // du MFT/MFTMirr hoan toan sach.
-    let muc: Vec<MucIndex> = {
+    let entry: Vec<MucIndex> = {
         let ds: [(u64, u16, &str, u32, u64); 12] = [
             (0, 1, "$MFT", a_archive, bc.mft_clusters * cs),
             (1, 1, "$MFTMirr", a_archive, MFTMIRR_ENTRIES * rec as u64),
@@ -1183,18 +1183,18 @@ pub fn dinh_dang<D: Write + Seek>(
             (11, 11, "$Extend", a_dir, 0),
         ];
         ds.iter()
-            .map(|&(idx, seq, ten, attrs, size)| MucIndex {
+            .map(|&(idx, seq, name, attrs, size)| MucIndex {
                 tham_chieu: tham_chieu_file(idx, seq),
-                ten: ten.to_string(),
-                khoa: fn_data(tham_chieu_file(5, 5), filetime, size, size, attrs, ten),
+                name: name.to_string(),
+                lock: fn_data(tham_chieu_file(5, 5), filetime, size, size, attrs, name),
             })
             .collect()
     };
-    let indx = dung_indx_block(bc.cluster_bytes, &muc, 1);
+    let indx = build_indx_block(bc.cluster_bytes, &entry, 1);
     if indx.is_empty() {
         return Err(NtfsError::HinhHoc("INDX khong du cho".into()));
     }
-    ghi(f, c_root_idx * cs, &indx)?;
+    write(f, c_root_idx * cs, &indx)?;
 
     // BITMAP cua $I30: 1 byte, bit 0 = block VCN 0 da dung.
     let mut i30_bmp = vec![0u8; 8];
@@ -1210,32 +1210,32 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_dir, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(tham_chieu_file(5, 5), filetime, 0, 0, a_dir, "."),
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
-                    du_lieu: index_root_lon_i30(bc.cluster_bytes),
+                    du_lieu: index_root_large_i30(bc.cluster_bytes),
                     id: 3,
-                    ten: Some("$I30"),
+                    name: Some("$I30"),
                 },
                 Attr::NonRes {
                     loai: attr::INDEX_ALLOCATION,
                     runs: vec![(1, c_root_idx)],
                     data_size: bc.cluster_bytes as u64,
                     id: 5,
-                    ten: Some("$I30"),
+                    name: Some("$I30"),
                 },
                 Attr::Res {
                     loai: attr::BITMAP,
                     du_lieu: i30_bmp,
                     id: 4,
-                    ten: Some("$I30"),
+                    name: Some("$I30"),
                 },
             ],
         )
@@ -1253,7 +1253,7 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_archive, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
@@ -1266,14 +1266,14 @@ pub fn dinh_dang<D: Write + Seek>(
                         "$Bitmap",
                     ),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(c_bitmap, c_bitmap)],
                     data_size: (bc.total_clusters / 8) + 1,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1291,20 +1291,20 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, 0, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 8192, 8192, a_archive, "$Boot"),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(2, 0)], // 2 cum tu LCN 0
                     data_size: 8192,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
             ],
         )
@@ -1322,19 +1322,19 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_archive, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 0, 0, a_archive, "$BadClus"),
                     id: 3,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::DATA,
                     du_lieu: Vec::new(),
                     id: 2,
-                    ten: None,
+                    name: None,
                 },
                 // $Bad (co ten) — DATA non-resident phu TOAN BO volume.
                 //
@@ -1347,7 +1347,7 @@ pub fn dinh_dang<D: Write + Seek>(
                     runs: vec![(bc.total_clusters, 0)],
                     data_size: bc.total_clusters * cs,
                     id: 1,
-                    ten: Some("$Bad"),
+                    name: Some("$Bad"),
                 },
             ],
         )
@@ -1365,13 +1365,13 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_archive, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 0, 0, a_archive, "$Secure"),
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
                 // $SDS la bang 260 KB ⇒ non-resident (mau mkntfs: runs=[(6409,65)]).
                 Attr::NonRes {
@@ -1379,19 +1379,19 @@ pub fn dinh_dang<D: Write + Seek>(
                     runs: vec![(n_sds, c_sds)],
                     data_size: BANG_SDS.len() as u64,
                     id: 2,
-                    ten: Some("$SDS"),
+                    name: Some("$SDS"),
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
                     du_lieu: index_root_chung(bc.cluster_bytes, 18), // collation $SDH = SECURITY_HASH
                     id: 3,
-                    ten: Some("$SDH"),
+                    name: Some("$SDH"),
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
                     du_lieu: index_root_chung(bc.cluster_bytes, 16), // collation $SII = SECURITY_ID
                     id: 4,
-                    ten: Some("$SII"),
+                    name: Some("$SII"),
                 },
             ],
         )
@@ -1409,13 +1409,13 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, 0, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 0, 0, a_archive, "$UpCase"),
                     id: 3,
-                    ten: None,
+                    name: None,
                 },
                 // ⚠️ **THU TU** (do duoc `tests/so-attr.py`, entry 10):
                 //   mau `mkntfs` [2]: namelen=0, name_offset=0x40  => **$UpCase**
@@ -1431,7 +1431,7 @@ pub fn dinh_dang<D: Write + Seek>(
                     runs: vec![(BANG_UPCASE.len().div_ceil(cs as usize) as u64, c_upcase)],
                     data_size: BANG_UPCASE.len() as u64,
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
                 Attr::ResFlags {
                     loai: attr::DATA,
@@ -1442,7 +1442,7 @@ pub fn dinh_dang<D: Write + Seek>(
                         d
                     },
                     id: 2,
-                    ten: Some("$Info"),
+                    name: Some("$Info"),
                     data_flags: 0x0001,
                 },
             ],
@@ -1461,35 +1461,35 @@ pub fn dinh_dang<D: Write + Seek>(
                     loai: attr::STANDARD_INFORMATION,
                     du_lieu: si_data(filetime, a_dir, 0),
                     id: 0,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(p_root, filetime, 0, 0, a_dir, "$Extend"),
                     id: 1,
-                    ten: None,
+                    name: None,
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
                     du_lieu: index_root_i30(bc.cluster_bytes),
                     id: 2,
-                    ten: Some("$I30"),
+                    name: Some("$I30"),
                 },
             ],
         )
         .ok_or_else(|| NtfsError::HinhHoc("entry 11 ($Extend) day".into()))?,
     );
 
-    let _ = ten_up16; // (giu cho de doc)
+    let _ = name_up16; // (giu cho de doc)
 
     // Ghi MFT.
     for (n, e) in entries.iter().enumerate() {
-        ghi(f, bc.mft_lcn * cs + n as u64 * rec as u64, e)?;
+        write(f, bc.mft_lcn * cs + n as u64 * rec as u64, e)?;
     }
 
     // $MFTMirr = ban sao 4 entry dau.
     for n in 0..MFTMIRR_ENTRIES as usize {
-        ghi(f, bc.mftmirr_lcn * cs + n as u64 * rec as u64, &entries[n])?;
+        write(f, bc.mftmirr_lcn * cs + n as u64 * rec as u64, &entries[n])?;
     }
 
     // Backup boot sector @ **sector cuoi cua PHAN VUNG**.
@@ -1503,8 +1503,8 @@ pub fn dinh_dang<D: Write + Seek>(
     // Dac ta: header phu o **sector cuoi cung cua volume**. Vi vay phai la
     // `bytes - sector_bytes`, khong qua `total_clusters`.
     let backup_off = bytes - 512;
-    let backup = dung_backup_boot(&vh, bytes / 512);
-    ghi(f, backup_off, &backup)?;
+    let backup = build_backup_boot(&vh, bytes / 512);
+    write(f, backup_off, &backup)?;
 
     f.flush().map_err(|e| NtfsError::Io(e.to_string()))?;
     Ok(bc)
@@ -1542,13 +1542,13 @@ pub fn dinh_dang<D: Write + Seek>(
 ///    `Corrupt index entry stream in inode 5`. Ta chọn `0x00` (*small index*)
 ///    hợp lệ cho thư mục rỗng.
 /// 4. `used`/`alloc` tính **từ đầu node header**, không từ đầu attribute.
-pub fn index_root_rong(indexed_type: u32, collation: u32, cluster_bytes: u32) -> Vec<u8> {
+pub fn index_root_empty(indexed_type: u32, collation: u32, cluster_bytes: u32) -> Vec<u8> {
     const ROOT_HDR: usize = 16;
     const NODE_HDR: usize = 16;
     const ENTRY: usize = 16;
-    let tong = ROOT_HDR + NODE_HDR + ENTRY; // 48
+    let total = ROOT_HDR + NODE_HDR + ENTRY; // 48
 
-    let mut d = vec![0u8; tong];
+    let mut d = vec![0u8; total];
     w32(&mut d, 0x00, indexed_type);
     w32(&mut d, 0x04, collation);
     w32(&mut d, 0x08, cluster_bytes);
@@ -1570,12 +1570,12 @@ pub fn index_root_rong(indexed_type: u32, collation: u32, cluster_bytes: u32) ->
 
 /// `$INDEX_ROOT` rỗng cho chỉ mục thư mục `$I30` (`indexed_type = FILE_NAME`).
 pub fn index_root_i30(cluster_bytes: u32) -> Vec<u8> {
-    index_root_rong(attr::FILE_NAME, 1, cluster_bytes)
+    index_root_empty(attr::FILE_NAME, 1, cluster_bytes)
 }
 
 /// `$INDEX_ROOT` rỗng cho chỉ mục **chung** (`$SDH`/`$SII` của `$Secure`).
 pub fn index_root_chung(cluster_bytes: u32, collation: u32) -> Vec<u8> {
-    index_root_rong(0, collation, cluster_bytes)
+    index_root_empty(0, collation, cluster_bytes)
 }
 
 /// Một mục trong chỉ mục thư mục (`$I30`).
@@ -1583,9 +1583,9 @@ pub struct MucIndex {
     /// Tham chiếu file: `entry | (sequence << 48)`.
     pub tham_chieu: u64,
     /// Tên hiển thị (dùng để sắp xếp theo collation `FILE_NAME`).
-    pub ten: String,
+    pub name: String,
     /// Khoá = **value của attribute `$FILE_NAME`**.
-    pub khoa: Vec<u8>,
+    pub lock: Vec<u8>,
 }
 
 /// Sắp xếp `$I30` theo collation `FILE_NAME` (so sánh **chữ hoa** UTF-16).
@@ -1593,8 +1593,8 @@ pub struct MucIndex {
 /// Mẫu `mkntfs` xếp: `$AttrDef`, `$BadClus`, `$Bitmap`, `$Boot`, `$Extend`,
 /// `$LogFile`, `$MFT`, `$MFTMirr`, `$Secure`, `$UpCase`, `$Volume`, `.`
 /// (`tests/soi-indx.py`) — đúng thứ tự `$` (0x24) < `.` (0x2E) và ASCII hoa.
-fn khoa_sap_xep(ten: &str) -> Vec<u16> {
-    ten.encode_utf16()
+fn lock_sort_key_sort(name: &str) -> Vec<u16> {
+    name.encode_utf16()
         .map(|c| {
             // Upcase ASCII du cho ten he thong; ngoai ASCII giu nguyen.
             if (0x61..=0x7A).contains(&c) {
@@ -1620,7 +1620,7 @@ fn khoa_sap_xep(ten: &str) -> Vec<u16> {
 /// Thiếu bit 0 ⇒ ntfs-3g coi node là **lá** và **không** đi xuống
 /// `INDEX_ALLOCATION` ⇒ không tìm thấy file nào ⇒ `ntfs_pathname_to_inode`
 /// trả `ENOENT` ⇒ `Failed to open $Secure` (`libntfs-3g/security.c:4499`).
-pub fn index_root_lon_i30(cluster_bytes: u32) -> Vec<u8> {
+pub fn index_root_large_i30(cluster_bytes: u32) -> Vec<u8> {
     const ROOT_HDR: usize = 16;
     const NODE_HDR: usize = 16;
     const ENTRY: usize = 24; // 16 header + 8 VCN
@@ -1661,7 +1661,7 @@ pub fn index_root_lon_i30(cluster_bytes: u32) -> Vec<u8> {
 /// `entry_offset` **tính từ đầu node header** (`0x18`), nên giá trị `0x28` nghĩa
 /// là entry đầu ở `0x18 + 0x28 = 0x40` (sau vùng USA).
 /// `alloc` = `cluster_bytes - 0x18` (`24` byte đầu là header `INDX`).
-pub fn dung_indx_block(cluster_bytes: u32, muc: &[MucIndex], usn: u16) -> Vec<u8> {
+pub fn build_indx_block(cluster_bytes: u32, entry: &[MucIndex], usn: u16) -> Vec<u8> {
     let cb = cluster_bytes as usize;
     let usa_cnt = (cb / 512 + 1) as u16;
     // Vung USA nam ngay sau node header (0x18 + 16 = 0x28).
@@ -1676,20 +1676,20 @@ pub fn dung_indx_block(cluster_bytes: u32, muc: &[MucIndex], usn: u16) -> Vec<u8
     w16(&mut d, 4, usa_off as u16);
     w16(&mut d, 6, usa_cnt);
 
-    let mut da_sap: Vec<&MucIndex> = muc.iter().collect();
-    da_sap.sort_by_key(|m| khoa_sap_xep(&m.ten));
+    let mut da_sort_key: Vec<&MucIndex> = entry.iter().collect();
+    da_sort_key.sort_by_key(|m| lock_sort_key_sort(&m.name));
 
-    for m in da_sap {
+    for m in da_sort_key {
         // 16 header + key, lam tron 8.
-        let co_key = (16 + m.khoa.len() + 7) / 8 * 8;
+        let co_key = (16 + m.lock.len() + 7) / 8 * 8;
         if o + co_key + 16 > cb {
             return Vec::new(); // khong du cho: tu choi thay vi cat cut
         }
         w64(&mut d, o, m.tham_chieu);
         w16(&mut d, o + 8, co_key as u16);
-        w16(&mut d, o + 10, m.khoa.len() as u16);
+        w16(&mut d, o + 10, m.lock.len() as u16);
         w16(&mut d, o + 12, 0); // flags
-        d[o + 16..o + 16 + m.khoa.len()].copy_from_slice(&m.khoa);
+        d[o + 16..o + 16 + m.lock.len()].copy_from_slice(&m.lock);
         o += co_key;
     }
 
@@ -1713,10 +1713,10 @@ pub fn dung_indx_block(cluster_bytes: u32, muc: &[MucIndex], usn: u16) -> Vec<u8
     let mut goc = vec![0u8; usa_cnt as usize * 2];
     w16(&mut goc, 0, usn);
     for i in 0..(usa_cnt as usize - 1) {
-        let cuoi = (i + 1) * 512 - 2;
-        goc[2 + i * 2] = d[cuoi];
-        goc[2 + i * 2 + 1] = d[cuoi + 1];
-        w16(&mut d, cuoi, usn);
+        let end = (i + 1) * 512 - 2;
+        goc[2 + i * 2] = d[end];
+        goc[2 + i * 2 + 1] = d[end + 1];
+        w16(&mut d, end, usn);
     }
     d[usa_off..usa_off + goc.len()].copy_from_slice(&goc);
     d
@@ -1736,7 +1736,7 @@ pub fn dung_indx_block(cluster_bytes: u32, muc: &[MucIndex], usn: u16) -> Vec<u8
 /// `ntfs_empty_logfile` (`libntfs-3g/logfile.c:735`) dùng đúng
 /// `memset(buf, -1, ...)` để đánh dấu log rỗng — đó là hành vi chuẩn của
 /// chính ntfs-3g. Đo được: `FF` + `00` vẫn bị báo "not empty".
-pub fn dung_logfile(logfile_bytes: u64) -> Vec<u8> {
+pub fn build_logfile(logfile_bytes: u64) -> Vec<u8> {
     vec![0xFFu8; logfile_bytes as usize]
 }
 
@@ -1744,7 +1744,7 @@ pub fn dung_logfile(logfile_bytes: u64) -> Vec<u8> {
 ///
 /// NTFS quy định sector cuối volume chứa bản sao header (`[MS-DOS]`), và
 /// `ntfsfix` báo `Failed to fix the alternate boot sector` khi thiếu.
-pub fn dung_backup_boot(vh: &[u8], total_sectors: u64) -> Vec<u8> {
+pub fn build_backup_boot(vh: &[u8], total_sectors: u64) -> Vec<u8> {
     let mut b = vh.to_vec();
     // `total_sectors`/MFT cluster giu nguyen; chi khac o cho mot so ban sao
     // ghi `0x00000000` o `total_sectors`... nhung ntfs-3g doi hoi giong het
@@ -1762,7 +1762,7 @@ mod tests {
     ///
     /// Đây là chỗ dễ hiểu sai nhất của volume header NTFS.
     #[test]
-    fn mft_entry_size_ma_hoa_co_dau() {
+    fn mft_entry_size_ma_hoa_co_start() {
         // Mau mkntfs: v[64] = 246 (0xF6) => 1024.
         assert_eq!(mft_entry_bytes(246, 4096), 1024);
         // 0xF6 = -10 => 2^10.
@@ -1776,9 +1776,9 @@ mod tests {
 
     /// Bố cục: `$MFT` và `$MFTMirr` phải nằm **trong** volume, không chồng nhau.
     #[test]
-    fn bo_cuc_trong_volume_va_khong_chong() {
+    fn remove_cuc_inside_volume_va_not_chong() {
         for bytes in [200u64 << 20, 1 << 30, 8 << 30] {
-            let bc = tinh_bo_cuc(bytes).unwrap();
+            let bc = tinh_remove_cuc(bytes).unwrap();
             assert_eq!(bc.sector_bytes, 512);
             assert!(bc.cluster_bytes.is_power_of_two());
             assert_eq!(
@@ -1800,9 +1800,9 @@ mod tests {
 
     /// Volume header: cac truong **hang so** theo dac ta + mau `mkntfs`.
     #[test]
-    fn volume_header_dung_hang_so() {
-        let bc = tinh_bo_cuc(200 << 20).unwrap();
-        let v = dung_volume_header(&bc, 0x5fe9ce3563a4257c);
+    fn volume_header_build_hang_so() {
+        let bc = tinh_remove_cuc(200 << 20).unwrap();
+        let v = build_volume_header(&bc, 0x5fe9ce3563a4257c);
         assert_eq!(&v[0..3], &[0xEB, 0x52, 0x90], "jmp 0x52 + nop");
         assert_eq!(&v[3..11], b"NTFS    ", "OEM");
         assert_eq!(u16::from_le_bytes([v[11], v[12]]), 512);
@@ -1831,9 +1831,9 @@ mod tests {
 
     /// `total_sectors`, `MFT cluster`, `MFTMirr cluster` ghi đúng.
     #[test]
-    fn volume_header_ghi_dung_vi_tri_mft() {
-        let bc = tinh_bo_cuc(200 << 20).unwrap();
-        let v = dung_volume_header(&bc, 0x1234);
+    fn volume_header_write_build_vi_tri_mft() {
+        let bc = tinh_remove_cuc(200 << 20).unwrap();
+        let v = build_volume_header(&bc, 0x1234);
         assert_eq!(
             u64::from_le_bytes(v[40..48].try_into().unwrap()),
             bc.total_sectors
@@ -1878,8 +1878,8 @@ mod tests {
 
     /// Header MFT entry: cac offset theo mau `mkntfs`.
     #[test]
-    fn mft_header_dung_offset() {
-        let h = dung_mft_header(MFT_IN_USE, 408, 1024, 4, 1);
+    fn mft_header_build_offset() {
+        let h = build_mft_header(MFT_IN_USE, 408, 1024, 4, 1);
         assert_eq!(h.len(), 48);
         assert_eq!(&h[0..4], b"FILE");
         assert_eq!(u16::from_le_bytes([h[4], h[5]]), 48, "usa_offset");
@@ -1895,13 +1895,13 @@ mod tests {
 
     /// Volume quá nhỏ ⇒ từ chối, không sinh NTFS hỏng.
     #[test]
-    fn qua_nho_bi_tu_choi() {
+    fn qua_small_bi_tu_choi() {
         // 1 MiB = 256 cum ⇒ VAN du. Nguong that thap hon nhieu.\n        assert!(tinh_bo_cuc(1024 * 1024).is_ok(), "1 MiB phai du");\n        assert!(tinh_bo_cuc(64 * 1024).is_err(), "64 KiB phai bi tu choi");
     }
 
     /// Số MFT entry và số entry `$MFTMirr` sao lại — theo đặc tả.
     #[test]
-    fn hang_so_theo_dac_ta() {
+    fn hang_so_follow_dac_ta() {
         assert_eq!(SO_MFT_ENTRY, 12, "$MFT..$Extend");
         assert_eq!(
             MFTMIRR_ENTRIES, 4,

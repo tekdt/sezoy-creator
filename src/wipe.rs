@@ -57,9 +57,9 @@ pub enum DonError {
     /// Không biết độ dài thiết bị ⇒ không xoá được phần cuối.
     KhongBietDoDai,
     /// Thiết bị quá nhỏ cho thao tác an toàn.
-    QuaNho { bytes: u64, can: u64 },
+    QuaNho { bytes: u64, need: u64 },
     /// Mở thất bại.
-    MoThatBai { duong_dan: String, ly_do: String },
+    MoThatBai { path: String, reason_do: String },
     /// Lỗi vào/ra.
     Io(String),
 }
@@ -72,11 +72,11 @@ impl core::fmt::Display for DonError {
                 f,
                 "khong biet do dai thiet bi — khong xoa duoc vung du phong o cuoi"
             ),
-            DonError::QuaNho { bytes, can } => {
-                write!(f, "thiet bi {bytes} byte qua nho (can >= {can})")
+            DonError::QuaNho { bytes, need } => {
+                write!(f, "thiet bi {bytes} byte qua nho (can >= {need})")
             }
-            DonError::MoThatBai { duong_dan, ly_do } => {
-                write!(f, "mo {duong_dan} that bai: {ly_do}")
+            DonError::MoThatBai { path, reason_do } => {
+                write!(f, "mo {path} that bai: {reason_do}")
             }
             DonError::Io(m) => write!(f, "loi vao/ra: {m}"),
         }
@@ -87,11 +87,11 @@ impl core::fmt::Display for DonError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KetQuaDon {
     /// Số sector đầu đã ghi 0.
-    pub sector_dau: u64,
+    pub sector_start: u64,
     /// Số sector cuối đã ghi 0.
-    pub sector_cuoi: u64,
+    pub sector_end: u64,
     /// Tổng byte đã ghi 0.
-    pub tong_byte: u64,
+    pub total_byte: u64,
 }
 
 /// Tính vùng cần xoá ở **cuối** đĩa.
@@ -99,71 +99,71 @@ pub struct KetQuaDon {
 /// Header GPT dự phòng ở LBA cuối cùng; mảng entry dự phòng chiếm
 /// `ceil(128*128/sector)` sector ngay trước nó. Xoá dư thêm vài sector là vô hại,
 /// xoá **thiếu** thì firmware vẫn thấy GPT cũ ⇒ phải tính đủ.
-pub fn vung_cuoi(tong_byte: u64, ss: SectorSize) -> u64 {
+pub fn tail_region(total_byte: u64, ss: SectorSize) -> u64 {
     let ssb = ss.bytes_u64();
-    let tong_sector = tong_byte / ssb;
+    let total_sector = total_byte / ssb;
     // 32 sector mang entry (128 entry x 128 byte / 512) — dung 32 co dinh la
     // du cho ca 512 va 4096 (o 4096 chi can 4).
-    let mang = 32u64;
-    let can = 1 /* header du phong */ + mang;
-    if tong_sector <= can + SECTOR_DAU {
+    let carry = 32u64;
+    let need = 1 /* header du phong */ + carry;
+    if total_sector <= need + SECTOR_DAU {
         // Dia qua nho: xoa ca hai dau se chong nhau. Tra 0 de tang tren tu choi.
         0
     } else {
-        can
+        need
     }
 }
 
 /// **Dọn thiết bị**: ghi 0 vào vùng phân vùng sơ cấp và dự phòng.
 ///
 /// Không gọi công cụ ngoài, không phụ thuộc ngôn ngữ hệ điều hành.
-pub fn don_thiet_bi(duong_dan: &str, tong_byte: u64, ss: SectorSize) -> Result<KetQuaDon, DonError> {
-    if duong_dan.is_empty() || duong_dan.ends_with('\\') || duong_dan.ends_with('/') {
-        return Err(DonError::KhongPhaiThietBi(duong_dan.to_string()));
+pub fn wipe_device(path: &str, total_byte: u64, ss: SectorSize) -> Result<KetQuaDon, DonError> {
+    if path.is_empty() || path.ends_with('\\') || path.ends_with('/') {
+        return Err(DonError::KhongPhaiThietBi(path.to_string()));
     }
-    if tong_byte == 0 {
+    if total_byte == 0 {
         return Err(DonError::KhongBietDoDai);
     }
     let ssb = ss.bytes_u64();
-    let tong_sector = tong_byte / ssb;
-    let cuoi = vung_cuoi(tong_byte, ss);
-    if cuoi == 0 {
+    let total_sector = total_byte / ssb;
+    let end = tail_region(total_byte, ss);
+    if end == 0 {
         return Err(DonError::QuaNho {
-            bytes: tong_byte,
-            can: (SECTOR_DAU + 33) * ssb,
+            bytes: total_byte,
+            need: (SECTOR_DAU + 33) * ssb,
         });
     }
-    if tong_sector <= SECTOR_DAU {
+    if total_sector <= SECTOR_DAU {
         return Err(DonError::QuaNho {
-            bytes: tong_byte,
-            can: SECTOR_DAU * ssb,
+            bytes: total_byte,
+            need: SECTOR_DAU * ssb,
         });
     }
 
     let mut f = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(duong_dan)
+        .open(path)
         .map_err(|e| DonError::MoThatBai {
-            duong_dan: duong_dan.to_string(),
-            ly_do: e.to_string(),
+            path: path.to_string(),
+            reason_do: e.to_string(),
         })?;
 
     // Vung dau: 33 sector = 0.
-    let khong_dau = vec![0u8; (SECTOR_DAU * ssb) as usize];
-    ghi_dung_khoi(&mut f, 0, &khong_dau, ssb)?;
+    let not_start = vec![0u8; (SECTOR_DAU * ssb) as usize];
+    write_build_block(&mut f, 0, &not_start, ssb)?;
 
     // Vung cuoi: header + mang entry du phong.
-    let vi_tri_cuoi = (tong_sector - cuoi) * ssb;
-    let khong_cuoi = vec![0u8; (cuoi * ssb) as usize];
-    ghi_dung_khoi(&mut f, vi_tri_cuoi, &khong_cuoi, ssb)?;
+    let vi_tri_end = (total_sector - end) * ssb;
+    let not_end = vec![0u8; (end * ssb) as usize];
+    write_build_block(&mut f, vi_tri_end, &not_end, ssb)?;
 
     f.sync_all().map_err(|e| DonError::Io(e.to_string()))?;
 
     Ok(KetQuaDon {
-        sector_dau: SECTOR_DAU,
-        sector_cuoi: cuoi,
-        tong_byte: (SECTOR_DAU + cuoi) * ssb,
+        sector_start: SECTOR_DAU,
+        sector_end: end,
+        total_byte: (SECTOR_DAU + end) * ssb,
     })
 }
 
@@ -171,7 +171,7 @@ pub fn don_thiet_bi(duong_dan: &str, tong_byte: u64, ss: SectorSize) -> Result<K
 ///
 /// Vì sao không `write_all`: trên thiết bị vật lý, `std` có thể chia nhỏ lời gọi
 /// và Windows trả `ERROR_INVALID_PARAMETER` (`os error 87`). Xem `dem.rs`.
-fn ghi_dung_khoi<D: Write + Seek>(
+fn write_build_block<D: Write + Seek>(
     f: &mut D,
     vi_tri: u64,
     du_lieu: &[u8],
@@ -207,22 +207,22 @@ fn ghi_dung_khoi<D: Write + Seek>(
 ///
 /// Không tin lời gọi thành công — đọc lại và xác nhận. Đây là bất biến chống
 /// "ghi ra nhưng đĩa vẫn còn dấu hiệu phân vùng cũ" (cache, lỗi driver).
-pub fn kiem_da_don(duong_dan: &str, tong_byte: u64, ss: SectorSize) -> Result<bool, DonError> {
+pub fn verify_wiped(path: &str, total_byte: u64, ss: SectorSize) -> Result<bool, DonError> {
     let ssb = ss.bytes_u64();
-    let tong_sector = tong_byte / ssb;
-    let cuoi = vung_cuoi(tong_byte, ss);
-    if cuoi == 0 {
+    let total_sector = total_byte / ssb;
+    let end = tail_region(total_byte, ss);
+    if end == 0 {
         return Err(DonError::QuaNho {
-            bytes: tong_byte,
-            can: (SECTOR_DAU + 33) * ssb,
+            bytes: total_byte,
+            need: (SECTOR_DAU + 33) * ssb,
         });
     }
     let mut f = fs::OpenOptions::new()
         .read(true)
-        .open(duong_dan)
+        .open(path)
         .map_err(|e| DonError::MoThatBai {
-            duong_dan: duong_dan.to_string(),
-            ly_do: e.to_string(),
+            path: path.to_string(),
+            reason_do: e.to_string(),
         })?;
 
     let mut b = vec![0u8; (SECTOR_DAU * ssb) as usize];
@@ -234,9 +234,9 @@ pub fn kiem_da_don(duong_dan: &str, tong_byte: u64, ss: SectorSize) -> Result<bo
         return Ok(false);
     }
 
-    let vi_tri_cuoi = (tong_sector - cuoi) * ssb;
-    let mut c = vec![0u8; (cuoi * ssb) as usize];
-    f.seek(SeekFrom::Start(vi_tri_cuoi))
+    let vi_tri_end = (total_sector - end) * ssb;
+    let mut c = vec![0u8; (end * ssb) as usize];
+    f.seek(SeekFrom::Start(vi_tri_end))
         .map_err(|e| DonError::Io(e.to_string()))?;
     f.read_exact(&mut c)
         .map_err(|e| DonError::Io(e.to_string()))?;
@@ -254,7 +254,7 @@ mod tests {
 
     /// Sau khi dọn, vùng đầu và vùng cuối đều 0 — **kể cả khi trước đó có GPT**.
     #[test]
-    fn xoa_sach_gpt_va_mbr() {
+    fn erase_clean_gpt_va_mbr() {
         let mut a = anh(4 * 1024 * 1024);
         {
             // Dat MBR + chu ky.
@@ -268,7 +268,7 @@ mod tests {
             let n = v.len();
             v[n - 512..n - 504].copy_from_slice(b"EFI PART");
         }
-        don_thiet_bi_cursor(&mut a, 4 * 1024 * 1024, SectorSize::S512).unwrap();
+        wipe_device_cursor(&mut a, 4 * 1024 * 1024, SectorSize::S512).unwrap();
         let v = a.into_inner();
         assert!(v[..33 * 512].iter().all(|x| *x == 0), "vung dau phai sach");
         assert_eq!(v[510], 0, "chu ky MBR phai bi xoa");
@@ -281,84 +281,84 @@ mod tests {
 
     /// **Bat bien voi 4Kn**: tren sector 4096, vung xoa tinh theo 4096.
     #[test]
-    fn tinh_dung_tren_4kn() {
+    fn tinh_build_on_4kn() {
         let mut a = Cursor::new(vec![0u8; 8 * 1024 * 1024]);
         {
             let v = a.get_mut();
             v[510] = 0x55;
             v[511] = 0xAA;
         }
-        let kq = don_thiet_bi_cursor(&mut a, 8 * 1024 * 1024, SectorSize::S4096).unwrap();
-        assert_eq!(kq.sector_dau, 33);
-        assert_eq!(kq.sector_cuoi, 33);
+        let kq = wipe_device_cursor(&mut a, 8 * 1024 * 1024, SectorSize::S4096).unwrap();
+        assert_eq!(kq.sector_start, 33);
+        assert_eq!(kq.sector_end, 33);
         let v = a.into_inner();
         assert!(v[..33 * 4096].iter().all(|x| *x == 0));
     }
 
     /// Dia qua nho cho hai vung khong chong nhau => tu choi, khong doan.
     #[test]
-    fn dia_qua_nho_bi_tu_choi() {
+    fn disk_qua_small_bi_tu_choi() {
         let mut a = anh(64 * 512);
-        let e = don_thiet_bi_cursor(&mut a, 64 * 512, SectorSize::S512);
+        let e = wipe_device_cursor(&mut a, 64 * 512, SectorSize::S512);
         assert!(matches!(e, Err(DonError::QuaNho { .. })), "{e:?}");
     }
 
     /// `tong_byte = 0` => tu choi (khong biet do dai thi khong xoa duoc cuoi).
     #[test]
-    fn khong_biet_do_dai_bi_tu_choi() {
+    fn not_known_do_dai_bi_tu_choi() {
         let mut a = anh(1024 * 1024);
-        let e = don_thiet_bi_cursor(&mut a, 0, SectorSize::S512);
+        let e = wipe_device_cursor(&mut a, 0, SectorSize::S512);
         assert_eq!(e, Err(DonError::KhongBietDoDai));
     }
 
     /// Duong dan trong nhu thu muc => tu choi.
     #[test]
-    fn duong_dan_thu_muc_bi_tu_choi() {
-        let e = don_thiet_bi(r"E:\", 4 * 1024 * 1024, SectorSize::S512);
+    fn duong_dan_attempt_entry_bi_tu_choi() {
+        let e = wipe_device(r"E:\", 4 * 1024 * 1024, SectorSize::S512);
         assert!(matches!(e, Err(DonError::KhongPhaiThietBi(_))), "{e:?}");
-        let e = don_thiet_bi("", 4 * 1024 * 1024, SectorSize::S512);
+        let e = wipe_device("", 4 * 1024 * 1024, SectorSize::S512);
         assert!(matches!(e, Err(DonError::KhongPhaiThietBi(_))), "{e:?}");
     }
 
-    /// `vung_cuoi` khong bao gio tra 0 khi dia du rong, va **phu** du 32 sector mang.
+    /// `tail_region` khong bao gio tra 0 khi dia du rong, va **phu** du 32 sector mang.
     #[test]
-    fn vung_cuoi_phu_du_mang_entry() {
+    fn tail_region_covers_32_sectors() {
         for ss in [SectorSize::S512, SectorSize::S4096] {
             let ssb = ss.bytes_u64();
             let tong = 1024 * 1024 * 1024u64 / ssb * ssb;
-            let c = vung_cuoi(tong, ss);
-            assert!(c >= 33, "phai phu header + 32 sector mang, duoc {c}");
+            let c = tail_region(tong, ss);
+            assert!(c >= 33, "must extra header + 32 sector carry, duoc {c}");
         }
     }
 
     // ---- ban dung Cursor de test khong cham dia ----
 
-    fn don_thiet_bi_cursor(
+    fn wipe_device_cursor(
         a: &mut Cursor<Vec<u8>>,
         tong_byte: u64,
         ss: SectorSize,
     ) -> Result<KetQuaDon, DonError> {
         let ssb = ss.bytes_u64();
         let tong_sector = tong_byte / ssb;
-        let cuoi = vung_cuoi(tong_byte, ss);
+        let cuoi = tail_region(tong_byte, ss);
         if tong_byte == 0 {
             return Err(DonError::KhongBietDoDai);
         }
         if cuoi == 0 || tong_sector <= SECTOR_DAU {
             return Err(DonError::QuaNho {
                 bytes: tong_byte,
-                can: (SECTOR_DAU + 33) * ssb,
+                need: (SECTOR_DAU + 33) * ssb,
             });
         }
         let khong_dau = vec![0u8; (SECTOR_DAU * ssb) as usize];
-        ghi_dung_khoi(a, 0, &khong_dau, ssb)?;
+        write_build_block(a, 0, &khong_dau, ssb)?;
         let vi_tri_cuoi = (tong_sector - cuoi) * ssb;
         let khong_cuoi = vec![0u8; (cuoi * ssb) as usize];
-        ghi_dung_khoi(a, vi_tri_cuoi, &khong_cuoi, ssb)?;
+        write_build_block(a, vi_tri_cuoi, &khong_cuoi, ssb)?;
         Ok(KetQuaDon {
-            sector_dau: SECTOR_DAU,
-            sector_cuoi: cuoi,
-            tong_byte: (SECTOR_DAU + cuoi) * ssb,
+            sector_start: SECTOR_DAU,
+            sector_end: cuoi,
+            total_byte: (SECTOR_DAU + cuoi) * ssb,
         })
     }
 }

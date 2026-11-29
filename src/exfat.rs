@@ -44,7 +44,7 @@ pub const SECTOR: u64 = 512;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExfatError {
     /// Phân vùng quá nhỏ cho bố cục tối thiểu.
-    QuaNho { bytes: u64, can: u64 },
+    QuaNho { bytes: u64, need: u64 },
     /// Kích thước sector không dùng được cho exFAT (đặc tả: 2^n, 512..4096).
     SectorKhongHopLe(u64),
     /// Số/cỡ cụm không chia được.
@@ -56,8 +56,8 @@ pub enum ExfatError {
 impl core::fmt::Display for ExfatError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ExfatError::QuaNho { bytes, can } => {
-                write!(f, "phan vung {bytes} byte qua nho (can >= {can})")
+            ExfatError::QuaNho { bytes, need } => {
+                write!(f, "phan vung {bytes} byte qua nho (can >= {need})")
             }
             ExfatError::SectorKhongHopLe(s) => {
                 write!(f, "sector {s} khong dung duoc cho exFAT (512..4096, 2^n)")
@@ -92,7 +92,7 @@ pub struct BoCuc {
 
 impl BoCuc {
     /// Byte của cụm `c` **trong volume** (cụm 2 là cụm đầu tiên).
-    pub fn byte_cum(&self, c: u32) -> u64 {
+    pub fn byte_cluster(&self, c: u32) -> u64 {
         let ss = 1u64 << self.sector_shift;
         let spc = 1u64 << self.cluster_shift;
         (self.cluster_heap_offset as u64 + (c as u64 - 2) * spc) * ss
@@ -106,7 +106,7 @@ impl BoCuc {
 /// `FatLength` phụ thuộc `ClusterCount`, mà `ClusterCount` lại phụ thuộc
 /// `ClusterHeapOffset` (= sau FAT) tức phụ thuộc `FatLength` ⇒ **lặp** vài vòng
 /// cho tới khi ổn định. Làm một phát là ra số sai.
-pub fn tinh_bo_cuc(bytes: u64, sector: u64) -> Result<BoCuc, ExfatError> {
+pub fn tinh_remove_cuc(bytes: u64, sector: u64) -> Result<BoCuc, ExfatError> {
     if !(512..=4096).contains(&sector) || !sector.is_power_of_two() {
         return Err(ExfatError::SectorKhongHopLe(sector));
     }
@@ -153,7 +153,7 @@ pub fn tinh_bo_cuc(bytes: u64, sector: u64) -> Result<BoCuc, ExfatError> {
     if cluster_count < 8 {
         return Err(ExfatError::QuaNho {
             bytes,
-            can: (cluster_heap_offset + 8 * spc) * sector,
+            need: (cluster_heap_offset + 8 * spc) * sector,
         });
     }
     // `u32` tran?
@@ -183,8 +183,8 @@ pub fn checksum_boot(sectors: &[u8], sector: u64) -> u32 {
     for (i, b) in sectors[..n.min(sectors.len())].iter().enumerate() {
         // Bo qua VolumeFlags (106,107) va PercentInUse (112) — chi o sector 0.
         let j = i % sector as usize;
-        let trong_sector_0 = i < sector as usize;
-        if trong_sector_0 && (j == 106 || j == 107 || j == 112) {
+        let inside_sector_0 = i < sector as usize;
+        if inside_sector_0 && (j == 106 || j == 107 || j == 112) {
             continue;
         }
         ck = ck.rotate_right(1).wrapping_add(*b as u32);
@@ -220,7 +220,7 @@ pub fn checksum_upcase(b: &[u8]) -> u32 {
 ///
 /// ⚠️ Bản trước tôi bịa ra `0x8000 | (n-1)` — **không có trong đặc tả**. Đó là
 /// lý do Windows không nhận volume dù mọi checksum đều khớp.
-pub fn bang_upcase() -> Vec<u8> {
+pub fn table_upcase() -> Vec<u8> {
     let mut w: Vec<u16> = Vec::new();
 
     // 0x0000..=0x0060: 97 (0x61) ky tu danh tinh.
@@ -253,7 +253,7 @@ pub fn bang_upcase() -> Vec<u8> {
 const UPCASE_ENTRIES: usize = 65536;
 
 #[cfg(test)]
-fn bang_upcase_day_du() -> Vec<u8> {
+fn table_upcase_push_du() -> Vec<u8> {
     let mut v = Vec::with_capacity(UPCASE_ENTRIES * 2);
     for i in 0..UPCASE_ENTRIES {
         let c = i as u16;
@@ -269,9 +269,9 @@ fn bang_upcase_day_du() -> Vec<u8> {
 
 /// Đệm bảng upcase tới mốc sector.
 fn upcase_sectors(sector: u64) -> Vec<u8> {
-    let mut v = bang_upcase();
-    let can = (v.len() as u64).div_ceil(sector) * sector;
-    v.resize(can as usize, 0);
+    let mut v = table_upcase();
+    let need = (v.len() as u64).div_ceil(sector) * sector;
+    v.resize(need as usize, 0);
     v
 }
 
@@ -284,13 +284,13 @@ pub fn bitmap_bytes(cluster_count: u32) -> u64 {
 ///
 /// Ghi: boot sector + checksum + FAT + bitmap + upcase + root directory.
 /// **Không** tạo file nào — volume rỗng hợp lệ, người dùng chép dữ liệu vào sau.
-pub fn dinh_dang<D: Write + Seek>(
+pub fn format<D: Write + Seek>(
     f: &mut D,
     offset: u64,
     bytes: u64,
     serial: u32,
 ) -> Result<BoCuc, ExfatError> {
-    let bc = tinh_bo_cuc(bytes, SECTOR)?;
+    let bc = tinh_remove_cuc(bytes, SECTOR)?;
     let ss = SECTOR;
     let spc = 1u64 << bc.cluster_shift;
 
@@ -362,18 +362,18 @@ pub fn dinh_dang<D: Write + Seek>(
     // FAT[0] = 0xFFFFFFF8 (media), FAT[1] = 0xFFFFFFFF.
     // FAT[2] = bitmap, FAT[3] = upcase, FAT[4] = root — moi cai 1 cum.
     let mut fat = vec![0u8; bc.fat_length as u64 as usize * ss as usize];
-    let dat = |v: &mut Vec<u8>, i: usize, x: u32| {
+    let set = |v: &mut Vec<u8>, i: usize, x: u32| {
         v[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
     };
-    dat(&mut fat, 0, 0xFFFF_FFF8);
-    dat(&mut fat, 1, 0xFFFF_FFFF);
+    set(&mut fat, 0, 0xFFFF_FFF8);
+    set(&mut fat, 1, 0xFFFF_FFFF);
     // ⚠️ Cum bitmap(2), upcase(3), root(4) MOI cum chua 1 cum ⇒ FAT entry phai
     // la **0xFFFFFFFF** (ket thuc chuoi). Do LAI voi mau Windows: dung.
     // (Ban dau toi nghi phai khac va da doi — so byte cho thay Windows cung
     // dung 0xFFFFFFFF, nen giu nguyen. Xem `out/so-exfat.txt`.)
-    dat(&mut fat, 2, 0xFFFF_FFFF);
-    dat(&mut fat, 3, 0xFFFF_FFFF);
-    dat(&mut fat, 4, 0xFFFF_FFFF);
+    set(&mut fat, 2, 0xFFFF_FFFF);
+    set(&mut fat, 3, 0xFFFF_FFFF);
+    set(&mut fat, 4, 0xFFFF_FFFF);
 
     // ---------- 6. Allocation bitmap (cum 2) ----------
     let bmp_len = bitmap_bytes(bc.cluster_count);
@@ -389,7 +389,7 @@ pub fn dinh_dang<D: Write + Seek>(
     // sector. Ban dau toi ghi `upc.len()` sau khi dem ⇒ 512 thay vi 16, va
     // Windows doc thua 496 byte rac ⇒ coi volume la RAW.
     let mut upc = upcase_sectors(ss);
-    let upc_len = bang_upcase().len() as u64;
+    let upc_len = table_upcase().len() as u64;
     let upc_ck = checksum_upcase(&upc[..upc_len as usize]);
     // Cum phai du; neu thieu thi cap them cum (o day don gian: kiem va bao loi).
     if upc_len > spc * ss {
@@ -424,26 +424,26 @@ pub fn dinh_dang<D: Write + Seek>(
     root[o + 24..o + 32].copy_from_slice(&upc_len.to_le_bytes()); // DataLength
 
     // ---------- 9. Ghi tat ca ----------
-    let mut ghi = |vi: u64, d: &[u8]| -> Result<(), ExfatError> {
+    let mut write = |vi: u64, d: &[u8]| -> Result<(), ExfatError> {
         f.seek(SeekFrom::Start(offset + vi))
             .map_err(|e| ExfatError::Io(e.to_string()))?;
         f.write_all(d).map_err(|e| ExfatError::Io(e.to_string()))
     };
-    ghi(0, &boot)?;
-    ghi(ss, &ext)?;
-    ghi(9 * ss, &zero2)?;
-    ghi(11 * ss, &cks)?;
+    write(0, &boot)?;
+    write(ss, &ext)?;
+    write(9 * ss, &zero2)?;
+    write(11 * ss, &cks)?;
     // Backup Boot Region (sector 12..23) = ban sao y het Main Boot Region.
     // Dac ta §3.1: *"The Backup Boot Sector is a backup of the Main Boot Sector
     // and has the same structure"*. Bat buoc theo §2 Bang 3.
-    ghi(12 * ss, &boot)?;
-    ghi(13 * ss, &ext)?;
-    ghi(21 * ss, &zero2)?;
-    ghi(23 * ss, &cks)?;
-    ghi(bc.fat_offset as u64 * ss, &fat)?;
-    ghi(bc.byte_cum(2), &bmp)?;
-    ghi(bc.byte_cum(3), &upc)?;
-    ghi(bc.byte_cum(4), &root)?;
+    write(12 * ss, &boot)?;
+    write(13 * ss, &ext)?;
+    write(21 * ss, &zero2)?;
+    write(23 * ss, &cks)?;
+    write(bc.fat_offset as u64 * ss, &fat)?;
+    write(bc.byte_cluster(2), &bmp)?;
+    write(bc.byte_cluster(3), &upc)?;
+    write(bc.byte_cluster(4), &root)?;
     f.flush().map_err(|e| ExfatError::Io(e.to_string()))?;
     Ok(bc)
 }
@@ -459,7 +459,7 @@ mod tests {
     /// Đây là bất biến bản đầu vi phạm (`ClusterHeapOffset=1` trong khi FAT dài
     /// 720384 sector) ⇒ Windows coi volume là RAW.
     #[test]
-    fn bo_cuc_nhat_quan() {
+    fn remove_cuc_nhat_consistent() {
         for bytes in [
             1u64 << 30,
             4 << 30,
@@ -467,7 +467,7 @@ mod tests {
             64 << 30,
             200 << 30,
         ] {
-            let bc = tinh_bo_cuc(bytes, 512).unwrap();
+            let bc = tinh_remove_cuc(bytes, 512).unwrap();
             assert_eq!(
                 bc.cluster_heap_offset as u64,
                 bc.fat_offset as u64 + bc.fat_length as u64,
@@ -485,43 +485,43 @@ mod tests {
 
     /// `FatLength` phai du cho `ClusterCount + 2` entry u32.
     #[test]
-    fn fat_du_cho_moi_cum() {
+    fn fat_du_for_moi_cluster() {
         for bytes in [1u64 << 30, 64 << 30, 2000 << 30] {
-            let bc = tinh_bo_cuc(bytes, 512).unwrap();
-            let can = (bc.cluster_count as u64 + 2) * 4;
+            let bc = tinh_remove_cuc(bytes, 512).unwrap();
+            let need = (bc.cluster_count as u64 + 2) * 4;
             let co = bc.fat_length as u64 * 512;
-            assert!(co >= can, "FAT {co} < can {can}");
+            assert!(co >= need, "FAT {co} < can {need}");
             // Va khong du thua qua 1 sector.
-            assert!(co - can < 512, "FAT thua qua nhieu");
+            assert!(co - need < 512, "FAT thua qua nhieu");
         }
     }
 
     /// Phan vung qua nho phai **tu choi**, khong sinh exFAT hong.
     #[test]
-    fn qua_nho_bi_tu_choi() {
+    fn qua_small_bi_tu_choi() {
         // 1 MiB VAN du (256 cum 4 KiB) — do that trong lan dau chay test nay:
         // toi gia dinh no se fail va da sai. Nguong that phai nho hon ~100 KiB.
-        assert!(tinh_bo_cuc(1024 * 1024, 512).is_ok(), "1 MiB phai du");
+        assert!(tinh_remove_cuc(1024 * 1024, 512).is_ok(), "1 MiB phai du");
 
         // Duoi nguong: 64 sector (32 KiB) — khong du cho boot+FAT+8 cum.
-        let e = tinh_bo_cuc(64 * 512, 512);
+        let e = tinh_remove_cuc(64 * 512, 512);
         assert!(matches!(e, Err(ExfatError::QuaNho { .. })), "{e:?}");
     }
 
     #[test]
-    fn sector_khong_hop_le_bi_tu_choi() {
-        assert!(tinh_bo_cuc(1 << 30, 1000).is_err());
-        assert!(tinh_bo_cuc(1 << 30, 256).is_err());
-        assert!(tinh_bo_cuc(1 << 30, 65536).is_err());
+    fn sector_not_hop_le_bi_tu_choi() {
+        assert!(tinh_remove_cuc(1 << 30, 1000).is_err());
+        assert!(tinh_remove_cuc(1 << 30, 256).is_err());
+        assert!(tinh_remove_cuc(1 << 30, 65536).is_err());
     }
 
     /// `byte_cum(2)` phai **bang** `cluster_heap_offset` — cum 2 la cum dau.
     #[test]
-    fn cum_2_bat_dau_tai_heap() {
-        let bc = tinh_bo_cuc(32 << 30, 512).unwrap();
-        assert_eq!(bc.byte_cum(2), bc.cluster_heap_offset as u64 * 512);
+    fn cluster_2_bat_start_at_heap() {
+        let bc = tinh_remove_cuc(32 << 30, 512).unwrap();
+        assert_eq!(bc.byte_cluster(2), bc.cluster_heap_offset as u64 * 512);
         let spc = 1u64 << bc.cluster_shift;
-        assert_eq!(bc.byte_cum(3), (bc.cluster_heap_offset as u64 + spc) * 512);
+        assert_eq!(bc.byte_cluster(3), (bc.cluster_heap_offset as u64 + spc) * 512);
     }
 
     /// Bang upcase NEN: giai ma roi kiem anh xa.
@@ -529,11 +529,11 @@ mod tests {
     /// Ban dau test nay doc bang nhu mang phang ⇒ sai vi bang da chuyen sang
     /// dinh dang NEN cua dac ta. Test dung phai **giai ma** truoc.
     #[test]
-    fn upcase_anh_xa_dung() {
-        let u = bang_upcase();
+    fn upcase_anh_far_build() {
+        let u = table_upcase();
         // Giai ma theo dung dac ta: `FFFF` => so luong danh tinh; con lai la
         // tung cap (nguon, dich).
-        let mut bang: Vec<u16> = Vec::new();
+        let mut table: Vec<u16> = Vec::new();
         let mut i = 0usize;
         while i * 2 + 1 < u.len() {
             let v = u16::from_le_bytes([u[i * 2], u[i * 2 + 1]]);
@@ -542,26 +542,26 @@ mod tests {
                 let n = u16::from_le_bytes([u[i * 2], u[i * 2 + 1]]) as usize;
                 i += 1;
                 for _ in 0..n {
-                    bang.push(bang.len() as u16);
+                    table.push(table.len() as u16);
                 }
             } else {
                 let dich = u16::from_le_bytes([u[i * 2], u[i * 2 + 1]]);
                 i += 1;
-                bang.push(dich);
+                table.push(dich);
             }
         }
-        assert_eq!(bang.len(), UPCASE_ENTRIES, "phai phu het 0x0000..=0xFFFF");
-        assert_eq!(bang[b'a' as usize], b'A' as u16);
-        assert_eq!(bang[b'z' as usize], b'Z' as u16);
-        assert_eq!(bang[b'A' as usize], b'A' as u16);
-        assert_eq!(bang[b'0' as usize], b'0' as u16);
+        assert_eq!(table.len(), UPCASE_ENTRIES, "phai phu het 0x0000..=0xFFFF");
+        assert_eq!(table[b'a' as usize], b'A' as u16);
+        assert_eq!(table[b'z' as usize], b'Z' as u16);
+        assert_eq!(table[b'A' as usize], b'A' as u16);
+        assert_eq!(table[b'0' as usize], b'0' as u16);
         // Bang NEN phai nho hon bang day du 128 KiB rat nhieu.
         assert!(u.len() < 16 * 1024, "bang nen {} byte qua lon", u.len());
     }
 
     /// Checksum boot **bo qua** byte 106,107,112 — doi chung khong doi ket qua.
     #[test]
-    fn checksum_bo_qua_volume_flags() {
+    fn checksum_remove_qua_volume_flags() {
         let mut s = vec![0u8; 11 * 512];
         s[0] = 0xEB;
         let a = checksum_boot(&s, 512);

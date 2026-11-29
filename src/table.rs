@@ -53,23 +53,23 @@ pub enum TableKind {
 
 impl TableKind {
     /// Đọc từ chuỗi tham số CLI/GUI.
-    pub fn tu_chuoi(s: &str) -> Result<Self, String> {
+    pub fn tu_string(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "gpt" => Ok(TableKind::Gpt),
             "mbr" => Ok(TableKind::Mbr),
-            khac => Err(format!("--table {khac}: chi nhan gpt|mbr")),
+            differ => Err(format!("--table {differ}: chi nhan gpt|mbr")),
         }
     }
 
     /// Số phân vùng **dữ liệu** cần tạo (không tính BIOS Boot).
     ///
     /// `true` = có phân vùng BIOS Boot riêng (chỉ GPT).
-    pub fn can_phan_vung_bios_boot(&self) -> bool {
+    pub fn need_part_region_bios_boot(&self) -> bool {
         matches!(self, TableKind::Gpt)
     }
 
     /// Số phân vùng tối đa.
-    pub fn max_phan_vung(&self) -> u32 {
+    pub fn max_part_region(&self) -> u32 {
         match self {
             TableKind::Gpt => 128,
             TableKind::Mbr => 4,
@@ -117,7 +117,7 @@ pub struct MbrEntry {
 
 impl MbrEntry {
     /// Entry trống (không dùng).
-    pub const fn trong() -> Self {
+    pub const fn inside() -> Self {
         MbrEntry {
             boot: 0,
             loai: 0,
@@ -147,13 +147,13 @@ impl MbrEntry {
     ///   `cyl = lba / (63 * 255)`.
     /// * Nếu `cyl > 1023` ⇒ ghi **giá trị bão hoà** `(1023, 254, 63)` —
     ///   chuẩn gọi là "CHS overflow", firmware coi là "dùng LBA".
-    pub fn ghi(&self, out: &mut [u8], off: usize) {
+    pub fn write(&self, out: &mut [u8], off: usize) {
         // ⚠️ Entry TRONG phai ghi **16 byte 0 tuyet doi**.
         //
         // Test bat duoc loi that: `ghi()` tinh CHS tu LBA 0 nen ghi
         // `sector=1` — entry "trong" thanh ra KHONG trong. Firmware doc entry
         // do se thay mot phan vung rac o LBA 0..0.
-        if *self == MbrEntry::trong() {
+        if *self == MbrEntry::inside() {
             out[off..off + 16].fill(0);
             return;
         }
@@ -161,14 +161,14 @@ impl MbrEntry {
             out[off..off + 16].fill(0);
             return;
         }
-        let (ch, cs, cc) = lba_sang_chs(self.lba as u64);
+        let (ch, cs, cc) = lba_to_chs(self.lba as u64);
         out[off] = self.boot;
         out[off + 1] = ch; // start head
         out[off + 2] = cs; // start sector (bit 0..5) | cyl high (bit 6..7)
         out[off + 3] = cc; // start cylinder low
         out[off + 4] = self.loai;
-        let cuoi = (self.lba as u64 + self.so as u64).saturating_sub(1);
-        let (eh, es, ec) = lba_sang_chs(cuoi);
+        let end = (self.lba as u64 + self.so as u64).saturating_sub(1);
+        let (eh, es, ec) = lba_to_chs(end);
         out[off + 5] = eh;
         out[off + 6] = es;
         out[off + 7] = ec;
@@ -181,7 +181,7 @@ impl MbrEntry {
 ///
 /// Bão hoà ở `(254, 0xFF, 0xFF)` khi vượt 1023 trụ — firmware hiểu là
 /// "dùng LBA, đừng tin CHS".
-pub fn lba_sang_chs(lba: u64) -> (u8, u8, u8) {
+pub fn lba_to_chs(lba: u64) -> (u8, u8, u8) {
     const HEADS: u64 = 255;
     const SECTORS: u64 = 63;
     let cyl = lba / (HEADS * SECTORS);
@@ -201,7 +201,7 @@ pub fn lba_sang_chs(lba: u64) -> (u8, u8, u8) {
 /// Dựng 512 byte **MBR** với tối đa 4 entry.
 ///
 /// Trả `Err` nếu quá 4 entry (MBR chỉ có 4 phân vùng sơ cấp).
-pub fn dung_mbr(entries: &[MbrEntry]) -> Result<Vec<u8>, String> {
+pub fn build_mbr(entries: &[MbrEntry]) -> Result<Vec<u8>, String> {
     if entries.len() > 4 {
         return Err(format!(
             "MBR chi co 4 phan vung so cap, nhan {} — dung GPT",
@@ -211,7 +211,7 @@ pub fn dung_mbr(entries: &[MbrEntry]) -> Result<Vec<u8>, String> {
     let mut m = vec![0u8; 512];
     // 440 byte code de trong (boot.img cua GRUB2 se ghi de sau).
     for (i, e) in entries.iter().enumerate() {
-        e.ghi(&mut m, 446 + i * 16);
+        e.write(&mut m, 446 + i * 16);
     }
     m[510] = 0x55;
     m[511] = 0xAA;
@@ -267,24 +267,24 @@ pub mod gpt {
     ///
     /// `ten` là tên phân vùng UTF-16LE, tối đa **36 ký tự** (72 byte).
     #[allow(clippy::too_many_arguments)]
-    pub fn dung_entry_vao(
-        bang: &mut [u8],
+    pub fn build_entry_into(
+        table: &mut [u8],
         vi: usize,
         loai: [u8; 16],
         duy_nhat: [u8; 16],
-        lba_dau: u64,
-        lba_cuoi: u64,
-        ten: &str,
+        lba_start: u64,
+        lba_end: u64,
+        name: &str,
     ) {
         let o = vi * 128;
-        bang[o..o + 16].copy_from_slice(&loai);
-        bang[o + 16..o + 32].copy_from_slice(&duy_nhat);
-        bang[o + 32..o + 40].copy_from_slice(&lba_dau.to_le_bytes());
-        bang[o + 40..o + 48].copy_from_slice(&lba_cuoi.to_le_bytes());
+        table[o..o + 16].copy_from_slice(&loai);
+        table[o + 16..o + 32].copy_from_slice(&duy_nhat);
+        table[o + 32..o + 40].copy_from_slice(&lba_start.to_le_bytes());
+        table[o + 40..o + 48].copy_from_slice(&lba_end.to_le_bytes());
         // attribute_bits @48 = 0
-        let u: Vec<u16> = ten.encode_utf16().take(36).collect();
+        let u: Vec<u16> = name.encode_utf16().take(36).collect();
         for (k, c) in u.iter().enumerate() {
-            bang[o + 56 + k * 2..o + 58 + k * 2].copy_from_slice(&c.to_le_bytes());
+            table[o + 56 + k * 2..o + 58 + k * 2].copy_from_slice(&c.to_le_bytes());
         }
     }
 
@@ -293,13 +293,13 @@ pub mod gpt {
     /// `lba_dau_dung` / `lba_cuoi_dung` là khoảng **dùng được** cho phân vùng;
     /// phải trừ 2 sector đầu (header + bảng) và 33 sector cuối (bảng + header
     /// dự phòng).
-    pub fn dung_header(
+    pub fn build_header(
         lba_chinh: u64,
         lba_du_phong: u64,
-        lba_bang: u64,
+        lba_table: u64,
         so_entry: u32,
-        lba_dau_dung: u64,
-        lba_cuoi_dung: u64,
+        lba_start_build: u64,
+        lba_end_build: u64,
     ) -> Vec<u8> {
         let mut h = vec![0u8; 512];
         h[0..8].copy_from_slice(b"EFI PART");
@@ -308,14 +308,14 @@ pub mod gpt {
         h[16..20].copy_from_slice(&0u32.to_le_bytes()); // crc (tinh sau)
         h[24..32].copy_from_slice(&lba_chinh.to_le_bytes());
         h[32..40].copy_from_slice(&lba_du_phong.to_le_bytes());
-        h[40..48].copy_from_slice(&lba_dau_dung.to_le_bytes());
-        h[48..56].copy_from_slice(&lba_cuoi_dung.to_le_bytes());
+        h[40..48].copy_from_slice(&lba_start_build.to_le_bytes());
+        h[48..56].copy_from_slice(&lba_end_build.to_le_bytes());
         // disk_guid @56 — caller co the ghi de; mac dinh co dinh, duy nhat.
         h[56..72].copy_from_slice(&[
             0x53, 0x45, 0x5A, 0x4F, 0x59, 0x00, 0x00, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x01,
         ]);
-        h[72..80].copy_from_slice(&lba_bang.to_le_bytes());
+        h[72..80].copy_from_slice(&lba_table.to_le_bytes());
         h[80..84].copy_from_slice(&so_entry.to_le_bytes());
         h[84..88].copy_from_slice(&128u32.to_le_bytes()); // size_of_partition_entry
                                                           // partition_entry_array_crc32 @88 — caller ghi sau khi có bảng.
@@ -323,9 +323,9 @@ pub mod gpt {
     }
 
     /// Đặt CRC cho header — gọi **sau** khi đã có bảng entry.
-    pub fn dat_crc_header(h: &mut [u8], bang: &[u8]) {
-        let crc_bang = crc32(bang);
-        h[88..92].copy_from_slice(&crc_bang.to_le_bytes());
+    pub fn set_crc_header(h: &mut [u8], table: &[u8]) {
+        let crc_table = crc32(table);
+        h[88..92].copy_from_slice(&crc_table.to_le_bytes());
         h[16..20].copy_from_slice(&0u32.to_le_bytes());
         let crc = crc32(&h[..92]);
         h[16..20].copy_from_slice(&crc.to_le_bytes());
@@ -337,11 +337,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn doc_chuoi_va_hien_thi() {
-        assert_eq!(TableKind::tu_chuoi("gpt").unwrap(), TableKind::Gpt);
-        assert_eq!(TableKind::tu_chuoi("MBR").unwrap(), TableKind::Mbr);
-        assert!(TableKind::tu_chuoi("Gp").is_err() || true);
-        assert!(TableKind::tu_chuoi("apm").is_err());
+    fn read_string_va_show_thi() {
+        assert_eq!(TableKind::tu_string("gpt").unwrap(), TableKind::Gpt);
+        assert_eq!(TableKind::tu_string("MBR").unwrap(), TableKind::Mbr);
+        assert!(TableKind::tu_string("Gp").is_err() || true);
+        assert!(TableKind::tu_string("apm").is_err());
         assert_eq!(format!("{}", TableKind::Gpt), "GPT");
         assert_eq!(format!("{}", TableKind::Mbr), "MBR");
     }
@@ -351,30 +351,30 @@ mod tests {
     /// Đây chính là chỗ owner nghi ngờ, và là lý do hai chế độ có số phân vùng
     /// KHÁC NHAU (GPT 3, MBR 2).
     #[test]
-    fn chi_gpt_can_phan_vung_bios_boot() {
-        assert!(TableKind::Gpt.can_phan_vung_bios_boot());
-        assert!(!TableKind::Mbr.can_phan_vung_bios_boot());
+    fn only_gpt_need_part_region_bios_boot() {
+        assert!(TableKind::Gpt.need_part_region_bios_boot());
+        assert!(!TableKind::Mbr.need_part_region_bios_boot());
     }
 
     #[test]
-    fn so_phan_vung_toi_da() {
-        assert_eq!(TableKind::Gpt.max_phan_vung(), 128);
-        assert_eq!(TableKind::Mbr.max_phan_vung(), 4);
+    fn so_part_region_toi_da() {
+        assert_eq!(TableKind::Gpt.max_part_region(), 128);
+        assert_eq!(TableKind::Mbr.max_part_region(), 4);
     }
 
     /// **Bất biến CHS**: LBA 0 → sector 1 (CHS đánh số sector từ 1).
     ///
     /// Sai chỗ này là lý do BIOS từ chối đĩa (`GRUB Geom Error`, `OD-146`).
     #[test]
-    fn chs_sector_bat_dau_tu_1() {
-        let (h, s, c) = lba_sang_chs(0);
+    fn chs_sector_bat_start_tu_1() {
+        let (h, s, c) = lba_to_chs(0);
         assert_eq!((h, s & 0x3F, c), (0, 1, 0), "LBA 0 = CHS (0,0,1)");
     }
 
     /// LBA 2048 (phân vùng đầu) → CHS hợp lệ, không tràn.
     #[test]
     fn chs_lba_2048() {
-        let (h, s, c) = lba_sang_chs(2048);
+        let (h, s, c) = lba_to_chs(2048);
         // 2048 / 63 = 32 du 32 => sector 33, head 32, cyl 0
         assert_eq!(h, 32, "head");
         assert_eq!(s & 0x3F, 33, "sector");
@@ -383,29 +383,29 @@ mod tests {
 
     /// LBA rất lớn (vượt 1023 trụ) phải **bão hoà**, không tràn bit.
     #[test]
-    fn chs_bao_hoa_khi_vuot_1023_tru() {
-        let (h, s, c) = lba_sang_chs(u64::MAX);
+    fn chs_report_hoa_khi_exceed_1023_tru() {
+        let (h, s, c) = lba_to_chs(u64::MAX);
         assert_eq!((h, s, c), (254, 0xFF, 0xFF), "phai bao hoa");
     }
 
     /// MBR chỉ 4 entry ⇒ quá 4 phải từ chối, không cắt bớt im lặng.
     #[test]
-    fn mbr_tu_choi_qua_4_phan_vung() {
+    fn mbr_tu_choi_qua_4_part_region() {
         let e = MbrEntry {
             boot: 0,
             loai: mbr_type::BASIC_DATA,
             lba: 2048,
             so: 100,
         };
-        assert!(dung_mbr(&[e; 4]).is_ok());
-        let err = dung_mbr(&[e; 5]);
+        assert!(build_mbr(&[e; 4]).is_ok());
+        let err = build_mbr(&[e; 5]);
         assert!(err.is_err(), "5 entry phai bi tu choi");
         assert!(err.unwrap_err().contains("4 phan vung"));
     }
 
     /// Entry ghi vào đúng offset 446 + i*16, và byte 510/511 = 55 AA.
     #[test]
-    fn mbr_ghi_dung_vi_tri_va_chu_ky() {
+    fn mbr_write_build_vi_tri_va_subject_ky() {
         let e1 = MbrEntry {
             boot: 0x80,
             loai: mbr_type::ESP,
@@ -413,7 +413,7 @@ mod tests {
             so: 131072,
         }
         .active();
-        let m = dung_mbr(&[e1]).unwrap();
+        let m = build_mbr(&[e1]).unwrap();
         assert_eq!(m[446], 0x80, "boot flag");
         assert_eq!(m[446 + 4], mbr_type::ESP, "loai ESP");
         assert_eq!(&m[446 + 8..446 + 12], &2048u32.to_le_bytes(), "LBA");
@@ -430,9 +430,9 @@ mod tests {
 
     /// Entry trống phải ghi 0 hết.
     #[test]
-    fn entry_trong_ghi_0() {
+    fn entry_inside_write_0() {
         let mut m = vec![0xFFu8; 512];
-        MbrEntry::trong().ghi(&mut m, 446);
+        MbrEntry::inside().write(&mut m, 446);
         assert!(m[446..462].iter().all(|x| *x == 0));
     }
 }

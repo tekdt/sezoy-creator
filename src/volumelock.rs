@@ -60,26 +60,26 @@ const GENERIC_READ_WRITE: u32 = 0x8000_0000 | 0x4000_0000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockError {
     /// Không mở được volume (thiếu quyền, volume đang bận).
-    MoThatBai { duong_dan: String, ma_loi: u32 },
+    MoThatBai { path: String, ma_error: u32 },
     /// IOCTL trả lỗi.
     IoctlThatBai {
-        duong_dan: String,
+        path: String,
         ioctl: &'static str,
-        ma_loi: u32,
+        ma_error: u32,
     },
 }
 
 impl core::fmt::Display for LockError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            LockError::MoThatBai { duong_dan, ma_loi } => {
-                write!(f, "mo {duong_dan} that bai (loi {ma_loi})")
+            LockError::MoThatBai { path, ma_error } => {
+                write!(f, "mo {path} that bai (loi {ma_error})")
             }
             LockError::IoctlThatBai {
-                duong_dan,
+                path,
                 ioctl,
-                ma_loi,
-            } => write!(f, "{ioctl} tren {duong_dan} that bai (loi {ma_loi})"),
+                ma_error,
+            } => write!(f, "{ioctl} tren {path} that bai (loi {ma_error})"),
         }
     }
 }
@@ -87,7 +87,7 @@ impl core::fmt::Display for LockError {
 /// Một volume đã khoá. `Drop` tự unlock + đóng handle.
 pub struct VolumeDaKhoa {
     handle: HANDLE,
-    duong_dan: String,
+    path: String,
 }
 
 // Handle là con trỏ kernel, an toàn để chuyển giữa thread theo hợp đồng Win32.
@@ -95,8 +95,8 @@ unsafe impl Send for VolumeDaKhoa {}
 
 impl VolumeDaKhoa {
     /// Đường dẫn volume đã khoá (để báo lỗi / hiển thị).
-    pub fn duong_dan(&self) -> &str {
-        &self.duong_dan
+    pub fn path(&self) -> &str {
+        &self.path
     }
 }
 
@@ -133,17 +133,17 @@ fn wide(s: &str) -> Vec<u16> {
 /// ⚠️ **Bắt buộc**: `CreateFileW` với `\\?\Volume{guid}\` trả
 /// `ERROR_PATH_NOT_FOUND` (3) — đã đo thật. Dạng device (`\\.\Volume{guid}`)
 /// mới mở được handle volume.
-fn sang_dang_device(p: &str) -> String {
-    let khong_duoi = p.trim_end_matches('\\');
-    if let Some(rest) = khong_duoi.strip_prefix(r"\\?\") {
+fn to_device_path(p: &str) -> String {
+    let no_suffix = p.trim_end_matches('\\');
+    if let Some(rest) = no_suffix.strip_prefix(r"\\?\") {
         format!(r"\\.\{rest}")
     } else {
-        khong_duoi.to_string()
+        no_suffix.to_string()
     }
 }
 
-fn mo_volume(duong_dan: &str) -> Result<HANDLE, LockError> {
-    let w = wide(&sang_dang_device(duong_dan));
+fn mo_volume(path: &str) -> Result<HANDLE, LockError> {
+    let w = wide(&to_device_path(path));
     let h = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -157,14 +157,14 @@ fn mo_volume(duong_dan: &str) -> Result<HANDLE, LockError> {
     };
     if h == INVALID_HANDLE_VALUE || h.is_null() {
         return Err(LockError::MoThatBai {
-            duong_dan: duong_dan.to_string(),
-            ma_loi: unsafe { windows_sys::Win32::Foundation::GetLastError() },
+            path: path.to_string(),
+            ma_error: unsafe { windows_sys::Win32::Foundation::GetLastError() },
         });
     }
     Ok(h)
 }
 
-fn goi_ioctl(h: HANDLE, ma: u32, ten: &'static str, duong_dan: &str) -> Result<(), LockError> {
+fn goi_ioctl(h: HANDLE, ma: u32, name: &'static str, path: &str) -> Result<(), LockError> {
     let mut tra_ve: u32 = 0;
     let ok = unsafe {
         DeviceIoControl(
@@ -180,9 +180,9 @@ fn goi_ioctl(h: HANDLE, ma: u32, ten: &'static str, duong_dan: &str) -> Result<(
     };
     if ok == 0 {
         return Err(LockError::IoctlThatBai {
-            duong_dan: duong_dan.to_string(),
-            ioctl: ten,
-            ma_loi: unsafe { windows_sys::Win32::Foundation::GetLastError() },
+            path: path.to_string(),
+            ioctl: name,
+            ma_error: unsafe { windows_sys::Win32::Foundation::GetLastError() },
         });
     }
     Ok(())
@@ -195,10 +195,10 @@ fn goi_ioctl(h: HANDLE, ma: u32, ten: &'static str, duong_dan: &str) -> Result<(
 ///
 /// `vol` là đường dẫn volume, ví dụ `\\?\Volume{guid}\`. **Không** phải ký tự ổ
 /// (`E:\`) — dùng ký tự ổ là tự bám vào thứ ta đang muốn tránh.
-pub fn khoa_va_dismount(vol: &str) -> Result<VolumeDaKhoa, LockError> {
+pub fn lock_and_dismount(vol: &str) -> Result<VolumeDaKhoa, LockError> {
     let h = mo_volume(vol)?;
-    let khoa = goi_ioctl(h, FSCTL_LOCK_VOLUME, "FSCTL_LOCK_VOLUME", vol);
-    if let Err(e) = khoa {
+    let lock = goi_ioctl(h, FSCTL_LOCK_VOLUME, "FSCTL_LOCK_VOLUME", vol);
+    if let Err(e) = lock {
         unsafe {
             CloseHandle(h);
         }
@@ -212,7 +212,7 @@ pub fn khoa_va_dismount(vol: &str) -> Result<VolumeDaKhoa, LockError> {
     }
     Ok(VolumeDaKhoa {
         handle: h,
-        duong_dan: vol.to_string(),
+        path: vol.to_string(),
     })
 }
 
@@ -220,7 +220,7 @@ pub fn khoa_va_dismount(vol: &str) -> Result<VolumeDaKhoa, LockError> {
 ///
 /// Dùng `FindFirstVolumeW`/`FindNextVolumeW` + `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`
 /// để biết volume thuộc đĩa nào. **Không** dựa vào ký tự ổ.
-pub fn volume_tren_dia(so_dia: u32) -> Result<Vec<String>, LockError> {
+pub fn volumes_on_disk(so_disk: u32) -> Result<Vec<String>, LockError> {
     use windows_sys::Win32::Storage::FileSystem::{
         FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
     };
@@ -236,7 +236,7 @@ pub fn volume_tren_dia(so_dia: u32) -> Result<Vec<String>, LockError> {
     /// Đủ cho **8 extent** — đĩa có thể bị chia nhiều mảnh (USB 2GB lab có 3).
     ///
     /// ⚠️ Buffer quá nhỏ ⇒ `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` trả
-    /// `ERROR_MORE_DATA` và ta **bỏ qua hết volume** (đã mắc thật: "khoa 0
+    /// `ERROR_MORE_DATA` và ta **bỏ qua hết volume** (đã mắc thật: "lock 0
     /// volume" dù đĩa có 3 phân vùng).
     #[repr(C)]
     struct VolumeDiskExtents {
@@ -248,15 +248,15 @@ pub fn volume_tren_dia(so_dia: u32) -> Result<Vec<String>, LockError> {
 
     let mut ra = Vec::new();
     let mut buf = vec![0u16; 1024];
-    let tim = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
-    if tim == INVALID_HANDLE_VALUE || tim.is_null() {
+    let find = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
+    if find == INVALID_HANDLE_VALUE || find.is_null() {
         return Ok(ra);
     }
     loop {
         let het = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        let ten = String::from_utf16_lossy(&buf[..het]);
+        let name = String::from_utf16_lossy(&buf[..het]);
         // Xac dinh volume thuoc dia nao.
-        if let Ok(h) = mo_volume(&ten) {
+        if let Ok(h) = mo_volume(&name) {
             let mut out: VolumeDiskExtents = unsafe { core::mem::zeroed() };
             let mut tra_ve: u32 = 0;
             let ok = unsafe {
@@ -277,19 +277,19 @@ pub fn volume_tren_dia(so_dia: u32) -> Result<Vec<String>, LockError> {
             if ok != 0 && out.number_of_disk_extents >= 1 {
                 let thuoc = out.extents[..out.number_of_disk_extents as usize]
                     .iter()
-                    .any(|e| e.disk_number == so_dia);
+                    .any(|e| e.disk_number == so_disk);
                 if thuoc {
-                    ra.push(ten);
+                    ra.push(name);
                 }
             }
         }
-        let con = unsafe { FindNextVolumeW(tim, buf.as_mut_ptr(), buf.len() as u32) };
+        let con = unsafe { FindNextVolumeW(find, buf.as_mut_ptr(), buf.len() as u32) };
         if con == 0 {
             break;
         }
     }
     unsafe {
-        FindVolumeClose(tim);
+        FindVolumeClose(find);
     }
     Ok(ra)
 }
@@ -305,7 +305,7 @@ mod tests {
     /// "xanh" nhưng khẳng định sai lý do ⇒ đã sửa thành kiểm **phân rã**, không
     /// kiểm số học tôi tự nghĩ ra.
     #[test]
-    fn hang_so_ioctl_giai_ma_dung() {
+    fn hang_so_ioctl_giai_ma_build() {
         let ctl_code = |dt: u32, fn_: u32, method: u32, acc: u32| {
             (dt << 16) | (acc << 14) | (fn_ << 2) | method
         };
@@ -321,7 +321,7 @@ mod tests {
 
     /// Ba hằng phải **khác nhau** và cùng họ FILE_SYSTEM (bit 16..17 = 9).
     #[test]
-    fn ba_ioctl_cung_ho_va_khac_nhau() {
+    fn ba_ioctl_same_ho_va_differ_mutual() {
         let ds = [FSCTL_LOCK_VOLUME, FSCTL_UNLOCK_VOLUME, FSCTL_DISMOUNT_VOLUME];
         for a in 0..ds.len() {
             for b in (a + 1)..ds.len() {
@@ -338,10 +338,10 @@ mod tests {
     /// Không kiểm bằng cách gọi thật (cần Admin + volume có thật); kiểm ở tầng
     /// chuỗi để chặn nhầm lẫn ngay từ đầu.
     #[test]
-    fn duong_dan_volume_dung_dang() {
+    fn duong_dan_volume_build_form() {
         let tot = r"\\?\Volume{33ee7e0a-e987-11f1-9afe-9c67d614e9b0}\";
         assert!(tot.starts_with(r"\\?\Volume{"), "{tot}");
         let sai = "E:\\";
-        assert!(!sai.starts_with(r"\\?\Volume{"), "ky tu o KHONG duoc dung");
+        assert!(!sai.starts_with(r"\\?\Volume{"), "ky tu o KHONG duoc build");
     }
 }

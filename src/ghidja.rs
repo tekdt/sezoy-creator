@@ -84,11 +84,11 @@ pub enum GhiError {
     /// Đường dẫn không phải thiết bị (rỗng, hoặc là thư mục).
     KhongPhaiThietBi(String),
     /// Mở thiết bị thất bại (thiếu quyền, thiết bị bận...).
-    MoThatBai { duong_dan: String, ly_do: String },
+    MoThatBai { path: String, reason_do: String },
     /// Lỗi vào/ra khi ghi.
     Io(String),
     /// Nội dung vượt kích thước phân vùng.
-    QuaNho { can: u64, co: u64 },
+    QuaNho { need: u64, co: u64 },
     /// Dựng bảng GPT thất bại.
     Gpt(String),
     /// Dựng FAT hoặc ghi file thất bại.
@@ -99,12 +99,12 @@ impl core::fmt::Display for GhiError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             GhiError::KhongPhaiThietBi(d) => write!(f, "khong phai thiet bi: {d}"),
-            GhiError::MoThatBai { duong_dan, ly_do } => {
-                write!(f, "mo {duong_dan} that bai: {ly_do}")
+            GhiError::MoThatBai { path, reason_do } => {
+                write!(f, "mo {path} that bai: {reason_do}")
             }
             GhiError::Io(m) => write!(f, "loi vao/ra: {m}"),
-            GhiError::QuaNho { can, co } => {
-                write!(f, "noi dung {can} byte vuot phan vung {co} byte")
+            GhiError::QuaNho { need, co } => {
+                write!(f, "noi dung {need} byte vuot phan vung {co} byte")
             }
             GhiError::Gpt(m) => write!(f, "bang phan vung: {m}"),
             GhiError::Fat(m) => write!(f, "he thong file: {m}"),
@@ -146,9 +146,9 @@ impl<D: Read + Seek> Read for VungPhanVung<D> {
         }
         let n = buf.len().min(con as usize);
         self.dev.seek(SeekFrom::Start(self.offset + self.pos))?;
-        let doc = self.dev.read(&mut buf[..n])?;
-        self.pos += doc as u64;
-        Ok(doc)
+        let read = self.dev.read(&mut buf[..n])?;
+        self.pos += read as u64;
+        Ok(read)
     }
 }
 
@@ -163,9 +163,9 @@ impl<D: Write + Seek> Write for VungPhanVung<D> {
         }
         let n = buf.len().min(con as usize);
         self.dev.seek(SeekFrom::Start(self.offset + self.pos))?;
-        let ghi = self.dev.write(&buf[..n])?;
-        self.pos += ghi as u64;
-        Ok(ghi)
+        let write = self.dev.write(&buf[..n])?;
+        self.pos += write as u64;
+        Ok(write)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -196,13 +196,13 @@ impl<D: Seek> Seek for VungPhanVung<D> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KetQua {
     /// Byte đầu của phân vùng (đọc từ bảng GPT vừa ghi).
-    pub offset_phan_vung: u64,
+    pub offset_part_region: u64,
     /// Kích thước phân vùng.
-    pub phan_vung_bytes: u64,
+    pub part_region_bytes: u64,
     /// Số file đã ghi.
     pub so_file: usize,
     /// Tổng byte đã ghi.
-    pub tong_byte: u64,
+    pub total_byte: u64,
 }
 
 /// Chặn đường dẫn **không thể là thiết bị**.
@@ -211,7 +211,7 @@ pub struct KetQua {
 /// là `\\.\PhysicalDriveN`; danh sách trắng sẽ **chặn nhầm** nền kia. Chọn đúng
 /// thiết bị là việc của [`crate::device`]. Ở đây chỉ loại hai thứ **chắc chắn
 /// sai**: rỗng, và kết thúc bằng dấu phân cách (thư mục).
-fn kiem_duong_dan(p: &str) -> Result<(), GhiError> {
+fn check_path(p: &str) -> Result<(), GhiError> {
     if p.is_empty() {
         return Err(GhiError::KhongPhaiThietBi("duong dan rong".into()));
     }
@@ -236,19 +236,19 @@ fn kiem_duong_dan(p: &str) -> Result<(), GhiError> {
 /// Đường dẫn trong `files` dùng `/` làm phân cách (định dạng chuẩn nội bộ, xem
 /// [`crate::mkmedia`]). `firmware` UEFI tìm theo `\`, nhưng `fatfs` **nhận cả
 /// hai** và tự chuẩn hoá; đã đo thật (`OD-149`).
-pub fn ghi_phan_vung_va_noi_dung(
-    duong_dan: &str,
-    phan_vung_bytes: u64,
+pub fn write_part_region_va_chain_build(
+    path: &str,
+    part_region_bytes: u64,
     files: &[(String, Vec<u8>)],
     disk_guid: [u8; 16],
 ) -> Result<KetQua, GhiError> {
-    kiem_duong_dan(duong_dan)?;
+    check_path(path)?;
 
-    let tong: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
-    if tong > phan_vung_bytes {
+    let total: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
+    if total > part_region_bytes {
         return Err(GhiError::QuaNho {
-            can: tong,
-            co: phan_vung_bytes,
+            need: total,
+            co: part_region_bytes,
         });
     }
 
@@ -258,10 +258,10 @@ pub fn ghi_phan_vung_va_noi_dung(
     let mut f = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(Path::new(duong_dan))
+        .open(Path::new(path))
         .map_err(|e| GhiError::MoThatBai {
-            duong_dan: duong_dan.to_string(),
-            ly_do: e.to_string(),
+            path: path.to_string(),
+            reason_do: e.to_string(),
         })?;
 
     // --- 1. Bảng phân vùng GPT -------------------------------------------
@@ -272,16 +272,16 @@ pub fn ghi_phan_vung_va_noi_dung(
 
     // `find_first_place` tự căn theo `align` (mặc định 2048 sector = 1 MiB) —
     // đúng nơi cần cho phân vùng FAT, và khớp khối xoá flash.
-    let so_sector = phan_vung_bytes / SECTOR;
+    let sector_count = part_region_bytes / SECTOR;
     let bat = gpt
-        .find_first_place(so_sector)
+        .find_first_place(sector_count)
         .ok_or_else(|| GhiError::Gpt("khong tim duoc cho dat phan vung".into()))?;
 
     gpt[1] = gptman::GPTPartitionEntry {
         partition_type_guid: ESP_TYPE_GUID,
         unique_partition_guid: [0x22; 16],
         starting_lba: bat,
-        ending_lba: bat + so_sector - 1,
+        ending_lba: bat + sector_count - 1,
         attribute_bits: 0,
         partition_name: "SEZOY_BOOT".into(),
     };
@@ -295,19 +295,19 @@ pub fn ghi_phan_vung_va_noi_dung(
     let offset = bat * SECTOR;
 
     // --- 2. FAT16 + nội dung, ghi QUA OFFSET ------------------------------
-    let kq = ghi_fat16(&mut f, offset, phan_vung_bytes, files)?;
+    let kq = write_fat16(&mut f, offset, part_region_bytes, files)?;
     f.sync_all().map_err(|e| GhiError::Io(e.to_string()))?;
 
     Ok(KetQua {
-        offset_phan_vung: offset,
-        phan_vung_bytes,
+        offset_part_region: offset,
+        part_region_bytes,
         so_file: kq.0,
-        tong_byte: kq.1,
+        total_byte: kq.1,
     })
 }
 
 /// Định dạng FAT16 trong khoảng byte `[offset, offset+len)` rồi ghi `files`.
-fn ghi_fat16<D: Read + Write + Seek>(
+fn write_fat16<D: Read + Write + Seek>(
     dev: &mut D,
     offset: u64,
     len: u64,
@@ -336,16 +336,16 @@ fn ghi_fat16<D: Read + Write + Seek>(
 
     // ⚠️ Khối BẮT BUỘC: `root_dir()` trả `Dir<'b, T>` **mượn** `fs`, nên
     // `fs.unmount()` (nhận `self` theo giá trị) không gọi được khi còn ai mượn.
-    let (so, tong) = {
+    let (so, total) = {
         let goc = fs.root_dir();
         let mut so = 0usize;
-        let mut tong = 0u64;
-        for (duong, noi_dung) in files {
+        let mut total = 0u64;
+        for (duong, content) in files {
             // Thư mục cha tạo theo từng đoạn. `create_dir` lỗi khi đã tồn tại ⇒
             // chuyển sang `open_dir`, đúng cho cả hai ca.
-            let phan: Vec<&str> = duong.split('/').collect();
+            let part: Vec<&str> = duong.split('/').collect();
             let mut tm = goc.clone();
-            for d in &phan[..phan.len() - 1] {
+            for d in &part[..part.len() - 1] {
                 tm = match tm.create_dir(d) {
                     Ok(x) => x,
                     Err(_) => tm
@@ -354,16 +354,16 @@ fn ghi_fat16<D: Read + Write + Seek>(
                 };
             }
             let mut fh = tm
-                .create_file(phan[phan.len() - 1])
+                .create_file(part[part.len() - 1])
                 .map_err(|e| GhiError::Fat(format!("tao {duong}: {e}")))?;
-            fh.write_all(noi_dung)
+            fh.write_all(content)
                 .map_err(|e| GhiError::Fat(format!("ghi {duong}: {e}")))?;
             fh.flush()
                 .map_err(|e| GhiError::Fat(format!("flush {duong}: {e}")))?;
             so += 1;
-            tong += noi_dung.len() as u64;
+            total += content.len() as u64;
         }
-        (so, tong)
+        (so, total)
     };
     fs.unmount()
         .map_err(|e| GhiError::Fat(format!("unmount: {e}")))?;
@@ -373,9 +373,9 @@ fn ghi_fat16<D: Read + Write + Seek>(
     // Microsoft FAT32 v1.03). Sửa ở tầng byte sau khi thư viện ghi xong.
     let mut vung2 =
         VungPhanVung::new(&mut *dev, offset, len).map_err(|e| GhiError::Io(e.to_string()))?;
-    crate::fatfix::sua_muc_dot(&mut vung2).map_err(|e| GhiError::Fat(e))?;
-    crate::fatfix::ghi_fsinfo(&mut vung2).map_err(|e| GhiError::Fat(e))?;
-    Ok((so, tong))
+    crate::fatfix::fix_entry_dot(&mut vung2).map_err(|e| GhiError::Fat(e))?;
+    crate::fatfix::write_fsinfo(&mut vung2).map_err(|e| GhiError::Fat(e))?;
+    Ok((so, total))
 }
 
 /// Đọc lại phân vùng **qua offset** và đếm cây file — dùng để kiểm sau khi ghi
@@ -386,15 +386,15 @@ fn ghi_fat16<D: Read + Write + Seek>(
 /// được yêu cầu owner. Đọc qua `fatfs` + offset kiểm đúng cái đã ghi.
 ///
 /// Trả `(số file, tổng byte)`.
-pub fn doc_lai_dem(duong_dan: &str, phan_vung_bytes_start: u64) -> Result<(usize, u64), GhiError> {
-    let _ = phan_vung_bytes_start; // kích thước đọc từ chính bảng GPT
+pub fn read_back_count(path: &str, part_region_bytes_start: u64) -> Result<(usize, u64), GhiError> {
+    let _ = part_region_bytes_start; // kích thước đọc từ chính bảng GPT
     let mut f = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(Path::new(duong_dan))
+        .open(Path::new(path))
         .map_err(|e| GhiError::MoThatBai {
-            duong_dan: duong_dan.to_string(),
-            ly_do: e.to_string(),
+            path: path.to_string(),
+            reason_do: e.to_string(),
         })?;
 
     // Đọc bảng GPT để biết phân vùng nằm ở đâu — **không** hard-code LBA, vì
@@ -414,13 +414,13 @@ pub fn doc_lai_dem(duong_dan: &str, phan_vung_bytes_start: u64) -> Result<(usize
     )
     .map_err(|e| GhiError::Fat(format!("mo: {e}")))?;
 
-    let (so_file, tong) = {
+    let (so_file, total) = {
         let goc = fs2.root_dir();
-        dem_sau(&goc, 0)
+        count_after(&goc, 0)
     };
     fs2.unmount()
         .map_err(|e| GhiError::Fat(format!("unmount: {e}")))?;
-    Ok((so_file, tong))
+    Ok((so_file, total))
 }
 
 /// Đếm đệ quy số file + tổng byte.
@@ -429,30 +429,30 @@ pub fn doc_lai_dem(duong_dan: &str, phan_vung_bytes_start: u64) -> Result<(usize
 /// duyệt cây, vì entry `..` trỏ ngược lên cha. `Dir::iter()` của FatFS **có**
 /// bỏ qua `.`/`..`, nhưng vẫn phải chặn độ sâu để một ảnh hỏng không treo tiến
 /// trình.
-fn dem_sau<T: fatfs::ReadWriteSeek>(dir: &fatfs::Dir<T>, sau: u32) -> (usize, u64) {
+fn count_after<T: fatfs::ReadWriteSeek>(dir: &fatfs::Dir<T>, after: u32) -> (usize, u64) {
     let mut so = 0usize;
-    let mut tong = 0u64;
-    if sau > 16 {
-        return (so, tong);
+    let mut total = 0u64;
+    if after > 16 {
+        return (so, total);
     }
     for e in dir.iter() {
         let Ok(e) = e else { continue };
-        let ten = e.file_name();
-        if ten == "." || ten == ".." {
+        let name = e.file_name();
+        if name == "." || name == ".." {
             continue;
         }
         if e.is_dir() {
-            if let Ok(d) = dir.open_dir(&ten) {
-                let (s, t) = dem_sau(&d, sau + 1);
+            if let Ok(d) = dir.open_dir(&name) {
+                let (s, t) = count_after(&d, after + 1);
                 so += s;
-                tong += t;
+                total += t;
             }
         } else {
             so += 1;
-            tong += e.len();
+            total += e.len();
         }
     }
-    (so, tong)
+    (so, total)
 }
 
 #[cfg(test)]
@@ -464,21 +464,21 @@ mod tests {
     #[test]
     fn rejects_paths_that_are_not_devices() {
         assert!(matches!(
-            kiem_duong_dan(""),
+            check_path(""),
             Err(GhiError::KhongPhaiThietBi(_))
         ));
         assert!(matches!(
-            kiem_duong_dan("E:\\"),
+            check_path("E:\\"),
             Err(GhiError::KhongPhaiThietBi(_))
         ));
         assert!(matches!(
-            kiem_duong_dan("/mnt/usb/"),
+            check_path("/mnt/usb/"),
             Err(GhiError::KhongPhaiThietBi(_))
         ));
         // Duong dan thiet bi that: ca hai nen deu qua.
-        assert!(kiem_duong_dan(r"\\.\PhysicalDrive2").is_ok());
-        assert!(kiem_duong_dan("/dev/sdb").is_ok());
-        assert!(kiem_duong_dan("out/test.img").is_ok());
+        assert!(check_path(r"\\.\PhysicalDrive2").is_ok());
+        assert!(check_path("/dev/sdb").is_ok());
+        assert!(check_path("out/test.img").is_ok());
     }
 
     /// Nội dung vượt phân vùng ⇒ từ chối **trước khi** mở thiết bị.
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn refuses_before_touching_device_when_payload_too_big() {
         let files = vec![("a.bin".to_string(), vec![0u8; 4096])];
-        let e = ghi_phan_vung_va_noi_dung("/dev/khong-ton-tai", 1024, &files, [0u8; 16]);
+        let e = write_part_region_va_chain_build("/dev/khong-ton-tai", 1024, &files, [0u8; 16]);
         // Phai la QuaNho, KHONG phai MoThatBai ⇒ chứng minh nó chặn TRƯỚC khi mở.
         assert!(matches!(e, Err(GhiError::QuaNho { .. })), "{e:?}");
     }
@@ -503,8 +503,8 @@ mod tests {
         let mut v = VungPhanVung::new(&mut goc, 1024, 512).unwrap();
         // Ghi 600 byte vao cua so 512 byte: fatfs se doi 512, ta phai tu choi phan du.
         let du = vec![0xAAu8; 600];
-        let ghi = v.write(&du).unwrap();
-        assert_eq!(ghi, 512, "chi duoc ghi trong cua so");
+        let write = v.write(&du).unwrap();
+        assert_eq!(write, 512, "chi duoc ghi trong cua so");
         // Da het cho: ghi tiep phai loi, khong im lang bo qua.
         assert!(v.write(&[1u8]).is_err(), "ghi qua cuoi phai loi");
         // Doc cung vay.
@@ -522,10 +522,10 @@ mod tests {
         let mut v = VungPhanVung::new(&mut goc, 2048, 1024).unwrap();
         v.seek(SeekFrom::Start(100)).unwrap();
         v.write_all(b"X").unwrap();
-        let bao = goc.into_inner();
+        let report = goc.into_inner();
         // Byte phai roi vao 2048 + 100 = 2148, KHONG phai 100.
-        assert_eq!(bao[2148], b'X');
-        assert_eq!(bao[100], 0, "khong duoc cham vao offset 100");
+        assert_eq!(report[2148], b'X');
+        assert_eq!(report[100], 0, "khong duoc cham vao offset 100");
     }
 
     /// Bốn byte đầu của phân vùng, sau khi ghi, phải là boot sector FAT hợp lệ
@@ -534,11 +534,11 @@ mod tests {
     fn writes_a_valid_fat_boot_sector_at_the_right_offset() {
         let mut anh = tempfile_like(8 * 1024 * 1024);
         let files = vec![("EFI/BOOT/x.efi".to_string(), vec![0x5Au8; 300])];
-        let kq = ghi_phan_vung_va_noi_dung_cursor(&mut anh, 2 * 1024 * 1024, &files)
+        let kq = write_part_region_va_chain_build_cursor(&mut anh, 2 * 1024 * 1024, &files)
             .expect("phai ghi duoc");
         assert_eq!(kq.so_file, 1);
-        assert_eq!(kq.tong_byte, 300);
-        let o = kq.offset_phan_vung as usize;
+        assert_eq!(kq.total_byte, 300);
+        let o = kq.offset_part_region as usize;
         let b = anh.into_inner();
         assert_eq!(b[o + 510], 0x55);
         assert_eq!(b[o + 511], 0xAA);
@@ -548,14 +548,14 @@ mod tests {
     }
 
     /// Bản dùng `Cursor` của `ghi_phan_vung_va_noi_dung` để test không cần đĩa.
-    fn ghi_phan_vung_va_noi_dung_cursor(
+    fn write_part_region_va_chain_build_cursor(
         dev: &mut std::io::Cursor<Vec<u8>>,
-        phan_vung_bytes: u64,
+        part_region_bytes: u64,
         files: &[(String, Vec<u8>)],
     ) -> Result<KetQua, GhiError> {
         let mut gpt = gptman::GPT::new_from(&mut *dev, SECTOR, [0x11; 16])
             .map_err(|e| GhiError::Gpt(e.to_string()))?;
-        let so = phan_vung_bytes / SECTOR;
+        let so = part_region_bytes / SECTOR;
         let bat = gpt
             .find_first_place(so)
             .ok_or_else(|| GhiError::Gpt("het cho".into()))?;
@@ -570,12 +570,12 @@ mod tests {
         gpt.write_into(&mut *dev)
             .map_err(|e| GhiError::Gpt(e.to_string()))?;
         let offset = bat * SECTOR;
-        let (so_file, tong) = ghi_fat16(&mut *dev, offset, phan_vung_bytes, files)?;
+        let (so_file, total) = write_fat16(&mut *dev, offset, part_region_bytes, files)?;
         Ok(KetQua {
-            offset_phan_vung: offset,
-            phan_vung_bytes,
+            offset_part_region: offset,
+            part_region_bytes,
             so_file,
-            tong_byte: tong,
+            total_byte: total,
         })
     }
 

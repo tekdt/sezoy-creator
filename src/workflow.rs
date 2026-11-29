@@ -56,7 +56,7 @@ pub enum GiaiDoan {
 
 impl GiaiDoan {
     /// Nhãn hiển thị (tiếng Anh — log/GUI theo plan `OD`).
-    pub fn nhan(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             GiaiDoan::KiemTraThietBi => "Checking device",
             GiaiDoan::KhoaVolume => "Locking volumes",
@@ -76,7 +76,7 @@ impl GiaiDoan {
     ///
     /// Trọng số theo **thời gian thực tế đã đo**: ghi nội dung boot chiếm phần
     /// lớn nhất (19 MB), các bước còn lại nhanh.
-    pub fn phan_tram_bat_dau(&self) -> f32 {
+    pub fn part_tram_bat_start(&self) -> f32 {
         match self {
             GiaiDoan::KiemTraThietBi => 0.0,
             GiaiDoan::KhoaVolume => 1.0,
@@ -93,7 +93,7 @@ impl GiaiDoan {
     }
 
     /// Tỉ lệ **kết thúc** của giai đoạn này.
-    pub fn phan_tram_ket_thuc(&self) -> f32 {
+    pub fn part_tram_end_thuc(&self) -> f32 {
         match self {
             GiaiDoan::KiemTraThietBi => 1.0,
             GiaiDoan::KhoaVolume => 2.0,
@@ -113,9 +113,9 @@ impl GiaiDoan {
 /// Một sự kiện tiến độ. GUI vẽ từ đây.
 #[derive(Debug, Clone)]
 pub struct TienDo {
-    pub giai_doan: GiaiDoan,
+    pub phase: GiaiDoan,
     /// 0.0 ..= 100.0 — **tỉ lệ toàn luồng**, không phải tỉ lệ trong giai đoạn.
-    pub phan_tram: f32,
+    pub part_tram: f32,
     /// Tuỳ chọn: `(da_lam, tong)` theo BYTE trong giai đoạn hiện tại.
     pub byte: Option<(u64, u64)>,
     /// Thông điệp phụ (tên file đang ghi, lý do lỗi...).
@@ -125,9 +125,9 @@ pub struct TienDo {
 /// Tầng trên cài đặt để nhận tiến độ.
 pub trait TheoDoi {
     /// Được gọi mỗi khi tiến độ đổi. **Không** được chặn lâu (GUI sẽ đơ).
-    fn bao(&mut self, t: &TienDo);
+    fn report(&mut self, t: &TienDo);
     /// Tầng trên trả `true` để **huỷ** luồng. Mặc định: không huỷ.
-    fn bi_huy(&self) -> bool {
+    fn cancelled(&self) -> bool {
         false
     }
 }
@@ -136,7 +136,7 @@ pub trait TheoDoi {
 pub struct KhongTheoDoi;
 
 impl TheoDoi for KhongTheoDoi {
-    fn bao(&mut self, _t: &TienDo) {}
+    fn report(&mut self, _t: &TienDo) {}
 }
 
 /// Lỗi của luồng.
@@ -145,15 +145,15 @@ pub enum WorkflowError {
     /// Người dùng huỷ.
     BiHuy(GiaiDoan),
     /// Một giai đoạn thất bại.
-    GiaiDoanThatBai { giai_doan: GiaiDoan, ly_do: String },
+    GiaiDoanThatBai { phase: GiaiDoan, reason_do: String },
 }
 
 impl core::fmt::Display for WorkflowError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            WorkflowError::BiHuy(g) => write!(f, "da huy o buoc '{}'", g.nhan()),
-            WorkflowError::GiaiDoanThatBai { giai_doan, ly_do } => {
-                write!(f, "buoc '{}' that bai: {ly_do}", giai_doan.nhan())
+            WorkflowError::BiHuy(g) => write!(f, "da huy o buoc '{}'", g.label()),
+            WorkflowError::GiaiDoanThatBai { phase, reason_do } => {
+                write!(f, "buoc '{}' that bai: {reason_do}", phase.label())
             }
         }
     }
@@ -164,110 +164,110 @@ impl core::fmt::Display for WorkflowError {
 /// Tách khỏi phần ghi đĩa để **test được** toàn bộ logic tiến độ mà không cần
 /// thiết bị.
 pub struct Chay<'a> {
-    theo_doi: &'a mut dyn TheoDoi,
-    giai_doan: GiaiDoan,
-    bat_dau: Instant,
+    follow_rename: &'a mut dyn TheoDoi,
+    phase: GiaiDoan,
+    start: Instant,
 }
 
 impl<'a> Chay<'a> {
-    pub fn moi(theo_doi: &'a mut dyn TheoDoi) -> Self {
+    pub fn moi(follow_rename: &'a mut dyn TheoDoi) -> Self {
         Chay {
-            theo_doi,
-            giai_doan: GiaiDoan::KiemTraThietBi,
-            bat_dau: Instant::now(),
+            follow_rename,
+            phase: GiaiDoan::KiemTraThietBi,
+            start: Instant::now(),
         }
     }
 
     /// Bắt đầu một giai đoạn. Trả `Err` nếu người dùng đã huỷ.
-    pub fn vao(&mut self, g: GiaiDoan) -> Result<(), WorkflowError> {
-        if self.theo_doi.bi_huy() {
-            return Err(WorkflowError::BiHuy(self.giai_doan));
+    pub fn enter(&mut self, g: GiaiDoan) -> Result<(), WorkflowError> {
+        if self.follow_rename.cancelled() {
+            return Err(WorkflowError::BiHuy(self.phase));
         }
-        self.giai_doan = g;
+        self.phase = g;
         let t = TienDo {
-            giai_doan: g,
-            phan_tram: g.phan_tram_bat_dau(),
+            phase: g,
+            part_tram: g.part_tram_bat_start(),
             byte: None,
-            thong_diep: g.nhan().to_string(),
+            thong_diep: g.label().to_string(),
         };
-        self.theo_doi.bao(&t);
+        self.follow_rename.report(&t);
         Ok(())
     }
 
     /// Báo tiến độ **trong** giai đoạn hiện tại theo tỉ lệ 0.0..=1.0.
     ///
     /// Đây là hàm GUI cần để thanh chạy mượt: gọi sau mỗi file / mỗi MB.
-    pub fn tien_do_trong(&mut self, ti_le: f32) -> Result<(), WorkflowError> {
-        if self.theo_doi.bi_huy() {
-            return Err(WorkflowError::BiHuy(self.giai_doan));
+    pub fn progress_inside(&mut self, ti_le: f32) -> Result<(), WorkflowError> {
+        if self.follow_rename.cancelled() {
+            return Err(WorkflowError::BiHuy(self.phase));
         }
         let ti_le = ti_le.clamp(0.0, 1.0);
-        let a = self.giai_doan.phan_tram_bat_dau();
-        let b = self.giai_doan.phan_tram_ket_thuc();
+        let a = self.phase.part_tram_bat_start();
+        let b = self.phase.part_tram_end_thuc();
         let t = TienDo {
-            giai_doan: self.giai_doan,
-            phan_tram: a + (b - a) * ti_le,
+            phase: self.phase,
+            part_tram: a + (b - a) * ti_le,
             byte: None,
-            thong_diep: self.giai_doan.nhan().to_string(),
+            thong_diep: self.phase.label().to_string(),
         };
-        self.theo_doi.bao(&t);
+        self.follow_rename.report(&t);
         Ok(())
     }
 
     /// Báo tiến độ theo **byte** — dạng chính cho bước chép file.
-    pub fn tien_do_byte(&mut self, da: u64, tong: u64) -> Result<(), WorkflowError> {
-        if self.theo_doi.bi_huy() {
-            return Err(WorkflowError::BiHuy(self.giai_doan));
+    pub fn tien_do_byte(&mut self, da: u64, total: u64) -> Result<(), WorkflowError> {
+        if self.follow_rename.cancelled() {
+            return Err(WorkflowError::BiHuy(self.phase));
         }
-        let ti_le = if tong == 0 {
+        let ti_le = if total == 0 {
             1.0
         } else {
-            (da as f64 / tong as f64) as f32
+            (da as f64 / total as f64) as f32
         };
         let ti_le = ti_le.clamp(0.0, 1.0);
-        let a = self.giai_doan.phan_tram_bat_dau();
-        let b = self.giai_doan.phan_tram_ket_thuc();
+        let a = self.phase.part_tram_bat_start();
+        let b = self.phase.part_tram_end_thuc();
         let t = TienDo {
-            giai_doan: self.giai_doan,
-            phan_tram: a + (b - a) * ti_le,
-            byte: Some((da, tong)),
-            thong_diep: format!("{}: {da}/{tong} bytes", self.giai_doan.nhan()),
+            phase: self.phase,
+            part_tram: a + (b - a) * ti_le,
+            byte: Some((da, total)),
+            thong_diep: format!("{}: {da}/{total} bytes", self.phase.label()),
         };
-        self.theo_doi.bao(&t);
+        self.follow_rename.report(&t);
         Ok(())
     }
 
     /// Đánh dấu giai đoạn hiện tại xong (đẩy lên mốc kết thúc).
-    pub fn xong_giai_doan(&mut self) -> Result<(), WorkflowError> {
-        let b = self.giai_doan.phan_tram_ket_thuc();
+    pub fn finish_phase(&mut self) -> Result<(), WorkflowError> {
+        let b = self.phase.part_tram_end_thuc();
         let t = TienDo {
-            giai_doan: self.giai_doan,
-            phan_tram: b,
+            phase: self.phase,
+            part_tram: b,
             byte: None,
-            thong_diep: format!("{} done", self.giai_doan.nhan()),
+            thong_diep: format!("{} done", self.phase.label()),
         };
-        self.theo_doi.bao(&t);
+        self.follow_rename.report(&t);
         Ok(())
     }
 
     /// Giai đoạn hiện tại.
-    pub fn giai_doan(&self) -> GiaiDoan {
-        self.giai_doan
+    pub fn phase(&self) -> GiaiDoan {
+        self.phase
     }
 
     /// Thời gian đã trôi — GUI hiện ETA.
     pub fn da_troi(&self) -> std::time::Duration {
-        self.bat_dau.elapsed()
+        self.start.elapsed()
     }
 
     /// Bọc một thao tác: nếu lỗi thì gắn giai đoạn hiện tại vào.
-    pub fn thu<T, E: core::fmt::Display>(
+    pub fn attempt<T, E: core::fmt::Display>(
         &mut self,
         f: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, WorkflowError> {
         f().map_err(|e| WorkflowError::GiaiDoanThatBai {
-            giai_doan: self.giai_doan,
-            ly_do: e.to_string(),
+            phase: self.phase,
+            reason_do: e.to_string(),
         })
     }
 }
@@ -279,15 +279,15 @@ mod tests {
     #[derive(Default)]
     struct GhiLai {
         ds: Vec<TienDo>,
-        huy_sau: Option<usize>,
+        huy_after: Option<usize>,
     }
 
     impl TheoDoi for GhiLai {
-        fn bao(&mut self, t: &TienDo) {
+        fn report(&mut self, t: &TienDo) {
             self.ds.push(t.clone());
         }
-        fn bi_huy(&self) -> bool {
-            match self.huy_sau {
+        fn cancelled(&self) -> bool {
+            match self.huy_after {
                 Some(n) => self.ds.len() >= n,
                 None => false,
             }
@@ -299,7 +299,7 @@ mod tests {
     /// Thanh chạy mà giật lùi là lỗi thấy được. Test ghim điều đó qua **toàn
     /// bộ** các giai đoạn theo thứ tự thật.
     #[test]
-    fn tien_do_tang_don_dieu_qua_moi_giai_doan() {
+    fn tien_do_increase_don_condition_qua_moi_giai_doan() {
         let mut g = GhiLai::default();
         {
             let mut c = Chay::moi(&mut g);
@@ -316,29 +316,29 @@ mod tests {
                 GiaiDoan::GanKyTu,
                 GiaiDoan::HoanTat,
             ] {
-                c.vao(gd).unwrap();
-                c.tien_do_trong(0.5).unwrap();
-                c.xong_giai_doan().unwrap();
+                c.enter(gd).unwrap();
+                c.progress_inside(0.5).unwrap();
+                c.finish_phase().unwrap();
             }
         }
-        let mut truoc = -1.0f32;
+        let mut before = -1.0f32;
         for t in &g.ds {
             assert!(
-                t.phan_tram >= truoc,
+                t.part_tram >= before,
                 "tien do giam: {} -> {} o {:?}",
-                truoc,
-                t.phan_tram,
-                t.giai_doan
+                before,
+                t.part_tram,
+                t.phase
             );
-            assert!((0.0..=100.0).contains(&t.phan_tram), "{:?}", t.phan_tram);
-            truoc = t.phan_tram;
+            assert!((0.0..=100.0).contains(&t.part_tram), "{:?}", t.part_tram);
+            before = t.part_tram;
         }
     }
 
     /// Mốc bắt đầu/kết thúc của các giai đoạn phải **liền mạch**: kết thúc
     /// giai đoạn trước == bắt đầu giai đoạn sau. Lệch thì thanh chạy nhảy.
     #[test]
-    fn cac_moc_noi_lien_mach() {
+    fn cac_marker_chain_contiguous_chain() {
         let ds = [
             GiaiDoan::KiemTraThietBi,
             GiaiDoan::KhoaVolume,
@@ -353,65 +353,65 @@ mod tests {
         ];
         for w in ds.windows(2) {
             assert_eq!(
-                w[0].phan_tram_ket_thuc(),
-                w[1].phan_tram_bat_dau(),
+                w[0].part_tram_end_thuc(),
+                w[1].part_tram_bat_start(),
                 "{:?} -> {:?} bi ho",
                 w[0],
                 w[1]
             );
         }
-        assert_eq!(GiaiDoan::KiemTraThietBi.phan_tram_bat_dau(), 0.0);
-        assert_eq!(GiaiDoan::GanKyTu.phan_tram_ket_thuc(), 100.0);
+        assert_eq!(GiaiDoan::KiemTraThietBi.part_tram_bat_start(), 0.0);
+        assert_eq!(GiaiDoan::GanKyTu.part_tram_end_thuc(), 100.0);
     }
 
     /// Tiến độ **theo byte** chia đều trong giai đoạn, không nhảy bậc.
     #[test]
-    fn tien_do_byte_muot_trong_giai_doan() {
+    fn progress_bytes_smooth_inside_phase() {
         let mut g = GhiLai::default();
         {
             let mut c = Chay::moi(&mut g);
-            c.vao(GiaiDoan::GhiNoiDungBoot).unwrap();
+            c.enter(GiaiDoan::GhiNoiDungBoot).unwrap();
             for da in [0u64, 25, 50, 75, 100] {
                 c.tien_do_byte(da, 100).unwrap();
             }
         }
-        let a = GiaiDoan::GhiNoiDungBoot.phan_tram_bat_dau();
-        let b = GiaiDoan::GhiNoiDungBoot.phan_tram_ket_thuc();
+        let a = GiaiDoan::GhiNoiDungBoot.part_tram_bat_start();
+        let b = GiaiDoan::GhiNoiDungBoot.part_tram_end_thuc();
         // 5 moc + 1 moc 'vao' = 6
-        assert_eq!(g.ds.len(), 6, "{:?}", g.ds.iter().map(|t| t.phan_tram).collect::<Vec<_>>());
-        assert!((g.ds[1].phan_tram - a).abs() < 0.01);
-        assert!((g.ds[5].phan_tram - b).abs() < 0.01);
+        assert_eq!(g.ds.len(), 6, "{:?}", g.ds.iter().map(|t| t.part_tram).collect::<Vec<_>>());
+        assert!((g.ds[1].part_tram - a).abs() < 0.01);
+        assert!((g.ds[5].part_tram - b).abs() < 0.01);
         // Byte phai co trong su kien.
         assert_eq!(g.ds[3].byte, Some((50, 100)));
     }
 
     /// Huỷ phải dừng **ngay** giai đoạn kế tiếp, báo đúng giai đoạn đã dừng.
     #[test]
-    fn huy_dung_luong_va_bao_dung_giai_doan() {
+    fn huy_build_flow_va_report_build_giai_doan() {
         let mut g = GhiLai {
-            huy_sau: Some(2),
+            huy_after: Some(2),
             ..Default::default()
         };
         let mut c = Chay::moi(&mut g);
-        c.vao(GiaiDoan::KiemTraThietBi).unwrap();
-        c.vao(GiaiDoan::KhoaVolume).unwrap();
-        let e = c.vao(GiaiDoan::DonSach).unwrap_err();
+        c.enter(GiaiDoan::KiemTraThietBi).unwrap();
+        c.enter(GiaiDoan::KhoaVolume).unwrap();
+        let e = c.enter(GiaiDoan::DonSach).unwrap_err();
         assert!(matches!(e, WorkflowError::BiHuy(_)), "{e:?}");
     }
 
     /// Lỗi trong giai đoạn được gắn **đúng tên giai đoạn** — GUI hiện được.
     #[test]
-    fn loi_gan_dung_giai_doan() {
+    fn error_assign_build_giai_doan() {
         let mut g = GhiLai::default();
         let mut c = Chay::moi(&mut g);
-        c.vao(GiaiDoan::DinhDangData).unwrap();
+        c.enter(GiaiDoan::DinhDangData).unwrap();
         let e = c
-            .thu(|| -> Result<(), String> { Err("het cho".into()) })
+            .attempt(|| -> Result<(), String> { Err("het cho".into()) })
             .unwrap_err();
         match e {
-            WorkflowError::GiaiDoanThatBai { giai_doan, ly_do } => {
-                assert_eq!(giai_doan, GiaiDoan::DinhDangData);
-                assert!(ly_do.contains("het cho"));
+            WorkflowError::GiaiDoanThatBai { phase, reason_do } => {
+                assert_eq!(phase, GiaiDoan::DinhDangData);
+                assert!(reason_do.contains("het cho"));
             }
             other => panic!("{other:?}"),
         }
@@ -419,28 +419,28 @@ mod tests {
 
     /// Tỉ lệ ngoài `[0,1]` bị kẹp, không làm tiến độ vượt 100 hay âm.
     #[test]
-    fn ti_le_ngoai_dai_bi_kep() {
+    fn ti_le_outside_dai_bi_clamp() {
         let mut g = GhiLai::default();
         {
             let mut c = Chay::moi(&mut g);
-            c.vao(GiaiDoan::GhiNoiDungBoot).unwrap();
-            c.tien_do_trong(-5.0).unwrap();
-            c.tien_do_trong(99.0).unwrap();
+            c.enter(GiaiDoan::GhiNoiDungBoot).unwrap();
+            c.progress_inside(-5.0).unwrap();
+            c.progress_inside(99.0).unwrap();
         }
         for t in &g.ds {
-            assert!((0.0..=100.0).contains(&t.phan_tram), "{:?}", t.phan_tram);
+            assert!((0.0..=100.0).contains(&t.part_tram), "{:?}", t.part_tram);
         }
     }
 
     /// Nhãn hiển thị phải là **tiếng Anh** (plan: log/GUI tiếng Anh).
     #[test]
-    fn nhan_hien_thi_la_tieng_anh() {
+    fn label_show_thi_la_language_anh() {
         for gd in [
             GiaiDoan::KiemTraThietBi,
             GiaiDoan::DinhDangData,
             GiaiDoan::GanKyTu,
         ] {
-            let n = gd.nhan();
+            let n = gd.label();
             assert!(
                 n.is_ascii(),
                 "nhan '{}' phai la ASCII (tieng Anh)",
@@ -456,10 +456,10 @@ mod tests {
 /// tầng GUI gọi vô điều kiện mà không phải viết `#[cfg]` hai lần.
 ///
 /// Windows: chờ kernel tự gán tối đa [`CHO_TOI_DA`], chỉ gán khi quá hạn.
-pub fn bao_dam_ky_tu(volume: &str) -> String {
+pub fn report_dam_ky_tu(volume: &str) -> String {
     #[cfg(windows)]
     {
-        crate::drivemount::dam_bao_ky_tu(volume, crate::drivemount::CHO_TOI_DA).to_string()
+        crate::drivemount::ensure_drive_letter(volume, crate::drivemount::CHO_TOI_DA).to_string()
     }
     #[cfg(not(windows))]
     {

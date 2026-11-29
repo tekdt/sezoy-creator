@@ -105,11 +105,11 @@ pub const BOOT_IMG_CODE_BYTES: usize = 440;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyError {
     /// Thiếu `boot.img` hoặc `core.img`.
-    ThieuFile { duong_dan: String, ly_do: String },
+    ThieuFile { path: String, reason_do: String },
     /// `boot.img` không phải 512 byte.
     BootImgSaiKichThuoc(usize),
     /// `core.img` lớn hơn BIOS Boot Partition.
-    CoreQuaLon { can: u64, co: u64 },
+    CoreQuaLon { need: u64, co: u64 },
     /// Không tìm thấy phân vùng BIOS Boot trong bảng GPT.
     KhongCoPhanVungBios,
     /// Lỗi vào/ra.
@@ -121,14 +121,14 @@ pub enum LegacyError {
 impl core::fmt::Display for LegacyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            LegacyError::ThieuFile { duong_dan, ly_do } => {
-                write!(f, "thieu {duong_dan}: {ly_do}")
+            LegacyError::ThieuFile { path, reason_do } => {
+                write!(f, "thieu {path}: {reason_do}")
             }
             LegacyError::BootImgSaiKichThuoc(n) => {
                 write!(f, "boot.img phai 512 byte, duoc {n}")
             }
-            LegacyError::CoreQuaLon { can, co } => {
-                write!(f, "core.img {can} byte vuot phan vung {co} byte")
+            LegacyError::CoreQuaLon { need, co } => {
+                write!(f, "core.img {need} byte vuot phan vung {co} byte")
             }
             LegacyError::KhongCoPhanVungBios => {
                 write!(f, "khong co phan vung BIOS Boot (type 0xEF02) trong GPT")
@@ -244,16 +244,16 @@ pub fn patch_boot_img(
 ///
 /// `boot.img` đã nạp sector `lba_core`; blocklist mô tả các sector **còn lại**
 /// ⇒ `start = lba_core + 1`, `len = só_sector - 1`. `high` = 0, `seg` giữ nguyên.
-pub fn patch_blocklist(core: &mut [u8], lba_core: u64, so_sector: u64) -> Result<(), LegacyError> {
-    if so_sector < 2 {
+pub fn patch_blocklist(core: &mut [u8], lba_core: u64, sector_count: u64) -> Result<(), LegacyError> {
+    if sector_count < 2 {
         return Err(LegacyError::Io(format!(
-            "core.img chi {so_sector} sector — phai >= 2"
+            "core.img chi {sector_count} sector — phai >= 2"
         )));
     }
     if core.len() < BL_SEG + 2 {
         return Err(LegacyError::Io("core.img qua nho".into()));
     }
-    let con = (so_sector - 1) as u16;
+    let con = (sector_count - 1) as u16;
     core[BL_START..BL_START + 4]
         .copy_from_slice(&(((lba_core + 1) & 0xFFFF_FFFF) as u32).to_le_bytes());
     core[BL_HIGH..BL_HIGH + 4].copy_from_slice(&0u32.to_le_bytes());
@@ -278,7 +278,7 @@ pub struct KetQuaLegacy {
 /// Hàm này **không** tạo phân vùng — việc đó ở tầng GPT (`ghidja`). Nó chỉ ghi
 /// byte vào đúng chỗ. Tách như vậy để test được phần dễ sai (offset, blocklist)
 /// mà không cần đĩa.
-pub fn nhung_legacy<D: Read + Write + Seek>(
+pub fn but_legacy<D: Read + Write + Seek>(
     dev: &mut D,
     boot_img: &[u8],
 ) -> Result<KetQuaLegacy, LegacyError> {
@@ -304,12 +304,12 @@ pub fn nhung_legacy<D: Read + Write + Seek>(
     // Ta doc `len` GOC truoc khi patch.
     let len_goc = u16::from_le_bytes([core[BL_LEN], core[BL_LEN + 1]]) as u64;
     // So sector that = len_goc + 1 (sector dau + cac sector con lai).
-    let so_sector = len_goc + 1;
+    let sector_count = len_goc + 1;
 
-    patch_blocklist(&mut core[..(so_sector * 512) as usize], lba, so_sector)?;
+    patch_blocklist(&mut core[..(sector_count * 512) as usize], lba, sector_count)?;
     dev.seek(SeekFrom::Start(lba * 512))
         .map_err(|e| LegacyError::Io(e.to_string()))?;
-    dev.write_all(&core[..(so_sector * 512) as usize])
+    dev.write_all(&core[..(sector_count * 512) as usize])
         .map_err(|e| LegacyError::Io(e.to_string()))?;
 
     // --- Doc 72 byte MBR hien co (bang phan vung + 55AA) ---
@@ -328,15 +328,15 @@ pub fn nhung_legacy<D: Read + Write + Seek>(
 
     Ok(KetQuaLegacy {
         lba_bios: lba,
-        core_sector: so_sector,
-        blocklist_len: (so_sector - 1) as u16,
+        core_sector: sector_count,
+        blocklist_len: (sector_count - 1) as u16,
     })
 }
 
 /// Đọc `boot.img` và `core.img` từ đĩa và **kiểm bất biến** sau khi nhúng.
 ///
 /// Dùng sau [`nhung_legacy`] để chứng minh bằng byte, không tin lời gọi.
-pub fn kiem_sau_khi_nhung<D: Read + Seek>(dev: &mut D) -> Result<KiemLegacy, LegacyError> {
+pub fn check_after_khi_but<D: Read + Seek>(dev: &mut D) -> Result<KiemLegacy, LegacyError> {
     let mut s0 = [0u8; 512];
     dev.seek(SeekFrom::Start(0))
         .map_err(|e| LegacyError::Io(e.to_string()))?;
@@ -391,7 +391,7 @@ pub struct KiemLegacy {
 
 impl KiemLegacy {
     /// Mọi bất biến đúng?
-    pub fn dat(&self) -> bool {
+    pub fn set(&self) -> bool {
         self.sig_55aa
             && self.high == 0
             && self.boot_drive == BOOT_DRIVE_FIRMWARE
@@ -402,16 +402,16 @@ impl KiemLegacy {
 }
 
 /// Đọc `core.img` từ file (tiện cho caller).
-pub fn doc_file(p: &str) -> Result<Vec<u8>, LegacyError> {
+pub fn read_file(p: &str) -> Result<Vec<u8>, LegacyError> {
     fs::read(p).map_err(|e| LegacyError::ThieuFile {
-        duong_dan: p.to_string(),
-        ly_do: e.to_string(),
+        path: p.to_string(),
+        reason_do: e.to_string(),
     })
 }
 
 /// Ghi `core.img` vào sector đầu của phân vùng BIOS Boot (**trước** khi gọi
 /// [`nhung_legacy`], vì hàm đó đọc lại từ đĩa để patch).
-pub fn ghi_core_img<D: Write + Seek>(
+pub fn write_core_img<D: Write + Seek>(
     dev: &mut D,
     lba: u64,
     core: &[u8],
@@ -561,14 +561,14 @@ mod tests {
         let mut core = vec![0u8; 8 * 512];
         core[BL_LEN..BL_LEN + 2].copy_from_slice(&7u16.to_le_bytes());
         core[BL_SEG..BL_SEG + 2].copy_from_slice(&0x0820u16.to_le_bytes());
-        ghi_core_img(&mut anh, 2048, &core).expect("ghi core");
+        write_core_img(&mut anh, 2048, &core).expect("ghi core");
 
-        let kq = nhung_legacy(&mut anh, &boot_img_gia()).expect("nhung");
+        let kq = but_legacy(&mut anh, &boot_img_gia()).expect("nhung");
         assert_eq!(kq.lba_bios, 2048);
         assert_eq!(kq.core_sector, 8);
 
-        let k = kiem_sau_khi_nhung(&mut anh).expect("kiem");
-        assert!(k.dat(), "bat bien phai dat: {k:?}");
+        let k = check_after_khi_but(&mut anh).expect("kiem");
+        assert!(k.set(), "bat bien phai dat: {k:?}");
         assert_eq!(k.lba_core, 2048);
         assert_eq!(k.bl_start, 2049, "start = lba+1");
         assert_eq!(k.bl_len, 7);
@@ -593,13 +593,13 @@ mod tests {
             };
             gpt.write_into(&mut anh).expect("ghi GPT");
         }
-        let truoc = anh.clone().into_inner();
-        let e = nhung_legacy(&mut anh, &boot_img_gia());
+        let before = anh.clone().into_inner();
+        let e = but_legacy(&mut anh, &boot_img_gia());
         assert!(matches!(e, Err(LegacyError::KhongCoPhanVungBios)), "{e:?}");
         // Va KHONG duoc ghi gi.
         assert_eq!(
             anh.into_inner(),
-            truoc,
+            before,
             "khong duoc ghi khi thieu phan vung"
         );
     }

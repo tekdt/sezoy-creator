@@ -125,8 +125,8 @@ fn run() -> Result<(), String> {
         .iter()
         .map(|f| (f.path.trim_start_matches('/').to_string(), f.data.clone()))
         .collect();
-    let tong: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
-    println!("   {} file / {} byte", files.len(), tong);
+    let total: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
+    println!("   {} file / {} byte", files.len(), total);
 
     // Kiem co `BOOTX64.EFI` — firmware nap theo TEN NAY.
     let co_bootx64 = files.iter().any(|(n, _)| n == "EFI/BOOT/BOOTX64.EFI");
@@ -154,7 +154,7 @@ fn run() -> Result<(), String> {
         f.set_len(ANH_BYTES).map_err(|e| e.to_string())?;
     }
 
-    let kq = ghidja::ghi_phan_vung_va_noi_dung(
+    let kq = ghidja::write_part_region_va_chain_build(
         &out.to_string_lossy(),
         ghidja::PHAN_VUNG_BOOT_BYTES,
         &files,
@@ -164,19 +164,19 @@ fn run() -> Result<(), String> {
 
     println!(
         "   phan vung @ offset {} / {} byte",
-        kq.offset_phan_vung, kq.phan_vung_bytes
+        kq.offset_part_region, kq.part_region_bytes
     );
-    println!("   {} file / {} byte", kq.so_file, kq.tong_byte);
+    println!("   {} file / {} byte", kq.so_file, kq.total_byte);
     println!("   (KHONG goi `assign letter=`, KHONG mount)");
 
     // --- 3. Doc lai qua offset (khong mount) -------------------------------
     println!();
     println!("## 3. Doc lai QUA OFFSET");
-    let (so, t) = ghidja::doc_lai_dem(&out.to_string_lossy(), 0).map_err(|e| e.to_string())?;
+    let (so, t) = ghidja::read_back_count(&out.to_string_lossy(), 0).map_err(|e| e.to_string())?;
     println!("   doc lai: {so} file / {t} byte");
-    if so != files.len() || t != tong {
+    if so != files.len() || t != total {
         return Err(format!(
-            "doc lai KHONG khop: {so} file/{t} B, da ghi {} file/{tong} B",
+            "doc lai KHONG khop: {so} file/{t} B, da ghi {} file/{total} B",
             files.len()
         ));
     }

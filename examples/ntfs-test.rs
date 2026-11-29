@@ -34,7 +34,7 @@ fn run(ra: &str, mb: u64) -> Result<(), String> {
     // (tat dinh => cung dau vao cho cung byte).
     const FILETIME_2026: u64 = 133_700_000_000_000_000;
 
-    let bc = sezoy_creator::ntfs::dinh_dang(
+    let bc = sezoy_creator::ntfs::format(
         &mut f,
         0,
         bytes,

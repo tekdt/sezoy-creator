@@ -79,7 +79,7 @@ pub fn execute(
     script: &WriteScript,
     probe: &dyn Fn() -> Option<Device>,
     run: &dyn Fn(&[String]) -> Result<(), String>,
-    ghi: &dyn Fn(&str, u64) -> Result<(), String>,
+    write: &dyn Fn(&str, u64) -> Result<(), String>,
     dry_run: bool,
 ) -> Result<Report, ExecError> {
     let mut rep = Report {
@@ -105,12 +105,12 @@ pub fn execute(
             "mat trang thai thiet bi truoc buoc pha huy — dung".to_string(),
         ))?;
         writer::final_gate(script, &now).map_err(ExecError::Gate)?;
-        exec_action(a, script, run, ghi, dry_run, &mut rep)?;
+        exec_action(a, script, run, write, dry_run, &mut rep)?;
     }
 
     // --- 2. Bước `post` (boot entry) -----------------------------------
     for a in &script.post {
-        exec_action(a, script, run, ghi, dry_run, &mut rep)?;
+        exec_action(a, script, run, write, dry_run, &mut rep)?;
     }
 
     Ok(rep)
@@ -126,7 +126,7 @@ fn exec_action(
     a: &WriteAction,
     script: &WriteScript,
     run: &dyn Fn(&[String]) -> Result<(), String>,
-    ghi: &dyn Fn(&str, u64) -> Result<(), String>,
+    write: &dyn Fn(&str, u64) -> Result<(), String>,
     dry_run: bool,
     rep: &mut Report,
 ) -> Result<(), ExecError> {
@@ -139,7 +139,7 @@ fn exec_action(
             if dry_run {
                 return Ok(());
             }
-            ghi(&script.device_path, *partition_bytes).map_err(|reason| ExecError::WriteFailed {
+            write(&script.device_path, *partition_bytes).map_err(|reason| ExecError::WriteFailed {
                 device: script.device_path.clone(),
                 reason,
             })
@@ -260,7 +260,7 @@ mod tests {
     #[derive(Default)]
     struct Spy {
         cmds: RefCell<Vec<String>>,
-        ghi: RefCell<Vec<String>>,
+        write: RefCell<Vec<String>>,
     }
 
     fn run_spy(spy: &Spy) -> impl Fn(&[String]) -> Result<(), String> + '_ {
@@ -270,9 +270,9 @@ mod tests {
         }
     }
 
-    fn ghi_spy(spy: &Spy) -> impl Fn(&str, u64) -> Result<(), String> + '_ {
+    fn write_spy(spy: &Spy) -> impl Fn(&str, u64) -> Result<(), String> + '_ {
         move |dev: &str, bytes: u64| {
-            spy.ghi.borrow_mut().push(format!("{dev} :: {bytes}"));
+            spy.write.borrow_mut().push(format!("{dev} :: {bytes}"));
             Ok(())
         }
     }
@@ -285,10 +285,10 @@ mod tests {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let r = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), true).expect("phai xong");
+        let r = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), true).expect("phai xong");
         assert!(r.dry_run);
         assert!(spy.cmds.borrow().is_empty(), "dry run KHONG duoc chay lenh");
-        assert!(spy.ghi.borrow().is_empty(), "dry run KHONG duoc chep");
+        assert!(spy.write.borrow().is_empty(), "dry run KHONG duoc chep");
         assert!(!r.steps.is_empty(), "nhung phai mo ta du dinh lam gi");
     }
 
@@ -304,7 +304,7 @@ mod tests {
         let mut now = sysdisk();
         now.id = s.device_id.clone();
         let probe = move || Some(now.clone());
-        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Gate(_)), "{e:?}");
         assert!(
             spy.cmds.borrow().is_empty(),
@@ -320,7 +320,7 @@ mod tests {
         let mut now = usb();
         now.id = "USB-DIFFERENT".into();
         let probe = move || Some(now.clone());
-        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Gate(_)), "{e:?}");
         assert!(spy.cmds.borrow().is_empty());
     }
@@ -331,7 +331,7 @@ mod tests {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || None;
-        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Unsupported(_)), "{e:?}");
         assert!(spy.cmds.borrow().is_empty());
     }
@@ -351,7 +351,7 @@ mod tests {
             // Lan 1: USB (qua cong dau). Lan 2: dia he thong.
             Some(if *n <= 1 { usb() } else { fake.clone() })
         };
-        let e = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).unwrap_err();
+        let e = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), false).unwrap_err();
         assert!(matches!(e, ExecError::Gate(_)), "{e:?}");
         assert!(
             spy.cmds.borrow().is_empty(),
@@ -368,9 +368,9 @@ mod tests {
         let spy = Spy::default();
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let r = execute(&s, &probe, &run_spy(&spy), &ghi_spy(&spy), false).expect("phai xong");
+        let r = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), false).expect("phai xong");
         assert!(!r.dry_run);
-        assert_eq!(spy.ghi.borrow().len(), 1, "phai ghi dung 1 lan");
+        assert_eq!(spy.write.borrow().len(), 1, "phai ghi dung 1 lan");
         assert!(
             spy.cmds.borrow().is_empty(),
             "duong moi KHONG goi lenh ngoai: {:?}",

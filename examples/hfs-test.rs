@@ -26,7 +26,7 @@ fn run(ra: &str, mb: u64) -> Result<(), String> {
     f.set_len(bytes).map_err(|e| e.to_string())?;
     let mut f = f;
 
-    let bc = sezoy_creator::hfsplus::dinh_dang(&mut f, 0, bytes, "SEZOY_DATA", 0)
+    let bc = sezoy_creator::hfsplus::format(&mut f, 0, bytes, "SEZOY_DATA", 0)
         .map_err(|e| format!("hfs+: {e}"))?;
 
     println!("   block_size   : {}", bc.block_size);

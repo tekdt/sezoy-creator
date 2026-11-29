@@ -93,7 +93,7 @@ fn assert_readonly_script(script: &str) {
         checked += 1;
         if MUTATING_VERBS.contains(&verb) {
             eprintln!(
-                "TU CHOI CHAY: bai kiem chi-duoc-doc nhung goi cmdlet lam thay doi \
+                "TU CHOI CHAY: bai check only-duoc-read but goi cmdlet lam thay rename \
                  trang thai: `{tok}`"
             );
             std::process::exit(2);
@@ -104,12 +104,12 @@ fn assert_readonly_script(script: &str) {
     }
     if checked == 0 || !saw_get_disk {
         eprintln!(
-            "TU CHOI CHAY: khong thay `Get-Disk`/`Get-Partition` — khong xac nhan \
-             duoc day la bai doc bo cuc dia"
+            "TU CHOI CHAY: not thay `Get-Disk`/`Get-Partition` — not xac label \
+             duoc push la bai read bo cuc disk"
         );
         std::process::exit(2);
     }
-    eprintln!("[guard] {checked} cmdlet, khong co dong tu lam thay doi thiet bi");
+    eprintln!("[guard] {checked} cmdlet, not co dong tu lam thay rename device bi");
 }
 
 /// Đọc bố cục đĩa THẬT (chỉ đọc) qua PowerShell, trả JSON.
@@ -130,10 +130,10 @@ fn read_real_disks() -> Result<String, String> {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
-        .map_err(|e| format!("khong chay duoc powershell: {e}"))?;
+        .map_err(|e| format!("not chay duoc powershell: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "powershell loi: {}",
+            "powershell error: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }

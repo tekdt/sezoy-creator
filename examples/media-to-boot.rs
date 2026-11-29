@@ -104,7 +104,7 @@ fn walkdir(d: &Path) -> Vec<PathBuf> {
 
 fn main() {
     if !VHD.starts_with(r"D:\sezoy-lab\") {
-        die("VHD phai nam trong D:\\sezoy-lab\\");
+        die("VHD must five inside D:\\sezoy-lab\\");
     }
     for (p, what) in [(ESP, "cay ESP GRUB2"), (ISO, "iPXE .iso")] {
         if !Path::new(p).exists() {
@@ -113,12 +113,12 @@ fn main() {
     }
     let _ = std::fs::create_dir_all(LAB);
 
-    println!("# OD-131 — KHÉP VÒNG: media cua creator -> ghi len VHD -> BOOT THAT");
+    println!("# OD-131 — KHÉP VÒNG: media of creator -> write len VHD -> BOOT THAT");
     println!();
 
     // ---- 1. Noi dung media (CUNG ham ma duong dong goi dung) ---------------
     let t = Target::new(TargetArch::X86_64, Firmware::Uefi, SecureBoot::On);
-    let iso_bytes = std::fs::read(ISO).expect("doc iso");
+    let iso_bytes = std::fs::read(ISO).expect("read iso");
     let mut spec = MediaSpec::new(t, vec![("/ipxe-x86_64-sb.iso".to_string(), iso_bytes)]);
     spec.strict_hash = false; // asset GRUB2 chua ghim hash (no da ghi)
 
@@ -291,22 +291,22 @@ fn main() {
     };
     // Ham GHI THAT (OD-147): dung `ghidja` — thuan Rust, KHONG ky tu o dia.
     // Noi dung lay tu `l.files` (media da lap), giu nguyen byte.
-    let noi_dung: Vec<(String, Vec<u8>)> = l
+    let content: Vec<(String, Vec<u8>)> = l
         .files
         .iter()
         .map(|f| (f.path.trim_start_matches('/').to_string(), f.data.clone()))
         .collect();
-    let ghi = move |duong_dan: &str, phan_vung_bytes: u64| -> Result<(), String> {
-        sezoy_creator::ghidja::ghi_phan_vung_va_noi_dung(
-            duong_dan,
-            phan_vung_bytes,
-            &noi_dung,
+    let write = move |path: &str, part_region_bytes: u64| -> Result<(), String> {
+        sezoy_creator::ghidja::write_part_region_va_chain_build(
+            path,
+            part_region_bytes,
+            &content,
             sezoy_creator::ghidja::DISK_GUID_MAC_DINH,
         )
         .map(|kq| {
             println!(
                 "   ghi xong: {} file / {} B @ offset {}",
-                kq.so_file, kq.tong_byte, kq.offset_phan_vung
+                kq.so_file, kq.total_byte, kq.offset_part_region
             );
         })
         .map_err(|e| e.to_string())
@@ -317,7 +317,7 @@ fn main() {
         "## CHAY THAT ({} buoc)",
         script.pre.len() + script.post.len()
     );
-    match executor::execute(&script, &probe, &run, &ghi, false) {
+    match executor::execute(&script, &probe, &run, &write, false) {
         Ok(r) => {
             for s in &r.steps {
                 println!("* {s}");
@@ -336,9 +336,9 @@ fn main() {
     // ma ta vua ghi, va cung la cach chung minh "khong can ky tu o dia".
     println!();
     println!("## KIEM: doc lai noi dung QUA OFFSET (khong mount)");
-    let missing = match sezoy_creator::ghidja::doc_lai_dem(&format!(r"\\.\PhysicalDrive{dn}"), 0) {
-        Ok((so, tong)) => {
-            println!("   doc lai: {so} file / {tong} B");
+    let missing = match sezoy_creator::ghidja::read_back_count(&format!(r"\\.\PhysicalDrive{dn}"), 0) {
+        Ok((so, total)) => {
+            println!("   doc lai: {so} file / {total} B");
             0
         }
         Err(e) => {

@@ -87,13 +87,13 @@ impl<D: Read + Write + Seek> ThietBiDem<D> {
     }
 
     /// Nạp sector chứa `pos` vào bộ đệm (đọc từ thiết bị nếu chưa có).
-    fn nap_sector(&mut self) -> io::Result<()> {
+    fn load_sector(&mut self) -> io::Result<()> {
         let ssb = self.ss_bytes();
         let lba = self.pos / ssb;
         if self.buf_hop_le && self.buf_lba == lba {
             return Ok(());
         }
-        self.day_sector()?;
+        self.push_sector()?;
         self.dev.seek(SeekFrom::Start(lba * ssb))?;
         let mut tmp = vec![0u8; ssb as usize];
         let mut da = 0usize;
@@ -113,22 +113,22 @@ impl<D: Read + Write + Seek> ThietBiDem<D> {
     }
 
     /// Đẩy sector bẩn xuống — **một lần ghi đúng `sector` byte**.
-    fn day_sector(&mut self) -> io::Result<()> {
+    fn push_sector(&mut self) -> io::Result<()> {
         if !self.buf_ban || !self.buf_hop_le {
             return Ok(());
         }
         let ssb = self.ss_bytes();
         self.dev.seek(SeekFrom::Start(self.buf_lba * ssb))?;
-        let mut ghi = 0usize;
-        while ghi < self.buf.len() {
-            let n = self.dev.write(&self.buf[ghi..])?;
+        let mut write = 0usize;
+        while write < self.buf.len() {
+            let n = self.dev.write(&self.buf[write..])?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "thiet bi ghi 0 byte",
                 ));
             }
-            ghi += n;
+            write += n;
         }
         self.buf_ban = false;
         Ok(())
@@ -141,15 +141,15 @@ impl<D: Read + Write + Seek> Read for ThietBiDem<D> {
             return Ok(0);
         }
         let ssb = self.ss_bytes();
-        let can = ra.len().min((self.len - self.pos) as usize);
+        let need = ra.len().min((self.len - self.pos) as usize);
         let mut da = 0usize;
-        while da < can {
-            self.nap_sector()?;
-            let trong = (self.pos % ssb) as usize;
-            let lay = (ssb as usize - trong).min(can - da);
-            ra[da..da + lay].copy_from_slice(&self.buf[trong..trong + lay]);
-            da += lay;
-            self.pos += lay as u64;
+        while da < need {
+            self.load_sector()?;
+            let inside = (self.pos % ssb) as usize;
+            let get = (ssb as usize - inside).min(need - da);
+            ra[da..da + get].copy_from_slice(&self.buf[inside..inside + get]);
+            da += get;
+            self.pos += get as u64;
         }
         Ok(da)
     }
@@ -167,25 +167,25 @@ impl<D: Read + Write + Seek> Write for ThietBiDem<D> {
             ));
         }
         let ssb = self.ss_bytes();
-        let can = tu.len().min((self.len - self.pos) as usize);
+        let need = tu.len().min((self.len - self.pos) as usize);
         let mut da = 0usize;
-        while da < can {
-            self.nap_sector()?;
-            let trong = (self.pos % ssb) as usize;
-            let dat = (ssb as usize - trong).min(can - da);
-            self.buf[trong..trong + dat].copy_from_slice(&tu[da..da + dat]);
+        while da < need {
+            self.load_sector()?;
+            let inside = (self.pos % ssb) as usize;
+            let set = (ssb as usize - inside).min(need - da);
+            self.buf[inside..inside + set].copy_from_slice(&tu[da..da + set]);
             self.buf_ban = true;
-            da += dat;
-            self.pos += dat as u64;
+            da += set;
+            self.pos += set as u64;
             if self.pos.is_multiple_of(ssb) {
-                self.day_sector()?;
+                self.push_sector()?;
             }
         }
         Ok(da)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.day_sector()?;
+        self.push_sector()?;
         self.dev.flush()
     }
 }
@@ -206,7 +206,7 @@ impl<D: Read + Write + Seek> Seek for ThietBiDem<D> {
 }
 
 impl<D> ThietBiDem<D> {
-    pub fn vao_trong(self) -> D {
+    pub fn into_inside(self) -> D {
         self.dev
     }
 }
@@ -232,7 +232,7 @@ mod tests {
         t.write_all(b"Y").unwrap();
         t.flush().unwrap();
 
-        let b = t.vao_trong().into_inner();
+        let b = t.into_inside().into_inner();
         assert_eq!(&b[100..103], b"ABC");
         assert_eq!(b[511], b'X');
         assert_eq!(b[512], b'Y');
@@ -266,7 +266,7 @@ mod tests {
         struct GhiLai {
             inner: Cursor<Vec<u8>>,
             vi_tri: Vec<u64>,
-            do_dai: Vec<usize>,
+            length: Vec<usize>,
         }
         impl Read for GhiLai {
             fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -281,7 +281,7 @@ mod tests {
         impl Write for GhiLai {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
                 self.vi_tri.push(self.inner.position());
-                self.do_dai.push(b.len());
+                self.length.push(b.len());
                 self.inner.write(b)
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -292,7 +292,7 @@ mod tests {
         let g = GhiLai {
             inner: Cursor::new(vec![0u8; 8192]),
             vi_tri: Vec::new(),
-            do_dai: Vec::new(),
+            length: Vec::new(),
         };
         let mut t = ThietBiDem::new(g, 8192);
         // Ghi kieu fatfs: nhieu doan nho, lech nhau.
@@ -302,9 +302,9 @@ mod tests {
         }
         t.flush().unwrap();
 
-        let g = t.vao_trong();
+        let g = t.into_inside();
         assert!(!g.vi_tri.is_empty(), "phai co it nhat mot lan ghi xuong thiet bi");
-        for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.do_dai.iter()).enumerate() {
+        for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.length.iter()).enumerate() {
             assert!(vt.is_multiple_of(SECTOR_MAC_DINH), "lan ghi {i} tai {vt} KHONG can sector");
             assert_eq!(
                 dd as u64, SECTOR_MAC_DINH,
@@ -341,11 +341,11 @@ mod tests {
     /// Đây là lý do owner nêu: *"mỗi thiết bị có một kiểu sector khác nhau"*.
     /// Nếu lớp nệm vẫn gom 512, thiết bị 4Kn trả `ERROR_INVALID_PARAMETER`.
     #[test]
-    fn tren_thiet_bi_4kn_ghi_dung_4096_va_can_4096() {
+    fn on_device_bi_4kn_write_build_4096_va_need_4096() {
         struct GhiLai {
             inner: Cursor<Vec<u8>>,
             vi_tri: Vec<u64>,
-            do_dai: Vec<usize>,
+            length: Vec<usize>,
         }
         impl Read for GhiLai {
             fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -360,7 +360,7 @@ mod tests {
         impl Write for GhiLai {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
                 self.vi_tri.push(self.inner.position());
-                self.do_dai.push(b.len());
+                self.length.push(b.len());
                 self.inner.write(b)
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -371,7 +371,7 @@ mod tests {
         let g = GhiLai {
             inner: Cursor::new(vec![0u8; 64 * 1024]),
             vi_tri: Vec::new(),
-            do_dai: Vec::new(),
+            length: Vec::new(),
         };
         let mut t = ThietBiDem::moi(g, 64 * 1024, crate::sector::SectorSize::S4096);
         for (vi, n) in [(0u64, 3usize), (100, 90), (4000, 1000), (9000, 5000)] {
@@ -380,9 +380,9 @@ mod tests {
         }
         t.flush().unwrap();
 
-        let g = t.vao_trong();
+        let g = t.into_inside();
         assert!(!g.vi_tri.is_empty(), "phai co ghi xuong thiet bi");
-        for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.do_dai.iter()).enumerate() {
+        for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.length.iter()).enumerate() {
             assert!(vt.is_multiple_of(4096), "lan ghi {i} tai {vt} KHONG can 4096");
             assert_eq!(dd, 4096, "lan ghi {i} dai {dd} byte, phai dung 4096");
         }

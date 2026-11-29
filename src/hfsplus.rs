@@ -98,7 +98,7 @@ pub const K_BT_MAP_NODE: i8 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HfsError {
     /// Volume nhỏ hơn mức tối thiểu.
-    QuaNho { bytes: u64, can: u64 },
+    QuaNho { bytes: u64, need: u64 },
     /// Hình học không hợp lệ (kích thước không chia hết, quá nhiều block...).
     HinhHoc(String),
     /// Lỗi vào/ra.
@@ -108,8 +108,8 @@ pub enum HfsError {
 impl core::fmt::Display for HfsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            HfsError::QuaNho { bytes, can } => {
-                write!(f, "volume {bytes} byte qua nho (can >= {can})")
+            HfsError::QuaNho { bytes, need } => {
+                write!(f, "volume {bytes} byte qua nho (can >= {need})")
             }
             HfsError::HinhHoc(s) => write!(f, "hinh hoc HFS+ khong hop le: {s}"),
             HfsError::Io(s) => write!(f, "loi vao/ra: {s}"),
@@ -158,11 +158,11 @@ pub struct BoCuc {
 
 impl BoCuc {
     /// Block cuối cùng **đã dùng** bởi metadata (dùng để đánh dấu bitmap).
-    pub fn block_metadata_cuoi(&self) -> u32 {
+    pub fn block_metadata_end(&self) -> u32 {
         self.lcn_catalog + self.n_catalog - 1
     }
     /// Số block mà một file B-tree `n` node chiếm.
-    pub fn block_cua_btree(&self, n_node: u32) -> u32 {
+    pub fn block_of_btree(&self, n_node: u32) -> u32 {
         (n_node * self.node_size) / self.block_size
     }
 }
@@ -175,13 +175,13 @@ impl BoCuc {
 ///
 /// Số node mỗi B-tree: đủ để cây hoạt động và để `fsck` chấp nhận, nhưng không
 /// phí như `mkfs` (nó cấp 400 node ≈ 1.6 MB cho mỗi cây).
-pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, HfsError> {
+pub fn tinh_remove_cuc(bytes: u64) -> Result<BoCuc, HfsError> {
     const BLOCK: u32 = 4096;
     let total_blocks = (bytes / BLOCK as u64) as u32;
     if total_blocks < MIN_BLOCKS {
         return Err(HfsError::QuaNho {
             bytes,
-            can: MIN_BLOCKS as u64 * BLOCK as u64,
+            need: MIN_BLOCKS as u64 * BLOCK as u64,
         });
     }
     let node_size = BLOCK;
@@ -215,10 +215,10 @@ pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, HfsError> {
     };
 
     // Phải chừa chỗ cho vùng dữ liệu + block cuối (alternate volume header).
-    if bc.block_metadata_cuoi() + 1 >= total_blocks {
+    if bc.block_metadata_end() + 1 >= total_blocks {
         return Err(HfsError::QuaNho {
             bytes,
-            can: (bc.block_metadata_cuoi() as u64 + 2) * BLOCK as u64,
+            need: (bc.block_metadata_end() as u64 + 2) * BLOCK as u64,
         });
     }
     Ok(bc)
@@ -230,7 +230,7 @@ pub fn tinh_bo_cuc(bytes: u64) -> Result<BoCuc, HfsError> {
 /// 0x00 u64 logicalSize   0x08 u32 clumpSize   0x0C u32 totalBlocks
 /// 0x10 8 × (u32 startBlock, u32 blockCount)
 /// ```
-pub fn dung_fork(logical_size: u64, clump: u32, total_blocks: u32, extent: (u32, u32)) -> [u8; 80] {
+pub fn build_fork(logical_size: u64, clump: u32, total_blocks: u32, extent: (u32, u32)) -> [u8; 80] {
     let mut d = [0u8; 80];
     be64(&mut d, 0x00, logical_size);
     be32(&mut d, 0x08, clump);
@@ -244,7 +244,7 @@ pub fn dung_fork(logical_size: u64, clump: u32, total_blocks: u32, extent: (u32,
 ///
 /// Thứ tự trường **bắt buộc** theo đặc tả; `allocationFile` ở `0x70`, mỗi fork
 /// cách nhau **80 byte**.
-pub fn dung_volume_header(bc: &BoCuc, nhan: &str, now: u32) -> Vec<u8> {
+pub fn build_volume_header(bc: &BoCuc, label: &str, now: u32) -> Vec<u8> {
     let mut v = vec![0u8; 512];
     let ngay = now.wrapping_add(HFS_EPOCH_OFFSET);
 
@@ -266,9 +266,9 @@ pub fn dung_volume_header(bc: &BoCuc, nhan: &str, now: u32) -> Vec<u8> {
     be32(&mut v, 0x2C, bc.total_blocks);
 
     // `freeBlocks` = so bit 0 trong bitmap = tong - (metadata + block cuoi).
-    let used = bc.block_metadata_cuoi() + 1; // block 0..=cuoi
-    let reserved_cuoi = 1; // block cuoi (alternate volume header)
-    be32(&mut v, 0x30, bc.total_blocks - used - reserved_cuoi);
+    let used = bc.block_metadata_end() + 1; // block 0..=cuoi
+    let reserved_end = 1; // block cuoi (alternate volume header)
+    be32(&mut v, 0x30, bc.total_blocks - used - reserved_end);
 
     be32(&mut v, 0x34, used); // nextAllocation
     be32(&mut v, 0x38, 65536); // rsrcClumpSize
@@ -277,38 +277,38 @@ pub fn dung_volume_header(bc: &BoCuc, nhan: &str, now: u32) -> Vec<u8> {
     be32(&mut v, 0x44, 0); // writeCount
     be64(&mut v, 0x48, 1); // encodingsBitmap: MacRoman
     // finderInfo[32] @0x50 — để 0 (không cần cho fsck).
-    let _ = nhan; // nhãn nằm trong catalog (thread record), không ở đây.
+    let _ = label; // nhãn nằm trong catalog (thread record), không ở đây.
 
     let bs = bc.block_size as u64;
-    let n_cat_blocks = bc.block_cua_btree(bc.n_catalog);
-    let n_attr_blocks = bc.block_cua_btree(bc.n_attributes);
-    let n_ext_blocks = bc.block_cua_btree(bc.n_extents);
+    let n_cat_blocks = bc.block_of_btree(bc.n_catalog);
+    let n_attr_blocks = bc.block_of_btree(bc.n_attributes);
+    let n_ext_blocks = bc.block_of_btree(bc.n_extents);
 
-    let alloc = dung_fork(
+    let alloc = build_fork(
         bc.n_alloc as u64 * bs,
         (bc.n_alloc as u64 * bs) as u32,
         bc.n_alloc,
         (bc.lcn_alloc, bc.n_alloc),
     );
-    let extents = dung_fork(
+    let extents = build_fork(
         n_ext_blocks as u64 * bs,
         (n_ext_blocks as u64 * bs) as u32,
         n_ext_blocks,
         (bc.lcn_extents, n_ext_blocks),
     );
-    let catalog = dung_fork(
+    let catalog = build_fork(
         n_cat_blocks as u64 * bs,
         (n_cat_blocks as u64 * bs) as u32,
         n_cat_blocks,
         (bc.lcn_catalog, n_cat_blocks),
     );
-    let attributes = dung_fork(
+    let attributes = build_fork(
         n_attr_blocks as u64 * bs,
         (n_attr_blocks as u64 * bs) as u32,
         n_attr_blocks,
         (bc.lcn_attributes, n_attr_blocks),
     );
-    let startup = dung_fork(0, 0, 0, (0, 0));
+    let startup = build_fork(0, 0, 0, (0, 0));
 
     v[0x70..0x70 + 80].copy_from_slice(&alloc);
     v[0xC0..0xC0 + 80].copy_from_slice(&extents);
@@ -322,24 +322,24 @@ pub fn dung_volume_header(bc: &BoCuc, nhan: &str, now: u32) -> Vec<u8> {
 ///
 /// Thứ tự bit **MSB-first** trong mỗi byte; bit 1 = **đã dùng** (TN1150
 /// §Allocation File).
-pub fn dung_allocation_file(bc: &BoCuc) -> Vec<u8> {
+pub fn build_allocation_file(bc: &BoCuc) -> Vec<u8> {
     let mut b = vec![0u8; bc.n_alloc as usize * bc.block_size as usize];
-    let mut danh_dau = |idx: u32| {
+    let mut danh_start = |idx: u32| {
         b[(idx / 8) as usize] |= 0x80 >> (idx % 8);
     };
-    for idx in 0..=bc.block_metadata_cuoi() {
-        danh_dau(idx);
+    for idx in 0..=bc.block_metadata_end() {
+        danh_start(idx);
     }
     // Block cuoi: du tru cho alternate volume header (TN1150 bat buoc danh dau
     // ke ca khi header phu khong roi vao do).
-    danh_dau(bc.total_blocks - 1);
+    danh_start(bc.total_blocks - 1);
     b
 }
 
 /// Ghi **descriptor 14 byte** + **`BTHeaderRec` 106 byte** vào node header.
 ///
 /// Trả về offset kết thúc của record 0 (để caller biết chỗ đặt record kế).
-fn dung_bt_header_rec(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
+fn build_bt_header_rec(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
     let mut h = vec![0u8; 106];
     be16(&mut h, 0x00, so.tree_depth);
     be32(&mut h, 0x02, so.root_node);
@@ -389,7 +389,7 @@ pub struct SoBTree {
 /// Node gồm 3 record: `BTHeaderRec` (106 B), bản ghi người dùng (128 B, để 0),
 /// và bản ghi bản đồ (bitmap node đã dùng). Bảng offset nằm ở **cuối node** và
 /// **đọc ngược** — xem hằng số trong `dung_node_offsets`.
-pub fn dung_header_node(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
+pub fn build_header_node(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
     let ns = bc.node_size as usize;
     let mut n = vec![0u8; ns];
 
@@ -402,7 +402,7 @@ pub fn dung_header_node(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
     be16(&mut n, 0x0C, 0); // reserved
 
     // Record 0: BTHeaderRec @14.
-    let hdr = dung_bt_header_rec(bc, so);
+    let hdr = build_bt_header_rec(bc, so);
     n[14..14 + 106].copy_from_slice(&hdr);
 
     // Record 1: ban ghi nguoi dung @120 (128 byte, de 0) — TN1150 cho phep.
@@ -410,22 +410,22 @@ pub fn dung_header_node(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
     let map_off = 248usize;
     let map_len = ns - 2 * 4 - map_off; // tru bang offset 4 u16
     let mut map = vec![0u8; map_len];
-    let mut dat = |idx: u32| {
+    let mut set = |idx: u32| {
         if (idx as usize) < map_len * 8 {
             map[(idx / 8) as usize] |= 0x80 >> (idx % 8);
         }
     };
     // Cac node da dung: 0..=root (hoac chi 0 neu cay rong).
-    let node_cuoi_dung = if so.root_node == 0 { 0 } else { so.root_node };
-    for idx in 0..=node_cuoi_dung {
-        dat(idx);
+    let node_end_build = if so.root_node == 0 { 0 } else { so.root_node };
+    for idx in 0..=node_end_build {
+        set(idx);
     }
     n[map_off..map_off + map_len].copy_from_slice(&map);
 
     // Bang offset @cuoi node: offs[0]=14, offs[1]=120, offs[2]=248,
     // offs[3]=248+map_len (vung trong).
     let offs = [14u16, 120, 248, (map_off + map_len) as u16];
-    ghi_node_offsets(&mut n, &offs);
+    write_node_offsets(&mut n, &offs);
     n
 }
 
@@ -434,7 +434,7 @@ pub fn dung_header_node(bc: &BoCuc, so: &SoBTree) -> Vec<u8> {
 /// ⚠️ Đây là chỗ dễ sai nhất: bảng nằm ở **cuối** node và `offs[i]` được ghi tại
 /// vị trí `nodeSize - 2*(i+1)`, nên `offs[0]` ở **sát cuối nhất**. Đọc lại bằng
 /// `offs[i] = be16(node, nodeSize - 2*(i+1))`.
-pub fn ghi_node_offsets(n: &mut [u8], offs: &[u16]) {
+pub fn write_node_offsets(n: &mut [u8], offs: &[u16]) {
     let ns = n.len();
     for (i, o) in offs.iter().enumerate() {
         be16(n, ns - 2 * (i + 1), *o);
@@ -449,8 +449,8 @@ pub fn ghi_node_offsets(n: &mut [u8], offs: &[u16]) {
 /// 0x06 u16 nodeName.length
 /// 0x08 ...  nodeName.unicode[length]  (UTF-16 BIG-endian)
 /// ```
-pub fn dung_catalog_key(parent_id: u32, ten: &str) -> Vec<u8> {
-    let u: Vec<u16> = ten.encode_utf16().collect();
+pub fn build_catalog_key(parent_id: u32, name: &str) -> Vec<u8> {
+    let u: Vec<u16> = name.encode_utf16().collect();
     let mut k = vec![0u8; 8 + u.len() * 2];
     be16(&mut k, 0x00, (6 + u.len() * 2) as u16);
     be32(&mut k, 0x02, parent_id);
@@ -462,7 +462,7 @@ pub fn dung_catalog_key(parent_id: u32, ten: &str) -> Vec<u8> {
 }
 
 /// Dựng **bản ghi thư mục** (`HFSPlusCatalogFolder`, 88 byte).
-pub fn dung_folder_record(folder_id: u32, ngay: u32, mode: u16) -> Vec<u8> {
+pub fn build_folder_record(folder_id: u32, ngay: u32, mode: u16) -> Vec<u8> {
     let mut r = vec![0u8; 88];
     be16(&mut r, 0x00, rec::FOLDER);
     be16(&mut r, 0x02, 0); // flags
@@ -488,8 +488,8 @@ pub fn dung_folder_record(folder_id: u32, ngay: u32, mode: u16) -> Vec<u8> {
 ///
 /// Luồng là thứ cho phép tìm bản ghi theo **tên**: khoá của luồng dùng
 /// `parentID = CNID của chính nó` và tên rỗng; bản ghi trỏ ngược lên cha thật.
-pub fn dung_thread_record(loai: u16, parent_id: u32, ten: &str) -> Vec<u8> {
-    let u: Vec<u16> = ten.encode_utf16().collect();
+pub fn build_thread_record(loai: u16, parent_id: u32, name: &str) -> Vec<u8> {
+    let u: Vec<u16> = name.encode_utf16().collect();
     let mut r = vec![0u8; 10 + u.len() * 2];
     be16(&mut r, 0x00, loai);
     be16(&mut r, 0x02, 0); // reserved
@@ -504,9 +504,9 @@ pub fn dung_thread_record(loai: u16, parent_id: u32, ten: &str) -> Vec<u8> {
 /// Dựng một **node lá** chứa các cặp `(khoá, bản ghi)`.
 ///
 /// Trả `None` nếu tổng vượt node — **từ chối** thay vì cắt cụt.
-pub fn dung_leaf_node(
+pub fn build_leaf_node(
     bc: &BoCuc,
-    cap: &[(Vec<u8>, Vec<u8>)],
+    alloc: &[(Vec<u8>, Vec<u8>)],
     flink: u32,
     blink: u32,
     height: u8,
@@ -518,12 +518,12 @@ pub fn dung_leaf_node(
     be32(&mut n, 0x04, blink);
     n[0x08] = K_BT_LEAF_NODE as u8;
     n[0x09] = height;
-    be16(&mut n, 0x0A, cap.len() as u16);
+    be16(&mut n, 0x0A, alloc.len() as u16);
     be16(&mut n, 0x0C, 0);
 
     let mut o = 14usize;
-    let mut offs: Vec<u16> = Vec::with_capacity(cap.len() + 1);
-    for (k, r) in cap {
+    let mut offs: Vec<u16> = Vec::with_capacity(alloc.len() + 1);
+    for (k, r) in alloc {
         offs.push(o as u16);
         n[o..o + k.len()].copy_from_slice(k);
         o += k.len();
@@ -534,7 +534,7 @@ pub fn dung_leaf_node(
     if o + offs.len() * 2 > ns {
         return None;
     }
-    ghi_node_offsets(&mut n, &offs);
+    write_node_offsets(&mut n, &offs);
     Some(n)
 }
 
@@ -545,19 +545,19 @@ pub fn dung_leaf_node(
 ///
 /// `catalog` chứa **thư mục gốc** (CNID 2) và **luồng** của nó (mang tên volume)
 /// — thiếu luồng thì `fsck` báo `missing thread record`.
-pub fn dinh_dang<D: Write + Seek>(
+pub fn format<D: Write + Seek>(
     f: &mut D,
     offset: u64,
     bytes: u64,
-    nhan: &str,
+    label: &str,
     now: u32,
 ) -> Result<BoCuc, HfsError> {
-    let bc = tinh_bo_cuc(bytes)?;
+    let bc = tinh_remove_cuc(bytes)?;
     let bs = bc.block_size as u64;
     let ns = bc.node_size as u64;
     let ngay = now.wrapping_add(HFS_EPOCH_OFFSET);
 
-    let ghi = |f: &mut D, vi: u64, d: &[u8]| -> Result<(), HfsError> {
+    let write = |f: &mut D, vi: u64, d: &[u8]| -> Result<(), HfsError> {
         f.seek(SeekFrom::Start(offset + vi))
             .map_err(|e| HfsError::Io(e.to_string()))?;
         f.write_all(d).map_err(|e| HfsError::Io(e.to_string()))
@@ -565,13 +565,13 @@ pub fn dinh_dang<D: Write + Seek>(
 
     // ---------- 1. Xoa vung metadata (tranh rac tu lan ghi truoc) ----------
     {
-        let khong = vec![0u8; bc.block_size as usize];
-        for b in 0..=bc.block_metadata_cuoi() {
-            ghi(f, b as u64 * bs, &khong)?;
+        let not = vec![0u8; bc.block_size as usize];
+        for b in 0..=bc.block_metadata_end() {
+            write(f, b as u64 * bs, &not)?;
         }
         // Boot block (1024 byte dau) + vung alternate volume header.
-        ghi(f, 0, &vec![0u8; 1024])?;
-        ghi(f, bytes - 1024, &vec![0u8; 1024])?;
+        write(f, 0, &vec![0u8; 1024])?;
+        write(f, bytes - 1024, &vec![0u8; 1024])?;
     }
 
     // ---------- 2. Ba B-tree (extents / attributes trong, catalog co goc) ----
@@ -620,36 +620,36 @@ pub fn dinh_dang<D: Write + Seek>(
     }
     let _ = &mut bt_catalog;
 
-    let hdr_ext = dung_header_node(&bc, &bt_extents);
-    let hdr_attr = dung_header_node(&bc, &bt_attributes);
-    let hdr_cat = dung_header_node(&bc, &bt_catalog);
-    ghi(f, bc.lcn_extents as u64 * bs, &hdr_ext)?;
-    ghi(f, bc.lcn_attributes as u64 * bs, &hdr_attr)?;
-    ghi(f, bc.lcn_catalog as u64 * bs, &hdr_cat)?;
+    let hdr_ext = build_header_node(&bc, &bt_extents);
+    let hdr_attr = build_header_node(&bc, &bt_attributes);
+    let hdr_cat = build_header_node(&bc, &bt_catalog);
+    write(f, bc.lcn_extents as u64 * bs, &hdr_ext)?;
+    write(f, bc.lcn_attributes as u64 * bs, &hdr_attr)?;
+    write(f, bc.lcn_catalog as u64 * bs, &hdr_cat)?;
 
     // ---------- 3. Catalog leaf: thu muc goc + luong cua no ----------
-    let khoa_goc = dung_catalog_key(K_HFS_ROOT_PARENT_CNID, nhan);
-    let rec_goc = dung_folder_record(K_HFS_ROOT_FOLDER_CNID, ngay, 0o755 | 0o040000);
-    let khoa_luong = dung_catalog_key(K_HFS_ROOT_FOLDER_CNID, "");
-    let rec_luong = dung_thread_record(rec::FOLDER_THREAD, K_HFS_ROOT_PARENT_CNID, nhan);
-    let leaf = dung_leaf_node(
+    let lock_goc = build_catalog_key(K_HFS_ROOT_PARENT_CNID, label);
+    let rec_goc = build_folder_record(K_HFS_ROOT_FOLDER_CNID, ngay, 0o755 | 0o040000);
+    let lock_flow = build_catalog_key(K_HFS_ROOT_FOLDER_CNID, "");
+    let rec_flow = build_thread_record(rec::FOLDER_THREAD, K_HFS_ROOT_PARENT_CNID, label);
+    let leaf = build_leaf_node(
         &bc,
-        &[(khoa_goc, rec_goc), (khoa_luong, rec_luong)],
+        &[(lock_goc, rec_goc), (lock_flow, rec_flow)],
         0,
         0,
         1,
     )
     .ok_or_else(|| HfsError::HinhHoc("catalog leaf khong du cho".into()))?;
-    ghi(f, bc.lcn_catalog as u64 * bs + ns, &leaf)?;
+    write(f, bc.lcn_catalog as u64 * bs + ns, &leaf)?;
 
     // ---------- 4. Allocation file (bitmap) ----------
-    let alloc = dung_allocation_file(&bc);
-    ghi(f, bc.lcn_alloc as u64 * bs, &alloc)?;
+    let alloc = build_allocation_file(&bc);
+    write(f, bc.lcn_alloc as u64 * bs, &alloc)?;
 
     // ---------- 5. Volume header + ban phu ----------
-    let vh = dung_volume_header(&bc, nhan, now);
-    ghi(f, 1024, &vh)?;
-    ghi(f, bytes - 1024, &vh)?;
+    let vh = build_volume_header(&bc, label, now);
+    write(f, 1024, &vh)?;
+    write(f, bytes - 1024, &vh)?;
 
     f.flush().map_err(|e| HfsError::Io(e.to_string()))?;
     Ok(bc)
@@ -660,8 +660,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bo_cuc_200mb_dung_hinh_hoc() {
-        let bc = tinh_bo_cuc(200 * 1024 * 1024).unwrap();
+    fn remove_cuc_200mb_build_geometry_geometry() {
+        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
         assert_eq!(bc.block_size, 4096);
         assert_eq!(bc.total_blocks, 51200);
         // Metadata khong duoc chong len nhau.
@@ -669,18 +669,18 @@ mod tests {
         assert!(bc.lcn_extents > bc.lcn_alloc);
         assert!(bc.lcn_attributes > bc.lcn_extents);
         assert!(bc.lcn_catalog > bc.lcn_attributes);
-        assert!(bc.block_metadata_cuoi() < bc.total_blocks - 1);
+        assert!(bc.block_metadata_end() < bc.total_blocks - 1);
     }
 
     #[test]
-    fn tu_choi_volume_qua_nho() {
-        assert!(tinh_bo_cuc(1024 * 1024).is_err());
+    fn tu_choi_volume_qua_small() {
+        assert!(tinh_remove_cuc(1024 * 1024).is_err());
     }
 
     #[test]
-    fn volume_header_dung_hang_so() {
-        let bc = tinh_bo_cuc(200 * 1024 * 1024).unwrap();
-        let v = dung_volume_header(&bc, "SEZOY_DATA", 0);
+    fn volume_header_build_hang_so() {
+        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let v = build_volume_header(&bc, "SEZOY_DATA", 0);
         assert_eq!(v.len(), 512);
         assert_eq!(&v[0..2], &[0x48, 0x2B]); // 'H+'
         assert_eq!(u16::from_be_bytes([v[2], v[3]]), HFS_PLUS_VERSION);
@@ -695,28 +695,28 @@ mod tests {
     /// `freeBlocks` phai khop **chinh xac** so bit 0 trong bitmap.
     #[test]
     fn free_blocks_khop_bitmap() {
-        let bc = tinh_bo_cuc(200 * 1024 * 1024).unwrap();
-        let v = dung_volume_header(&bc, "X", 0);
+        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let v = build_volume_header(&bc, "X", 0);
         let free = u32::from_be_bytes([v[0x30], v[0x31], v[0x32], v[0x33]]);
-        let bmp = dung_allocation_file(&bc);
-        let mut dem_0 = 0u32;
+        let bmp = build_allocation_file(&bc);
+        let mut count_0 = 0u32;
         for idx in 0..bc.total_blocks {
             if bmp[(idx / 8) as usize] & (0x80 >> (idx % 8)) == 0 {
-                dem_0 += 1;
+                count_0 += 1;
             }
         }
-        assert_eq!(free, dem_0);
+        assert_eq!(free, count_0);
     }
 
     /// Bitmap phai danh dau block 0 va block cuoi.
     #[test]
-    fn bitmap_danh_dau_block_0_va_cuoi() {
-        let bc = tinh_bo_cuc(200 * 1024 * 1024).unwrap();
-        let bmp = dung_allocation_file(&bc);
+    fn bitmap_danh_start_block_0_va_end() {
+        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
+        let bmp = build_allocation_file(&bc);
         assert_ne!(bmp[0] & 0x80, 0, "block 0 phai da dung");
-        let cuoi = bc.total_blocks - 1;
+        let end = bc.total_blocks - 1;
         assert_ne!(
-            bmp[(cuoi / 8) as usize] & (0x80 >> (cuoi % 8)),
+            bmp[(end / 8) as usize] & (0x80 >> (end % 8)),
             0,
             "block cuoi phai da dung"
         );
@@ -724,8 +724,8 @@ mod tests {
 
     /// Bang offset doc nguoc tu cuoi node — kiem bang cach doc lai.
     #[test]
-    fn bang_offset_doc_lai_dung() {
-        let bc = tinh_bo_cuc(200 * 1024 * 1024).unwrap();
+    fn table_offset_read_lai_build() {
+        let bc = tinh_remove_cuc(200 * 1024 * 1024).unwrap();
         let so = SoBTree {
             tree_depth: 0,
             root_node: 0,
@@ -739,18 +739,18 @@ mod tests {
             key_compare: 0,
             attributes: K_BT_BIG_KEYS_MASK,
         };
-        let n = dung_header_node(&bc, &so);
+        let n = build_header_node(&bc, &so);
         let ns = n.len();
-        let doc = |i: usize| u16::from_be_bytes([n[ns - 2 * (i + 1)], n[ns - 2 * (i + 1) + 1]]);
-        assert_eq!(doc(0), 14, "record 0 = BTHeaderRec @14");
-        assert_eq!(doc(1), 120);
-        assert_eq!(doc(2), 248);
-        assert!(doc(3) > 248 && doc(3) < ns as u16, "vung trong cuoi node");
+        let read = |i: usize| u16::from_be_bytes([n[ns - 2 * (i + 1)], n[ns - 2 * (i + 1) + 1]]);
+        assert_eq!(read(0), 14, "record 0 = BTHeaderRec @14");
+        assert_eq!(read(1), 120);
+        assert_eq!(read(2), 248);
+        assert!(read(3) > 248 && read(3) < ns as u16, "vung trong cuoi node");
     }
 
     #[test]
-    fn catalog_key_dung_do_dai() {
-        let k = dung_catalog_key(1, "SEZOY_DATA");
+    fn catalog_key_build_do_dai() {
+        let k = build_catalog_key(1, "SEZOY_DATA");
         // keyLength = 6 + 2*10 = 26
         assert_eq!(u16::from_be_bytes([k[0], k[1]]), 26);
         assert_eq!(&k[2..6], &[0, 0, 0, 1]); // parentID
@@ -759,15 +759,15 @@ mod tests {
     }
 
     #[test]
-    fn thread_record_rong_dung_do_dai() {
-        let t = dung_thread_record(rec::FOLDER_THREAD, 1, "");
+    fn thread_record_empty_build_do_dai() {
+        let t = build_thread_record(rec::FOLDER_THREAD, 1, "");
         assert_eq!(t.len(), 10);
         assert_eq!(u16::from_be_bytes([t[0], t[1]]), rec::FOLDER_THREAD);
     }
 
     #[test]
-    fn folder_record_dung_88_byte() {
-        let r = dung_folder_record(2, 12345, 0o40755);
+    fn folder_record_build_88_byte() {
+        let r = build_folder_record(2, 12345, 0o40755);
         assert_eq!(r.len(), 88);
         assert_eq!(u16::from_be_bytes([r[0], r[1]]), rec::FOLDER);
         assert_eq!(&r[8..12], &[0, 0, 0, 2]); // folderID

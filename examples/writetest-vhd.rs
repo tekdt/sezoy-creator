@@ -158,13 +158,13 @@ fn parse_disks(raw: &str) -> Vec<DiskInfo> {
 fn main() {
     // ---- 0. VHD phai nam trong thu muc lab ---------------------------------
     if !VHD_PATH.starts_with(r"D:\sezoy-lab\") {
-        die("VHD phai nam trong D:\\sezoy-lab\\ — khong ghi ra cho khac");
+        die("VHD must five inside D:\\sezoy-lab\\ — not write ra for_ differ");
     }
 
     let before = disks();
     println!("# OD-130 — CHAY THAT TANG THUC THI TREN VHD AO");
     println!();
-    println!("## Dia CO SAN truoc khi tao VHD (khong duoc dung toi)");
+    println!("## Dia CO SAN before khi create VHD (not duoc build toi)");
     for d in &before {
         println!(
             "* disk {} `{}` {} B system={} boot={} letters={:?}",
@@ -301,11 +301,11 @@ fn main() {
         }
     };
     // Ham GHI THAT (OD-147): thuan Rust qua `ghidja`, KHONG ky tu o dia.
-    let ghi = |duong_dan: &str, phan_vung_bytes: u64| -> Result<(), String> {
+    let write = |path: &str, part_region_bytes: u64| -> Result<(), String> {
         let nd = vec![(PAYLOAD_NAME.to_string(), PAYLOAD_BODY.as_bytes().to_vec())];
-        sezoy_creator::ghidja::ghi_phan_vung_va_noi_dung(
-            duong_dan,
-            phan_vung_bytes,
+        sezoy_creator::ghidja::write_part_region_va_chain_build(
+            path,
+            part_region_bytes,
             &nd,
             sezoy_creator::ghidja::DISK_GUID_MAC_DINH,
         )
@@ -314,7 +314,7 @@ fn main() {
     };
 
     // TRUOC HET: dry run de chung minh mac dinh khong ghi gi.
-    let dry = executor::execute(&script, &probe, &run, &ghi, true).expect("dry run phai xong");
+    let dry = executor::execute(&script, &probe, &run, &write, true).expect("dry run phai xong");
     println!();
     println!("## DRY RUN (khong ghi gi)");
     for s in &dry.steps {
@@ -324,7 +324,7 @@ fn main() {
     // Chay THAT.
     println!();
     println!("## CHAY THAT");
-    let rep: Report = match executor::execute(&script, &probe, &run, &ghi, false) {
+    let rep: Report = match executor::execute(&script, &probe, &run, &write, false) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("  loi: {e}");
