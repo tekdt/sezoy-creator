@@ -622,6 +622,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem}
 label{display:block;margin:.6rem 0 .2rem}input{width:100%;padding:.4rem}
 button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:1rem;overflow:auto}
+#qbar{width:100%;height:.6rem}
 #err{color:#b00}#state{font-weight:700}.lang{float:right}</style></head>
 <body>
 <div class="lang"><label for="lang" data-i18n="lang_label">Language</label>
@@ -629,7 +630,7 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 <h1 data-i18n="app_title">SEZOY Bootstrap Creator</h1>
 <p><span data-i18n="status">Status</span>: <span id="state">...</span> <span id="code"></span></p>
 <p id="link"></p>
-<p id="quota"></p>
+<p id="quota"><span id="qtext"></span><progress id="qbar" max="1" value="0"></progress></p>
 <h2 data-i18n="devices_title">Target device</h2>
 <label for="target" data-i18n="select_device">Select device</label>
 <select id="target"></select>
@@ -653,7 +654,7 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 /*__I18N__*/
 const H={'X-SEZOY-Request':'1'};
 const out=document.getElementById('out'),er=document.getElementById('err');
-const stateEl=document.getElementById('state'),codeEl=document.getElementById('code'),quotaEl=document.getElementById('quota');
+const stateEl=document.getElementById('state'),codeEl=document.getElementById('code'),quotaEl=document.getElementById('qtext'),qbar=document.getElementById('qbar');
 let timer=null,lastS=0,lastV={};
 function t(k){
   const lang=document.getElementById('lang').value||'en';
@@ -679,8 +680,9 @@ function show(s,v){
   else l.textContent='';
   if(v.config_path){out.textContent=t('config_path')+': '+v.config_path+
     (v.ready_marker?'\n'+t('ready_marker')+': '+v.ready_marker:'');}
-  if(v.quota){quotaEl.textContent=t('quota')+': '+v.quota.remaining+' / '+v.quota.limit;}
-  else quotaEl.textContent='';
+  if(v.quota){quotaEl.textContent=t('quota')+': '+v.quota.remaining+' / '+v.quota.limit;
+    qbar.max=v.quota.limit||1; qbar.value=v.quota.used; qbar.style.display='';}
+  else {quotaEl.textContent=''; qbar.style.display='none';}
   er.textContent=s>=400?(t('err_prefix')+' '+s+' '+(v.error||'')):'';
 }
 async function refresh(){const [s,v]=await j('GET','/api/status');show(s,v);return v;}
@@ -1104,6 +1106,20 @@ mod tests {
         assert!(h.contains("data-i18n=\"app_title\""), "thieu data-i18n");
         assert!(!h.contains(I18N_PLACEHOLDER), "placeholder chua duoc thay");
         assert!(h.contains("localStorage.getItem('sezoy-lang')"));
+    }
+
+    #[test]
+    fn index_html_has_quota_progress_bar() {
+        let h = index_html();
+        // `OD-014`: Creator có **số lượt còn lại + thanh tiến trình**, không
+        // chỉ text. `used/limit` do SaaS cấp, view chỉ hiển thị.
+        assert!(h.contains("id=\"qtext\""), "thieu so luot con lai");
+        assert!(
+            h.contains("<progress id=\"qbar\""),
+            "thieu thanh tien trinh"
+        );
+        assert!(h.contains("qbar.max=v.quota.limit"));
+        assert!(h.contains("qbar.value=v.quota.used"));
     }
 
     #[test]

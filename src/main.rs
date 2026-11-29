@@ -413,6 +413,11 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
         eprintln!("[auth] doi child_token that bai: {e}");
         return ExitCode::from(1);
     }
+    // `OD-014`: CLI hiển thị cùng số liệu quota với view HTTP (SaaS quyết định,
+    // creator chỉ hiển thị).
+    if let Some(q) = eng.quota() {
+        println!("han muc: {}/{} (con {})", q.used, q.limit, q.remaining);
+    }
     let cfg = match eng.client_config(&a.spec) {
         Ok(c) => c,
         Err(e) => {
