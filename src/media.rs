@@ -78,6 +78,18 @@ impl MediaSpec {
             auth: None,
         }
     }
+
+    /// Gắn tham số xác thực SaaS từ [`AuthEngine`](crate::auth::AuthEngine)
+    /// (`OD-014`): `None` khi chưa có `child_token`, ngược lại là
+    /// [`SaasAuth`](crate::ipxeauth::SaasAuth) chỉ mang `child_token_id`
+    /// **công khai** — phần secret không bao giờ lên media.
+    pub fn with_saas_auth<B: crate::auth::AuthBackend>(
+        mut self,
+        engine: &crate::auth::AuthEngine<B>,
+    ) -> Self {
+        self.auth = engine.saas_auth();
+        self
+    }
 }
 
 /// Lý do không lắp được media.

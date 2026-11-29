@@ -31,7 +31,8 @@
 //!    `Debug` để không ai vô tình dump cả phiên.
 
 use crate::saas::{
-    self, ClientConfig, DeviceAuthorization, PollOutcome, SaasError, Secret, Transport, WriteError,
+    self, ChildToken, ClientConfig, DeviceAuthorization, PollOutcome, Quota, SaasError, Secret,
+    Transport, WriteError,
 };
 use std::path::{Path, PathBuf};
 
@@ -51,13 +52,13 @@ pub trait AuthBackend {
         account: &str,
         password: &Secret,
     ) -> Result<Secret, SaasError>;
-    /// `POST /api/v1/child-token` — `parent_token` → `child_token`.
+    /// `POST /api/v1/child-token` — `parent_token` → `child_token` (+ `quota`).
     fn child_token(
         &mut self,
         base_url: &str,
         parent_token: &Secret,
         label: &str,
-    ) -> Result<Secret, SaasError>;
+    ) -> Result<ChildToken, SaasError>;
 }
 
 /// Backend production: chuyển thẳng sang `saas.rs` (transport + verify).
@@ -99,7 +100,7 @@ impl<T: Transport> AuthBackend for SaasBackend<T> {
         base_url: &str,
         parent_token: &Secret,
         label: &str,
-    ) -> Result<Secret, SaasError> {
+    ) -> Result<ChildToken, SaasError> {
         saas::issue_child_token(&mut self.transport, base_url, parent_token, label)
     }
 }
@@ -143,6 +144,11 @@ pub struct AuthEngine<B: AuthBackend> {
     base_url: String,
     client_label: String,
     state: AuthState,
+    /// `child_token_id` (phần CÔNG KHAI của `child_token`) — giữ lại kể cả sau
+    /// khi state chuyển `Configured` để luồng media vẫn dựng được URL pha 1.
+    child_token_id: Option<String>,
+    /// Hạn mức SaaS cấp kèm `/child-token` — chỉ để hiển thị (`OD-014`).
+    quota: Option<Quota>,
 }
 
 impl<B: AuthBackend> AuthEngine<B> {
@@ -165,6 +171,8 @@ impl<B: AuthBackend> AuthEngine<B> {
             base_url,
             client_label,
             state: AuthState::Idle,
+            child_token_id: None,
+            quota: None,
         })
     }
 
@@ -192,6 +200,23 @@ impl<B: AuthBackend> AuthEngine<B> {
             AuthState::HaveChildToken(t) => Some(t),
             _ => None,
         }
+    }
+
+    /// Hạn mức SaaS cấp kèm `/child-token` — **chỉ hiển thị** (`OD-014`).
+    ///
+    /// Giữ nguyên sau khi state chuyển `Configured` để GUI vẫn thấy số lượt
+    /// còn lại; `None` nếu SaaS không trả `quota`.
+    pub fn quota(&self) -> Option<Quota> {
+        self.quota
+    }
+
+    /// Tham số xác thực cho **luồng media** (`media::BuildSpec.auth`).
+    ///
+    /// `None` khi chưa có `child_token`. Chỉ `<child_token_id>` (công khai)
+    /// được đưa vào URL iPXE pha 1 — **không bao giờ** phần secret.
+    pub fn saas_auth(&self) -> Option<crate::ipxeauth::SaasAuth> {
+        let id = self.child_token_id.as_deref()?;
+        Some(crate::ipxeauth::SaasAuth::new(self.base_url.clone(), id))
     }
 
     /// Backend đang dùng (để test/kiểm tra lời gọi).
@@ -307,8 +332,11 @@ impl<B: AuthBackend> AuthEngine<B> {
             _ => return Err(SaasError::WrongState("chua co parent_token")),
         };
         let child = self.backend.child_token(&self.base_url, &parent, label)?;
-        self.state = AuthState::HaveChildToken(child.clone());
-        Ok(child)
+        // Chỉ giữ `<id>` công khai + quota; `<secret>` nằm trong state token.
+        self.child_token_id = child.public_id().map(str::to_string);
+        self.quota = child.quota;
+        self.state = AuthState::HaveChildToken(child.token.clone());
+        Ok(child.token)
     }
 
     /// Ghi `sezoy-client.json` (validate fail-closed như `saas.rs`) và đánh dấu
@@ -398,7 +426,7 @@ mod tests {
         authorize: Option<DeviceAuthorization>,
         polls: VecDeque<PollOutcome>,
         login: Option<Result<Secret, SaasError>>,
-        child: Option<Result<Secret, SaasError>>,
+        child: Option<Result<ChildToken, SaasError>>,
         calls: Vec<&'static str>,
         seen_login: Option<(String, String)>,
     }
@@ -453,7 +481,7 @@ mod tests {
             _base_url: &str,
             _parent_token: &Secret,
             _label: &str,
-        ) -> Result<Secret, SaasError> {
+        ) -> Result<ChildToken, SaasError> {
             self.calls.push("child");
             self.child
                 .clone()
@@ -474,6 +502,13 @@ mod tests {
 
     fn engine(f: Fake) -> AuthEngine<Fake> {
         AuthEngine::new(f, "https://tekdt.org", "may-ky-thuat-01").expect("base https hợp lệ")
+    }
+
+    fn child(tok: &str) -> ChildToken {
+        ChildToken {
+            token: Secret::new(tok),
+            quota: None,
+        }
     }
 
     #[test]
@@ -611,7 +646,7 @@ mod tests {
 
         let mut f = Fake::new();
         f.login = Some(Ok(Secret::new("ptid.ptsecret")));
-        f.child = Some(Ok(Secret::new("cid.csecret")));
+        f.child = Some(Ok(child("cid.csecret")));
         let mut e = engine(f);
 
         let parent = e
@@ -642,7 +677,83 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("cid.csecret"));
         assert!(text.contains("\"mode\": \"iscsi\""));
+        // `child_token_id` công khai sống qua `Configured` để luồng media
+        // (chạy sau khi ghi config) vẫn dựng được URL pha 1.
+        assert_eq!(e.saas_auth().expect("van co id").child_token_id, "cid");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn child_token_quota_and_media_auth_use_only_public_id() {
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        f.child = Some(Ok(ChildToken {
+            token: Secret::new("cid.csecret"),
+            quota: Some(Quota {
+                used: 5,
+                limit: 10,
+                remaining: 4,
+            }),
+        }));
+        let mut e = engine(f);
+        e.login_with_password("creator-lab", &Secret::new("s3cret"))
+            .unwrap();
+        e.exchange_child_token("usb-lab").unwrap();
+
+        // Quota do SaaS cấp; creator chỉ hiển thị.
+        assert_eq!(
+            e.quota(),
+            Some(Quota {
+                used: 5,
+                limit: 10,
+                remaining: 4
+            })
+        );
+
+        // `saas_auth()` nối vào `media::BuildSpec.auth`: URL pha 1 chỉ mang
+        // `child_token_id` CÔNG KHAI, tuyệt đối không có phần secret.
+        let a = e.saas_auth().expect("da co child_token");
+        assert_eq!(a.saas_base, "https://tekdt.org");
+        assert_eq!(a.child_token_id, "cid");
+        let phase1 = crate::ipxeauth::render_phase1(&a);
+        assert!(phase1.contains("/auth/cid?"), "{phase1}");
+        assert!(!phase1.contains("csecret"), "secret khong duoc vao media");
+    }
+
+    #[test]
+    fn saas_auth_is_none_before_child_token() {
+        let e = engine(Fake::new());
+        assert!(e.saas_auth().is_none());
+        assert_eq!(e.quota(), None);
+    }
+
+    #[test]
+    fn media_spec_gets_public_auth_from_engine() {
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        f.child = Some(Ok(child("cid.csecret")));
+        let mut e = engine(f);
+        e.login_with_password("creator-lab", &Secret::new("s3cret"))
+            .unwrap();
+        e.exchange_child_token("usb-lab").unwrap();
+
+        // Điểm nối chính thức `AuthEngine` -> `MediaSpec.auth`: media nhận
+        // `SaasAuth` chỉ với `child_token_id` công khai.
+        let spec = crate::media::MediaSpec::new(
+            crate::bootplan::Target::new(
+                crate::TargetArch::X86_64,
+                crate::bootplan::Firmware::Uefi,
+                crate::bootplan::SecureBoot::Off,
+            ),
+            Vec::new(),
+        )
+        .with_saas_auth(&e);
+        let a = spec.auth.expect("auth duoc noi tu engine");
+        assert_eq!(a.child_token_id, "cid");
+        assert!(
+            !format!("{a:?}").contains("csecret"),
+            "secret khong duoc vao media"
+        );
     }
 
     #[test]
@@ -699,7 +810,7 @@ mod tests {
     fn child_engine() -> AuthEngine<Fake> {
         let mut f = Fake::new();
         f.login = Some(Ok(Secret::new("ptid.ptsecret")));
-        f.child = Some(Ok(Secret::new("cid.csecret")));
+        f.child = Some(Ok(child("cid.csecret")));
         let mut e = engine(f);
         e.login_with_password("creator-lab", &Secret::new("s3cret"))
             .unwrap();

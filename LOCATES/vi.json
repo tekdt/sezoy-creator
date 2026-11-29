@@ -15,6 +15,7 @@
     "err_prefix": "lỗi",
     "config_path": "cấu hình",
     "ready_marker": "sẵn sàng",
+    "quota": "Hạn mức",
     "state_idle": "chờ",
     "state_awaiting": "đang chờ duyệt",
     "state_have_parent": "đã có parent token",

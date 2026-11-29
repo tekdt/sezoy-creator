@@ -15,6 +15,7 @@
     "err_prefix": "错误",
     "config_path": "配置",
     "ready_marker": "就绪",
+    "quota": "配额",
     "state_idle": "空闲",
     "state_awaiting": "等待批准",
     "state_have_parent": "已有父令牌",

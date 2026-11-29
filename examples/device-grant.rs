@@ -170,9 +170,17 @@ fn main() -> ExitCode {
         }
     };
 
+    // `/child-token` giờ trả kèm `quota` (`OD-014`) — chỉ để hiển thị.
+    if let Some(q) = child.quota {
+        println!(
+            "[device-grant] quota: {}/{} (con {})",
+            q.used, q.limit, q.remaining
+        );
+    }
+
     let cfg = ClientConfig {
         saas_url: args.saas_url,
-        bootstrap_token: child,
+        bootstrap_token: child.token,
         default_connector: args.connector,
         mode: args.mode,
         resource_id: args.resource_id,

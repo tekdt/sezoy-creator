@@ -108,12 +108,52 @@ impl Secret {
     pub fn is_empty(&self) -> bool {
         self.0.trim().is_empty()
     }
+
+    /// Phần **công khai** của `child_token` dạng `<id>.<secret>` — `<id>`.
+    ///
+    /// Chỉ `<id>` được nhúng vào URL iPXE pha 1 (`OD-014`/`OD-124`); phần
+    /// `<secret>` **không bao giờ** rời khỏi `sezoy-client.json`.
+    pub fn public_id(&self) -> Option<&str> {
+        let (id, secret) = self.0.split_once('.')?;
+        if id.is_empty() || secret.is_empty() {
+            None
+        } else {
+            Some(id)
+        }
+    }
 }
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Không in giá trị, chỉ in độ dài — đủ để chẩn đoán "có token hay không".
         write!(f, "Secret(<{} ky tu, da che>)", self.0.chars().count())
+    }
+}
+
+/// Hạn mức do SaaS cấp trong response `/child-token` (`OD-014`/`OD-038`).
+///
+/// Creator **chỉ hiển thị** (`used`/`limit`/`remaining`); mọi quyết định nâng
+/// hay thu hồi nằm ở SaaS. Đây là dữ liệu công khai của tài khoản, không phải
+/// secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    pub used: u64,
+    pub limit: u64,
+    pub remaining: u64,
+}
+
+/// Kết quả `/child-token`: token `<id>.<secret>` + hạn mức kèm theo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildToken {
+    pub token: Secret,
+    pub quota: Option<Quota>,
+}
+
+impl ChildToken {
+    /// `child_token_id` — phần **công khai** trước dấu `.` (định danh dùng
+    /// trong URL iPXE pha 1). `None` nếu token không đúng dạng `<id>.<secret>`.
+    pub fn public_id(&self) -> Option<&str> {
+        self.token.public_id()
     }
 }
 
@@ -499,21 +539,43 @@ fn parse_poll_payload(status: u16, p: &Value) -> Result<PollOutcome, SaasError> 
 }
 
 /// Parse response của `child-token` — trả `child_token` = `bootstrap_token`
-/// (**không verify**, unit test).
-pub fn parse_child_token(status: u16, raw: &str) -> Result<Secret, SaasError> {
+/// (`<id>.<secret>`) + `quota` (**không verify**, unit test).
+pub fn parse_child_token(status: u16, raw: &str) -> Result<ChildToken, SaasError> {
     parse_child_token_payload(status, &payload_of(raw)?)
 }
 
-fn parse_child_token_payload(status: u16, p: &Value) -> Result<Secret, SaasError> {
+fn parse_child_token_payload(status: u16, p: &Value) -> Result<ChildToken, SaasError> {
     if status == 200 && get_str(p, "status") == Some("ok") {
         let token = get_str(p, "child_token")
             .filter(|s| !s.trim().is_empty())
             .ok_or(SaasError::Malformed("child_token"))?;
-        return Ok(Secret::new(token));
+        let quota = p.get("quota").and_then(quota_from_value);
+        return Ok(ChildToken {
+            token: Secret::new(token),
+            quota,
+        });
     }
     Err(SaasError::Http {
         status,
         code: error_code(p),
+    })
+}
+
+/// Bóc `quota` (`{used,limit,remaining}`) từ payload `/child-token`.
+///
+/// `remaining` có thể thiếu (bản SaaS cũ) ⇒ tính `limit - used`. Thiếu
+/// `used`/`limit` ⇒ coi như **không có** quota để hiển thị (không đoán).
+fn quota_from_value(v: &Value) -> Option<Quota> {
+    let used = v.get("used").and_then(Value::as_u64)?;
+    let limit = v.get("limit").and_then(Value::as_u64)?;
+    let remaining = v
+        .get("remaining")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| limit.saturating_sub(used));
+    Some(Quota {
+        used,
+        limit,
+        remaining,
     })
 }
 
@@ -588,7 +650,7 @@ pub fn issue_child_token<T: Transport>(
     base_url: &str,
     parent_token: &Secret,
     label: &str,
-) -> Result<Secret, SaasError> {
+) -> Result<ChildToken, SaasError> {
     ensure_secure_base(base_url)?;
     let body =
         serde_json::json!({ "parent_token": parent_token.expose(), "label": label }).to_string();
@@ -979,20 +1041,14 @@ mod tests {
     fn unknown_kid_fails_closed() {
         let mut v: Value = serde_json::from_str(G_AUTH600).unwrap();
         v["payload"]["kid"] = serde_json::json!("saas-evil-r9");
-        assert_eq!(
-            verify_envelope_for_kid(&v),
-            Err(VerifyError::UnknownKid)
-        );
+        assert_eq!(verify_envelope_for_kid(&v), Err(VerifyError::UnknownKid));
     }
 
     #[test]
     fn tampered_payload_fails_closed() {
         let mut v: Value = serde_json::from_str(G_AUTH600).unwrap();
         v["payload"]["user_code"] = serde_json::json!("EVIL");
-        assert_eq!(
-            verify_envelope_for_kid(&v),
-            Err(VerifyError::BadSignature)
-        );
+        assert_eq!(verify_envelope_for_kid(&v), Err(VerifyError::BadSignature));
     }
 
     #[test]
@@ -1075,9 +1131,10 @@ mod tests {
     #[test]
     fn device_authorize_rejects_fake_signature() {
         // Envelope hình dạng đúng nhưng `signature` giả ⇒ fail closed TRƯỚC parse.
-        let mut t = Fake::new(vec![(200, env(
-            r#"{"status":"ok","device_code":"DC","user_code":"U","kid":"saas-dev-r1"}"#,
-        ))]);
+        let mut t = Fake::new(vec![(
+            200,
+            env(r#"{"status":"ok","device_code":"DC","user_code":"U","kid":"saas-dev-r1"}"#),
+        )]);
         let e = device_authorize(&mut t, "https://tekdt.org", "x").unwrap_err();
         assert_eq!(e, SaasError::Verify(VerifyError::BadSignature));
     }
@@ -1092,7 +1149,19 @@ mod tests {
             "usb-01",
         )
         .expect("phải verify + parse được");
-        assert_eq!(tok.expose(), "cid.csecret");
+        assert_eq!(tok.token.expose(), "cid.csecret");
+        // `cid.csecret` ⇒ `child_token_id` công khai là `cid` (dùng cho URL
+        // iPXE pha 1; phần secret KHÔNG lên media).
+        assert_eq!(tok.public_id(), Some("cid"));
+        // Golden chỉ có `used`/`limit` (không `remaining`) ⇒ tự tính 10-1=9.
+        assert_eq!(
+            tok.quota,
+            Some(Quota {
+                used: 1,
+                limit: 10,
+                remaining: 9
+            })
+        );
 
         let mut t2 = Fake::new(vec![(403, G_CHILD_ERROR.to_string())]);
         assert_eq!(
@@ -1268,8 +1337,24 @@ mod tests {
 
     #[test]
     fn child_token_parses_and_rejects_error() {
+        // Thiếu `limit` ⇒ không coi là quota (không đoán số).
         let ok = env(r#"{"status":"ok","child_token":"cid.csecret","quota":{"used":1}}"#);
-        assert_eq!(parse_child_token(200, &ok).unwrap().expose(), "cid.csecret");
+        let ct = parse_child_token(200, &ok).unwrap();
+        assert_eq!(ct.token.expose(), "cid.csecret");
+        assert_eq!(ct.quota, None);
+
+        // Đủ ba trường ⇒ đọc nguyên.
+        let full = env(
+            r#"{"status":"ok","child_token":"cid.csecret","quota":{"used":5,"limit":10,"remaining":4}}"#,
+        );
+        assert_eq!(
+            parse_child_token(200, &full).unwrap().quota,
+            Some(Quota {
+                used: 5,
+                limit: 10,
+                remaining: 4
+            })
+        );
 
         let bad = env(r#"{"status":"error","code":"revoked"}"#);
         assert_eq!(

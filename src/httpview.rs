@@ -228,6 +228,14 @@ impl<B: AuthBackend> HttpView<B> {
         if let AuthState::Configured(p) = s {
             v["config_path"] = json!(p.display().to_string());
         }
+        // `OD-014`: quota do SaaS cấp, creator CHỈ hiển thị (không tự quyết).
+        if let Some(q) = self.engine.quota() {
+            v["quota"] = json!({
+                "used": q.used,
+                "limit": q.limit,
+                "remaining": q.remaining,
+            });
+        }
         v
     }
 
@@ -621,6 +629,7 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 <h1 data-i18n="app_title">SEZOY Bootstrap Creator</h1>
 <p><span data-i18n="status">Status</span>: <span id="state">...</span> <span id="code"></span></p>
 <p id="link"></p>
+<p id="quota"></p>
 <h2 data-i18n="devices_title">Target device</h2>
 <label for="target" data-i18n="select_device">Select device</label>
 <select id="target"></select>
@@ -644,7 +653,7 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 /*__I18N__*/
 const H={'X-SEZOY-Request':'1'};
 const out=document.getElementById('out'),er=document.getElementById('err');
-const stateEl=document.getElementById('state'),codeEl=document.getElementById('code');
+const stateEl=document.getElementById('state'),codeEl=document.getElementById('code'),quotaEl=document.getElementById('quota');
 let timer=null,lastS=0,lastV={};
 function t(k){
   const lang=document.getElementById('lang').value||'en';
@@ -670,6 +679,8 @@ function show(s,v){
   else l.textContent='';
   if(v.config_path){out.textContent=t('config_path')+': '+v.config_path+
     (v.ready_marker?'\n'+t('ready_marker')+': '+v.ready_marker:'');}
+  if(v.quota){quotaEl.textContent=t('quota')+': '+v.quota.remaining+' / '+v.quota.limit;}
+  else quotaEl.textContent='';
   er.textContent=s>=400?(t('err_prefix')+' '+s+' '+(v.error||'')):'';
 }
 async function refresh(){const [s,v]=await j('GET','/api/status');show(s,v);return v;}
@@ -750,14 +761,14 @@ mod tests {
     use super::*;
     use crate::assess::{ExistingPartition, TableKind};
     use crate::devicesrc::StaticSource;
-    use crate::saas::{DeviceAuthorization, PollOutcome};
+    use crate::saas::{ChildToken, DeviceAuthorization, PollOutcome, Quota};
     use std::collections::VecDeque;
 
     struct Fake {
         authorize: Option<DeviceAuthorization>,
         polls: VecDeque<PollOutcome>,
         login: Option<Result<Secret, SaasError>>,
-        child: Option<Result<Secret, SaasError>>,
+        child: Option<Result<ChildToken, SaasError>>,
         seen_password: Option<String>,
     }
 
@@ -786,7 +797,12 @@ mod tests {
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }
-        fn child_token(&mut self, _b: &str, _p: &Secret, _l: &str) -> Result<Secret, SaasError> {
+        fn child_token(
+            &mut self,
+            _b: &str,
+            _p: &Secret,
+            _l: &str,
+        ) -> Result<ChildToken, SaasError> {
             self.child
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
@@ -952,7 +968,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let f = Fake {
             login: Some(Ok(Secret::new("ptid.ptsecret"))),
-            child: Some(Ok(Secret::new("cid.csecret"))),
+            child: Some(Ok(ChildToken {
+                token: Secret::new("cid.csecret"),
+                quota: Some(Quota {
+                    used: 1,
+                    limit: 10,
+                    remaining: 9,
+                }),
+            })),
             ..Fake::default()
         };
         let eng = AuthEngine::new(f, "https://tekdt.org", "may-01").unwrap();
@@ -968,10 +991,17 @@ mod tests {
             r#"{"account":"a","password":"p"}"#,
         ));
         assert_eq!(v.handle(&req("POST", "/api/auth/child", "{}")).status, 200);
+        // `OD-014`: quota do SaaS cấp hiện trong `/api/status` (chỉ hiển thị).
+        let jq = body_json(&v.handle(&req("GET", "/api/status", "")));
+        assert_eq!(jq["quota"]["used"], 1);
+        assert_eq!(jq["quota"]["limit"], 10);
+        assert_eq!(jq["quota"]["remaining"], 9);
         let r = v.handle(&req("POST", "/api/auth/config", ""));
         assert_eq!(r.status, 200);
         let j = body_json(&r);
         assert_eq!(j["state"], "configured");
+        // Quota sống qua `Configured` để GUI vẫn hiển thị số lượt còn lại.
+        assert_eq!(j["quota"]["remaining"], 9);
         let cfg_path = j["config_path"].as_str().unwrap();
         assert!(std::path::Path::new(cfg_path).exists());
         // File config có token, nhưng response JSON thì không.
