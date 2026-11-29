@@ -659,11 +659,13 @@ dependencies = [
  "gptman",
  "hex",
  "rcgen",
+ "ring",
  "rsa",
  "serde",
  "serde_json",
  "sha2",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

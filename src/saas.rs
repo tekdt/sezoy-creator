@@ -34,19 +34,34 @@
 //!    bind listener (§6.2); tạo trước sẽ phá hợp đồng fail-closed của OSD. Ở đây
 //!    [`ready_marker_path`] chỉ TÍNH đường dẫn (để GUI hiển thị), không ghi.
 //!
-//! ## Chưa làm (ghi rõ để không tưởng đã xong)
+//! ## Verify chữ ký envelope (`OD-008`/`OD-009`)
 //!
 //! Mọi response của SaaS là **envelope có ký** `{payload, signature}` (§1.1,
-//! `ApiResponse.php:29`). Module này **đọc `payload`** nhưng **CHƯA verify chữ
-//! ký** (canonical hoá PHP + RSA-2048 PKCS#1 v1.5 SHA-256 + keyring r1) — đó là
-//! một đơn vị riêng (`OD-008`/`OD-009`). Vì vậy hiện tại kênh TLS là lớp tin cậy
-//! duy nhất; **đừng** coi module này là đã đủ theo `OD-008`.
+//! `ApiResponse.php:29`). [`verify_body`] — dùng bởi [`device_authorize`],
+//! [`poll_device_token`] và [`issue_child_token`] — verify **MỌI** response kể cả
+//! 4xx/5xx TRƯỚC khi parse (fail closed):
+//!
+//! * canonical = `serde_json::to_vec(payload)`; `serde_json::Value` dùng
+//!   `BTreeMap` (không bật `preserve_order`) nên khoá được sắp **mọi cấp** —
+//!   khớp `TicketIssuer::ksortRecursive` — và không escape Unicode/`/` (khớp
+//!   `JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES`).
+//! * RSA-2048 PKCS#1 v1.5 + SHA-256 (`TicketIssuer.php:104-125`); public key r1
+//!   nhúng **XOR-at-rest** trong [`crate::obf`], giải mã vào RAM chỉ lúc verify.
+//! * `kid` lạ ⇒ **REJECT**, không fallback thử khoá khác (`OD-020` luật 3).
+//!
+//! `parse_*` chỉ giữ hình dạng (unit test dùng envelope giả); đường production
+//! luôn đi qua [`verify_body`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
 use serde::Serialize;
 use serde_json::Value;
+
+use crate::obf;
 
 /// Tên file cấu hình connector (§6.1) — cạnh `sezoy-connector.exe` trên boot media.
 pub const CONFIG_FILE_NAME: &str = "sezoy-client.json";
@@ -197,6 +212,44 @@ fn split_trailing_status(text: &str) -> Option<(String, u16)> {
 
 // ───────────────────────────── Lỗi ─────────────────────────────
 
+/// Lỗi verify envelope — mọi biến thể đều **fail closed** (`OD-008`/`OD-009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError {
+    /// Envelope không phải JSON object.
+    NotObject,
+    /// Thiếu/rỗng `signature`.
+    MissingSignature,
+    /// Thiếu `payload` hoặc không phải object.
+    MissingPayload,
+    /// Thiếu/rỗng `payload.kid`.
+    MissingKid,
+    /// `kid` không thuộc keyring (`OD-020` luật 3).
+    UnknownKid,
+    /// `signature` không phải base64 hợp lệ.
+    BadSignatureB64,
+    /// Chữ ký không khớp canonical.
+    BadSignature,
+    /// Body không phải JSON.
+    BadJson,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VerifyError::NotObject => write!(f, "response khong phai object"),
+            VerifyError::MissingSignature => write!(f, "thieu signature"),
+            VerifyError::MissingPayload => write!(f, "thieu payload"),
+            VerifyError::MissingKid => write!(f, "thieu kid"),
+            VerifyError::UnknownKid => write!(f, "kid la (khong thuoc keyring r1)"),
+            VerifyError::BadSignatureB64 => write!(f, "signature khong phai base64"),
+            VerifyError::BadSignature => write!(f, "chu ky sai"),
+            VerifyError::BadJson => write!(f, "body khong phai JSON"),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
 /// Lỗi khi nói chuyện với SaaS. Mã ngắn, **không** chứa token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaasError {
@@ -206,6 +259,8 @@ pub enum SaasError {
     Http { status: u16, code: String },
     /// Response sai hình dạng (thiếu envelope/field).
     Malformed(&'static str),
+    /// Envelope không verify được (`OD-008`) — fail closed.
+    Verify(VerifyError),
     /// Người dùng bấm từ chối (`access_denied`).
     AccessDenied,
     /// Lượt uỷ quyền hết hạn (`expired_token`) trước khi được duyệt.
@@ -226,6 +281,7 @@ impl fmt::Display for SaasError {
                 )
             }
             SaasError::Malformed(m) => write!(f, "response sai hinh dang: {m}"),
+            SaasError::Verify(e) => write!(f, "verify envelope: {e}"),
             SaasError::AccessDenied => write!(f, "nguoi dung da tu choi (access_denied)"),
             SaasError::Expired => write!(f, "luot uy quyen het han (expired_token)"),
             SaasError::InvalidGrant => write!(f, "ma thiet bi khong hop le (invalid_grant)"),
@@ -271,17 +327,96 @@ pub enum PollOutcome {
     InvalidGrant,
 }
 
-// ───────────────────────────── Parse envelope ─────────────────────────────
+// ───────────────────────────── Verify envelope ─────────────────────────────
 
-/// Bóc `payload` khỏi envelope đã ký `{payload, signature}` (§1.1).
+/// Chuỗi canonical để verify — PHẢI khớp `TicketIssuer::canonical()` (PHP).
 ///
-/// **Fail closed**: thiếu `payload` ⇒ lỗi. (Chưa verify chữ ký — xem đầu module.)
+/// `serde_json::Value` (không bật `preserve_order`) dùng `BTreeMap`, nên
+/// `to_vec` sắp khoá **mọi cấp** đúng như `ksortRecursive`; và nó không escape
+/// Unicode/`/` — khớp `JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES`.
+pub fn canonical(payload: &Value) -> Vec<u8> {
+    serde_json::to_vec(payload).expect("serde_json::Value luôn serialize được")
+}
+
+/// Verify envelope `{payload, signature}` bằng public key DER (PKCS#1).
+///
+/// Trả `payload` khi hợp lệ; mọi trường hợp khác là `Err` (fail closed).
+pub fn verify_envelope(envelope: &Value, pubkey_der: &[u8]) -> Result<Value, VerifyError> {
+    let obj = envelope.as_object().ok_or(VerifyError::NotObject)?;
+
+    let sig_b64 = obj
+        .get("signature")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(VerifyError::MissingSignature)?;
+
+    let payload = obj
+        .get("payload")
+        .and_then(Value::as_object)
+        .ok_or(VerifyError::MissingPayload)?;
+
+    // `kid` bắt buộc có, nhưng KHÔNG ghim hằng số: khoá đã do caller chọn.
+    payload
+        .get("kid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(VerifyError::MissingKid)?;
+
+    let sig = B64
+        .decode(sig_b64)
+        .map_err(|_| VerifyError::BadSignatureB64)?;
+
+    let payload_val = Value::Object(payload.clone());
+    let msg = canonical(&payload_val);
+
+    let key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, pubkey_der);
+    key.verify(&msg, &sig)
+        .map_err(|_| VerifyError::BadSignature)?;
+    Ok(payload_val)
+}
+
+/// Chọn public key theo `kid` TRONG payload rồi verify (`OD-020` luật 3).
+///
+/// `kid` được đọc từ `payload` (phần nằm trong chữ ký); `kid` không thuộc
+/// keyring ⇒ `UnknownKid` ngay, KHÔNG fallback thử mọi khoá.
+pub fn verify_envelope_for_kid(envelope: &Value) -> Result<Value, VerifyError> {
+    let kid = envelope
+        .as_object()
+        .ok_or(VerifyError::NotObject)?
+        .get("payload")
+        .and_then(Value::as_object)
+        .ok_or(VerifyError::MissingPayload)?
+        .get("kid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(VerifyError::MissingKid)?;
+
+    let der = obf::public_key_der_for_kid(kid).ok_or(VerifyError::UnknownKid)?;
+    verify_envelope(envelope, der.as_slice())
+}
+
+/// Parse body thô → verify envelope → trả `payload` (fail closed, `OD-008`).
+///
+/// Đây là cửa duy nhất của đường production; mọi endpoint gọi nó TRƯỚC khi
+/// đọc field.
+pub fn verify_body(raw: &str) -> Result<Value, VerifyError> {
+    let v: Value = serde_json::from_str(raw).map_err(|_| VerifyError::BadJson)?;
+    verify_envelope_for_kid(&v)
+}
+
+/// Bóc `payload` khỏi envelope **KHÔNG verify** — chỉ dùng cho unit test
+/// `parse_*` và giữ hình dạng lỗi cũ. Đường production dùng [`verify_body`].
 fn payload_of(raw: &str) -> Result<Value, SaasError> {
     let v: Value = serde_json::from_str(raw).map_err(|_| SaasError::Malformed("json"))?;
     match v.get("payload") {
         Some(p) if p.is_object() => Ok(p.clone()),
         _ => Err(SaasError::Malformed("envelope")),
     }
+}
+
+/// [`payload_of`] + verify (`OD-008`). Dùng ở các hàm endpoint production.
+fn payload_of_verified(raw: &str) -> Result<Value, SaasError> {
+    verify_body(raw).map_err(SaasError::Verify)
 }
 
 fn get_str<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
@@ -296,46 +431,52 @@ fn error_code(p: &Value) -> String {
     get_str(p, "code").unwrap_or_default().to_string()
 }
 
-/// Parse response của `device/authorize` (§6.1).
+/// Parse response của `device/authorize` (§6.1) — **không verify** (unit test).
 pub fn parse_authorize(status: u16, raw: &str) -> Result<DeviceAuthorization, SaasError> {
-    let p = payload_of(raw)?;
-    if status != 200 || get_str(&p, "status") != Some("ok") {
+    parse_authorize_payload(status, &payload_of(raw)?)
+}
+
+fn parse_authorize_payload(status: u16, p: &Value) -> Result<DeviceAuthorization, SaasError> {
+    if status != 200 || get_str(p, "status") != Some("ok") {
         return Err(SaasError::Http {
             status,
-            code: error_code(&p),
+            code: error_code(p),
         });
     }
-    let device_code = get_str(&p, "device_code")
+    let device_code = get_str(p, "device_code")
         .filter(|s| !s.trim().is_empty())
         .ok_or(SaasError::Malformed("device_code"))?;
     Ok(DeviceAuthorization {
         device_code: Secret::new(device_code),
-        user_code: get_str(&p, "user_code").unwrap_or_default().to_string(),
-        verification_uri: get_str(&p, "verification_uri")
+        user_code: get_str(p, "user_code").unwrap_or_default().to_string(),
+        verification_uri: get_str(p, "verification_uri")
             .unwrap_or_default()
             .to_string(),
-        verification_uri_complete: get_str(&p, "verification_uri_complete")
+        verification_uri_complete: get_str(p, "verification_uri_complete")
             .unwrap_or_default()
             .to_string(),
-        expires_in: get_u64(&p, "expires_in").unwrap_or(DEFAULT_EXPIRES_SEC),
-        interval: get_u64(&p, "interval").unwrap_or(DEFAULT_INTERVAL_SEC),
+        expires_in: get_u64(p, "expires_in").unwrap_or(DEFAULT_EXPIRES_SEC),
+        interval: get_u64(p, "interval").unwrap_or(DEFAULT_INTERVAL_SEC),
     })
 }
 
-/// Parse response của `device/token` (RFC 8628 §3.5).
+/// Parse response của `device/token` (RFC 8628 §3.5) — **không verify** (unit test).
 pub fn parse_poll(status: u16, raw: &str) -> Result<PollOutcome, SaasError> {
-    let p = payload_of(raw)?;
+    parse_poll_payload(status, &payload_of(raw)?)
+}
+
+fn parse_poll_payload(status: u16, p: &Value) -> Result<PollOutcome, SaasError> {
     // 200 + status:"ok" ⇒ đã duyệt. `OD-009`: `status:"error"` trên 2xx vẫn là lỗi.
-    if get_str(&p, "status") == Some("ok") {
-        let token = get_str(&p, "parent_token")
+    if get_str(p, "status") == Some("ok") {
+        let token = get_str(p, "parent_token")
             .filter(|s| !s.trim().is_empty())
             .ok_or(SaasError::Malformed("parent_token"))?;
         return Ok(PollOutcome::Authorized {
             parent_token: Secret::new(token),
         });
     }
-    let interval = get_u64(&p, "interval").unwrap_or(DEFAULT_INTERVAL_SEC);
-    match error_code(&p).as_str() {
+    let interval = get_u64(p, "interval").unwrap_or(DEFAULT_INTERVAL_SEC);
+    match error_code(p).as_str() {
         "authorization_pending" => Ok(PollOutcome::Pending { interval }),
         "slow_down" => Ok(PollOutcome::SlowDown { interval }),
         "access_denied" => Ok(PollOutcome::Denied),
@@ -348,18 +489,22 @@ pub fn parse_poll(status: u16, raw: &str) -> Result<PollOutcome, SaasError> {
     }
 }
 
-/// Parse response của `child-token` — trả `child_token` = `bootstrap_token`.
+/// Parse response của `child-token` — trả `child_token` = `bootstrap_token`
+/// (**không verify**, unit test).
 pub fn parse_child_token(status: u16, raw: &str) -> Result<Secret, SaasError> {
-    let p = payload_of(raw)?;
-    if status == 200 && get_str(&p, "status") == Some("ok") {
-        let token = get_str(&p, "child_token")
+    parse_child_token_payload(status, &payload_of(raw)?)
+}
+
+fn parse_child_token_payload(status: u16, p: &Value) -> Result<Secret, SaasError> {
+    if status == 200 && get_str(p, "status") == Some("ok") {
+        let token = get_str(p, "child_token")
             .filter(|s| !s.trim().is_empty())
             .ok_or(SaasError::Malformed("child_token"))?;
         return Ok(Secret::new(token));
     }
     Err(SaasError::Http {
         status,
-        code: error_code(&p),
+        code: error_code(p),
     })
 }
 
@@ -382,7 +527,8 @@ pub fn device_authorize<T: Transport>(
 ) -> Result<DeviceAuthorization, SaasError> {
     let body = serde_json::json!({ "client_label": client_label }).to_string();
     let r = transport.post_json(&endpoint(base_url, "/api/v1/device/authorize"), &body)?;
-    parse_authorize(r.status, &r.body)
+    let p = payload_of_verified(&r.body)?;
+    parse_authorize_payload(r.status, &p)
 }
 
 /// `POST /api/v1/device/token` — một lần poll.
@@ -393,7 +539,8 @@ pub fn poll_device_token<T: Transport>(
 ) -> Result<PollOutcome, SaasError> {
     let body = serde_json::json!({ "device_code": device_code.expose() }).to_string();
     let r = transport.post_json(&endpoint(base_url, "/api/v1/device/token"), &body)?;
-    parse_poll(r.status, &r.body)
+    let p = payload_of_verified(&r.body)?;
+    parse_poll_payload(r.status, &p)
 }
 
 /// `POST /api/v1/child-token` — đổi `parent_token` lấy `child_token` dài hạn.
@@ -406,7 +553,8 @@ pub fn issue_child_token<T: Transport>(
     let body =
         serde_json::json!({ "parent_token": parent_token.expose(), "label": label }).to_string();
     let r = transport.post_json(&endpoint(base_url, "/api/v1/child-token"), &body)?;
-    parse_child_token(r.status, &r.body)
+    let p = payload_of_verified(&r.body)?;
+    parse_child_token_payload(r.status, &p)
 }
 
 // ───────────────────────────── Luồng grant ─────────────────────────────
@@ -712,6 +860,134 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    // ── Vector vàng do PHP ký THẬT bằng `private_key_r1.pem`, `kid=saas-dev-r1`
+    //    (PKCS#1 v1.5 + SHA-256). Rust chỉ verify; `signature` không chứa secret.
+    //    Payload cố ý đặt khoá lệch alphabet (và lồng `quota`/`tier`) để bắt lỗi
+    //    canonical không đệ quy (`CH-1042`).
+    const G_AUTH600: &str = r#"{"payload":{"interval":5,"status":"ok","device_code":"DC_test_43","kid":"saas-dev-r1","user_code":"ABCD-EFGH","expires_in":600,"verification_uri_complete":"https://tekdt.org/saas/device?code=ABCD-EFGH","verification_uri":"https://tekdt.org/saas/device"},"signature":"ATtmazQnmAjMF0VI9983pWT0N2Otex/zS6fhdbpSH+0rYP8Ov3t2Jjc2nFN6ZKBA6aBeYYV4vufGB0lGCGkcXqLNZgrI4gu+zgL1Lfhf2UOQrNVOVgamVYRDnUBnPzl1h6EoKhFiJRmSesiWTCIVn5BMYvpVbV0SoRP5U5Yty1VHJN6vqPFG7hTqhVn4huJTA2cC4Xz3nNH9AWNeM3lMmpUZrJA/ZWjwjUhJAmuAS9XtILRQX4WEp5sTGFYH94zQHKlLF4+hgQv5PctadjVgvupMLEO240IOVi32bWl11RoB5WHtMKTHODIOuSwOdqd24G3E+TrgzMrTp23JUV2kRg=="}"#;
+    const G_AUTH10: &str = r#"{"payload":{"interval":5,"status":"ok","device_code":"DC_test_10","kid":"saas-dev-r1","user_code":"WXYZ-1234","expires_in":10,"verification_uri_complete":"https://tekdt.org/saas/device?code=WXYZ-1234","verification_uri":"https://tekdt.org/saas/device"},"signature":"AHFsYrTss93oJOOxF+rUBZ4mwiu9eS3hBws+c5UCrjjU2hliP2atnaYOrzwqdmuA17IKZWupfISIgUMOs+w258LfCiKM3XYTEmlcMhl1rgnXD8AS7SislnIyPUENwo9vsn+1wDF0bNd9cPD0enU/VjTKTQfolZavr7ZPpd07ytZ8veDdjAI8M9EuCxDXhwBMa8jBRplP9J3zvPxaiAorFOyQZf37uQJlubXXYhTljzx6xXP1RPZ+I1EtUigogLPPkmGzSAwQCzpyzHyd86gV8AQ4OHFT7TaXkYEQjC9CtvGB3yfo1GdTeygemzp6zm9b/tL6AGG67EFvaqpfTwAHUA=="}"#;
+    const G_PENDING5: &str = r#"{"payload":{"interval":5,"code":"authorization_pending","kid":"saas-dev-r1","status":"error"},"signature":"yUHdDpWhqmRq6ZS5/E1KaemJapZvb+56t8x1yNInV721glDngQ8fN2zF1lbkNe5rrZhSX/18sYN8RyQIcU4mhS3bHiW6MMVd0me+yyNSPCRYINckxuo2CG9qToHn1k3JmExoj2sLak5Yk2WnuiuXIAItT3qsbylijzQ4L5p+ck96TMVMufTywZK/5J8jZolHyZSOmAKFXKp5QiiS+KUwHNFC6QLr35Nw6ZjKaB6ynV7A+XjKSSPHEKu9ECkKvMqpxNiz51FyDV6jcPZ/bcRzo35IUpzN629GdjdSCawHHAA3S/vesSxc31ezBFgcH6Q+u8Aua3C7Kd5CKopVuj/+KQ=="}"#;
+    const G_SLOW10: &str = r#"{"payload":{"interval":10,"code":"slow_down","kid":"saas-dev-r1","status":"error"},"signature":"6tKeQR5x0V8CJci8HkQtq72NcUJhw175qrcG+9lI3+pvhKVCWIYSqa1BE+jMeDxMUDY/M1+di5SHRA2VPk1kRVOhFQV8aB/gcJSuGDEkdKbEH4Chwcv1QnKx+4IRVXRi4AGqOiG2PDRnwzqjzUgwkw/0w8I+G+Pir0dxL5hwQqu5OSg1p3X/6nLYUYTPaE+i9g5srrWWUA2/vgFdPbCYstEalfYi6RabqmLSeGVJ33Bh9g4dN20uKOYGMz/FlhVLR76GLIU42+EBgixCLFS226yfB3QpcCLd37IBA0LLwugTI14eKV/1/vgbd+2dXejV/pR/WX+gHBogyCSFujSeHw=="}"#;
+    const G_APPROVED: &str = r#"{"payload":{"parent_token":"ptid.ptsecret","kid":"saas-dev-r1","status":"ok","rotated":true},"signature":"EOo7fqHNlPoZkPiurJ918aidNF10Wfgt+zNE0oAy4+TfXiTtUFmafFsZmNeulUa+nTC70SugNgYauCDlOaz0YUGW0l0fk9itOTnfG/GEq9pY6zyEVBHpH+mrCS02zGq8tKSixCt5qaJcTrX3+SloyhwqW2NM54RPi/jJN1yJPlMDcuQ07LI/y1gKHNwygaM3JABIBUYB+evqmI2U1q19zcZ/U8VQWcjZvwJOtMXdfbu6vZP5IReP/h7n/daj0HXdQZ+Rp4na2i8a0YQR2fooGQgFACZqfUz6CkmmJPO8l2t9TyZ3XYXOg20z8Uv8CJJAgrisqG6CiC2KhDjAeQguXQ=="}"#;
+    const G_DENIED: &str = r#"{"payload":{"code":"access_denied","kid":"saas-dev-r1","status":"error"},"signature":"2rZloPSet01DpzrpQIFf/ILiIBA0xvu/0l9h6SuitIGzY+gwt7zPiOBp1Mgb6gZvBL9mQHzAjuh5+0cXyT2oELdcH+DJuNwP7sCiqfc1cEkqzmgmDHc9u1t+UE8rArko3kcZ0SsxK9s+PqmlbOYeGRnDl9LzdNRHeA7sxPe8GdxvQ5tltb6NrZSIpmlFJRSPNUVTqYWOeXadG2h7s4TfC5Gi7My8d3ZYYFS7bY3HM2wn+Amf5JH1YzifH6qL6ca60oV8bJVAsKtHABhCSyaUgejlR7xEV4Qc6UTrmDWiTg/b1MTHDceYT9LYgGYKGgAYjIdjochcqsXOf7aLR29Mdw=="}"#;
+    const G_CHILD_NESTED: &str = r#"{"payload":{"child_token":"cid.csecret","kid":"saas-dev-r1","status":"ok","quota":{"used":1,"limit":10,"tier":{"rank":2,"name":"pro"}}},"signature":"f04bD+LZDN2TNBacobXLa0yJ7zrB6lCBljufX/ThObnVGi/RRQ3wzOOHXaHr7hdZgKMvTdXbmNum0EOAaJSwUsobHfjRNPJNHWnQ9MkRR2tFyyvSa+kzsX+xh4pGS5ZST9A/6GAQcncLANPDANCmkUXg6Wz551gT4QD852V+kgZRzNaBB08CWn/TadF18uuAOIzLeJ9zbJnhV+mCGHBoi0y0ZOK8iTgwVtkRLWJrtiZJ50FrAXmwJJfqZzx4uOey19wCF5FtHK77R+Ggx6n9YI+4JrvquJnyP0tE9+6bv5kPB10uNLwfL5xPTvfCRGLjmPpr1nAO2JTS0FjmUZM2pg=="}"#;
+    const G_CHILD_ERROR: &str = r#"{"payload":{"code":"revoked","kid":"saas-dev-r1","status":"error"},"signature":"KoM//jakY9FXwscoyPWuwv/dZ9EvbVEebqrDXg7YZ5MqV2af5kRlsGfrBC4m3GUZ+z2mvuLlhRTQGPgo6aRtb3BgjVaJlsPqITR3gyIVVun63NbtzgGDlRQ3KQHfIUjC2/gJaXV2JShxbibOarTwf1SNri2V38QLt4RY6b/KwfrUnX3SrdPGSWCuJUNWNzIseEiih4Y3vxV4oCFGMjaA5LhY91cnwPlGAQ1AH+k0Xhz2D9r7vPAQwvv8F3ss4qkpvkqwXawVEM2choSO6IDgWPcxO8m57gLSUQ3L8m89dORPV63+yaR5vEshqivoTLqPjaa2c0cLDNBcZJ4m9+vQBw=="}"#;
+    /// Canonical do **PHP** in ra cho payload của `G_CHILD_NESTED` (đã sắp đệ quy).
+    const G_CHILD_NESTED_CANON: &str = r#"{"child_token":"cid.csecret","kid":"saas-dev-r1","quota":{"limit":10,"tier":{"name":"pro","rank":2},"used":1},"status":"ok"}"#;
+    /// Vector **PHP ký thật** (`private_key_r1.pem`, `kid=saas-dev-r1`) — dùng
+    /// chung với `sezoy-connector` và `SEZOY/tests/test_saas_binary.py`. Chứng
+    /// minh canonical Rust khớp PHP byte-for-byte (không chỉ khớp Python).
+    const G_PHP_R1: &str = r#"{"payload":{"kid":"saas-dev-r1","url":"https://tekdt.org/a/b","ten":"Nguyễn Văn A","tenant_id":"t1","exp":1800000000,"n":42,"ok":true},"signature":"YTsPFIy/4AlysK/vnFAwl02cYVIz7AXk/QNt5bMhaEDY4z7IuqNg0EIB3MgQhmDNZGScAzNMvlrhc+fuiqUEhHATskG0sGmCwdERvDxjYaEYBU0CujW1tsM3w9m43rNRn9vdsETC9yFSCPC2qDclZ6GH+CDbvwG68dCS0j/QuZC6BaJqX5Rs1QHtyQxZRKutZGrmub8yHdAkRd+9kQygtlTMJuufVMMnul3NXPYTWvwNZZvRQPurluwMkMTBG7DlVY379OQcERqzAvrlI46/n1rO08dWC0PwN2qsL9SN6TB4gOkf1xyHJrspvOwGha+VHxWwkrFp+uwR7z6FJmjy1Q=="}"#;
+
+    // ---------------- verify envelope (OD-008) ----------------
+
+    #[test]
+    fn golden_r1_envelope_verifies() {
+        let p = verify_body(G_AUTH600).expect("vector vàng r1 phải verify");
+        assert_eq!(p["kid"], "saas-dev-r1");
+        assert_eq!(p["device_code"], "DC_test_43");
+    }
+
+    #[test]
+    fn php_signed_r1_golden_verifies() {
+        let p = verify_body(G_PHP_R1).expect("vector PHP r1 phải verify");
+        assert_eq!(p["kid"], "saas-dev-r1");
+        assert_eq!(p["ten"], "Nguyễn Văn A");
+        assert_eq!(p["url"], "https://tekdt.org/a/b");
+    }
+
+    #[test]
+    fn canonical_sorts_nested_recursively() {
+        let p = verify_body(G_CHILD_NESTED).expect("vector vàng phải verify");
+        let got = String::from_utf8(canonical(&p)).unwrap();
+        assert_eq!(
+            got, G_CHILD_NESTED_CANON,
+            "canonical lệch byte: object lồng phải sắp đệ quy (khớp PHP)"
+        );
+    }
+
+    #[test]
+    fn unknown_kid_fails_closed() {
+        let mut v: Value = serde_json::from_str(G_AUTH600).unwrap();
+        v["payload"]["kid"] = serde_json::json!("saas-evil-r9");
+        assert_eq!(
+            verify_envelope_for_kid(&v),
+            Err(VerifyError::UnknownKid)
+        );
+    }
+
+    #[test]
+    fn tampered_payload_fails_closed() {
+        let mut v: Value = serde_json::from_str(G_AUTH600).unwrap();
+        v["payload"]["user_code"] = serde_json::json!("EVIL");
+        assert_eq!(
+            verify_envelope_for_kid(&v),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn missing_signature_fails_closed() {
+        let v: Value = serde_json::from_str(r#"{"payload":{"kid":"saas-dev-r1"}}"#).unwrap();
+        assert_eq!(
+            verify_body(&v.to_string()),
+            Err(VerifyError::MissingSignature)
+        );
+    }
+
+    #[test]
+    fn non_object_and_bad_json_fail_closed() {
+        assert_eq!(verify_body("[]"), Err(VerifyError::NotObject));
+        assert_eq!(verify_body("not json"), Err(VerifyError::BadJson));
+    }
+
+    #[test]
+    fn device_authorize_verifies_golden_end_to_end() {
+        let mut t = Fake::new(vec![(200, G_AUTH600.to_string())]);
+        let a = device_authorize(&mut t, "https://tekdt.org", "may-ky-thuat-01")
+            .expect("phải verify + parse được");
+        assert_eq!(a.device_code.expose(), "DC_test_43");
+        assert_eq!(a.user_code, "ABCD-EFGH");
+        assert_eq!(a.expires_in, 600);
+    }
+
+    #[test]
+    fn device_authorize_rejects_fake_signature() {
+        // Envelope hình dạng đúng nhưng `signature` giả ⇒ fail closed TRƯỚC parse.
+        let mut t = Fake::new(vec![(200, env(
+            r#"{"status":"ok","device_code":"DC","user_code":"U","kid":"saas-dev-r1"}"#,
+        ))]);
+        let e = device_authorize(&mut t, "https://tekdt.org", "x").unwrap_err();
+        assert_eq!(e, SaasError::Verify(VerifyError::BadSignature));
+    }
+
+    #[test]
+    fn child_token_golden_nested_verifies() {
+        let mut t = Fake::new(vec![(200, G_CHILD_NESTED.to_string())]);
+        let tok = issue_child_token(
+            &mut t,
+            "https://tekdt.org",
+            &Secret::new("ptid.ptsecret"),
+            "usb-01",
+        )
+        .expect("phải verify + parse được");
+        assert_eq!(tok.expose(), "cid.csecret");
+
+        let mut t2 = Fake::new(vec![(403, G_CHILD_ERROR.to_string())]);
+        assert_eq!(
+            issue_child_token(
+                &mut t2,
+                "https://tekdt.org",
+                &Secret::new("ptid.ptsecret"),
+                "usb-01",
+            ),
+            Err(SaasError::Http {
+                status: 403,
+                code: "revoked".to_string()
+            })
+        );
+    }
+
     // ---------------- helpers ----------------
 
     /// Bọc `payload` thành envelope có ký giả (`signature` không được verify).
@@ -888,14 +1164,10 @@ mod tests {
 
     #[test]
     fn grant_loop_polls_until_approved_and_records_intervals() {
-        let auth = env(
-            r#"{"status":"ok","device_code":"DC","user_code":"AAAA-BBBB",
-                "verification_uri":"u","verification_uri_complete":"u?code=1",
-                "expires_in":600,"interval":5}"#,
-        );
-        let pending = env(r#"{"status":"error","code":"authorization_pending","interval":5}"#);
-        let slow = env(r#"{"status":"error","code":"slow_down","interval":10}"#);
-        let approved = env(r#"{"status":"ok","parent_token":"ptid.ptsecret"}"#);
+        let auth = G_AUTH600.to_string();
+        let pending = G_PENDING5.to_string();
+        let slow = G_SLOW10.to_string();
+        let approved = G_APPROVED.to_string();
         let mut t = Fake::new(vec![
             (200, auth),
             (400, pending),
@@ -917,7 +1189,7 @@ mod tests {
         )
         .expect("phai lay duoc token");
         assert_eq!(token.expose(), "ptid.ptsecret");
-        assert_eq!(shown.as_deref(), Some("AAAA-BBBB"));
+        assert_eq!(shown.as_deref(), Some("ABCD-EFGH"));
         // Cho 5 -> pending -> cho 5 -> slow_down (interval 10) -> cho 10 -> approved.
         assert_eq!(slept, vec![5, 5, 10]);
         let calls = t.calls.borrow();
@@ -929,9 +1201,8 @@ mod tests {
     #[test]
     fn grant_loop_gives_up_when_expired() {
         // expires_in = 10, interval = 5: poll thứ 3 (waited 15 > 10) => Expired.
-        let auth = env(r#"{"status":"ok","device_code":"DC","user_code":"U",
-                "verification_uri":"u","verification_uri_complete":"u","expires_in":10,"interval":5}"#);
-        let pending = env(r#"{"status":"error","code":"authorization_pending","interval":5}"#);
+        let auth = G_AUTH10.to_string();
+        let pending = G_PENDING5.to_string();
         let mut t = Fake::new(vec![(200, auth), (400, pending.clone()), (400, pending)]);
         let opts = GrantOptions {
             base_url: "https://tekdt.org".to_string(),
@@ -944,11 +1215,8 @@ mod tests {
 
     #[test]
     fn grant_loop_maps_denied() {
-        let auth = env(
-            r#"{"status":"ok","device_code":"DC","user_code":"U","verification_uri":"u",
-                "verification_uri_complete":"u","expires_in":600,"interval":5}"#,
-        );
-        let denied = env(r#"{"status":"error","code":"access_denied"}"#);
+        let auth = G_AUTH600.to_string();
+        let denied = G_DENIED.to_string();
         let mut t = Fake::new(vec![(200, auth), (400, denied)]);
         let opts = GrantOptions {
             base_url: "https://tekdt.org".to_string(),

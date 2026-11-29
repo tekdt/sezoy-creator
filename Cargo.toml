@@ -13,6 +13,11 @@ rcgen = "0.13"
 rsa = { version = "0.9", features = ["sha2"] }
 sha2 = "0.10"
 base64 = "0.22"
+# Verify envelope ký của SaaS (`OD-008`): RSA-2048 PKCS#1 v1.5 + SHA-256.
+# `ring` đã có trong cây qua `rcgen`; `zeroize` xoá bộ đệm khoá công khai sau
+# khi dùng (`src/obf.rs`).
+ring = "0.17"
+zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 gptman = "3"
