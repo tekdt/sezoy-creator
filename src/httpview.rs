@@ -13,6 +13,14 @@
 //!    nhận trong body `POST /api/auth/login`, không echo, không log.
 //! 4. **Giới hạn body** [`MAX_BODY_BYTES`], quá lớn ⇒ `413`.
 //! 5. `Cache-Control: no-store` cho mọi response.
+//! 6. **Chống DNS-rebinding**: header `Host` phải trỏ loopback, nếu không `403`.
+//! 7. **Chống CSRF**: mọi `/api/*` phải kèm header tuỳ biến [`REQ_HEADER`]
+//!    (trình duyệt buộc preflight cross-origin, server không trả CORS ⇒ bị
+//!    chặn; biểu mẫu `<form>` không đặt được header). Nếu có `Origin` thì
+//!    cũng phải loopback.
+//!
+//! `GET /` cố ý **không** đòi [`REQ_HEADER`] vì đó là trang cấp header đó cho
+//! JavaScript; nhưng vẫn chịu kiểm `Host`.
 
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
 use crate::saas::{self, SaasError, Secret, WriteError};
@@ -24,13 +32,50 @@ use std::path::PathBuf;
 /// Trần body request (đủ cho form login; chặn body khổng lồ).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Header tuỳ biến buộc JavaScript gửi kèm mọi `/api/*` (chống CSRF).
+pub const REQ_HEADER: &str = "x-sezoy-request";
+
+/// Host có phải loopback (`127.0.0.1` / `localhost` / `[::1]`), bỏ cổng.
+fn host_is_loopback(host: &str) -> bool {
+    let h = host.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        // IPv6: `[::1]:port`
+        let inner = rest.split(']').next().unwrap_or("");
+        return inner == "::1";
+    }
+    let name = h.split(':').next().unwrap_or(h);
+    name.eq_ignore_ascii_case("127.0.0.1") || name.eq_ignore_ascii_case("localhost")
+}
+
+/// `Origin` (nếu có) có phải `http://` loopback.
+fn origin_is_loopback(origin: &str) -> bool {
+    let o = origin.trim();
+    let rest = match o.strip_prefix("http://") {
+        Some(r) => r,
+        None => return false,
+    };
+    host_is_loopback(rest)
+}
+
 /// Request đã bóc khỏi socket (hoặc dựng trực tiếp trong test).
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    /// Header đã hạ chữ thường tên, giữ nguyên giá trị (đã `trim`).
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// `true` khi `Content-Length` vượt [`MAX_BODY_BYTES`] — trả `413` mà không đọc.
     pub body_too_large: bool,
+}
+
+impl HttpRequest {
+    /// Giá trị header theo tên (không phân biệt hoa/thường).
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Response tối thiểu.
@@ -83,7 +128,26 @@ impl<B: AuthBackend> HttpView<B> {
         if req.body_too_large {
             return err_json(413, "body_too_large", "request body qua lon");
         }
+        // Chống DNS-rebinding: Host phải là loopback.
+        match req.header("host") {
+            Some(h) if host_is_loopback(h) => {}
+            Some(_) => return err_json(403, "bad_host", "host khong phai loopback"),
+            None => return err_json(400, "no_host", "thieu header Host"),
+        }
         let path = req.path.split('?').next().unwrap_or("/");
+
+        // Mọi `/api/*` phải có header tuỳ biến (chống CSRF) và Origin hợp lệ.
+        if path.starts_with("/api/") {
+            if req.header(REQ_HEADER) != Some("1") {
+                return err_json(403, "csrf", "thieu header chong CSRF");
+            }
+            if let Some(o) = req.header("origin") {
+                if !origin_is_loopback(o) {
+                    return err_json(403, "bad_origin", "origin khong phai loopback");
+                }
+            }
+        }
+
         let known = matches!(
             path,
             "/" | "/api/status"
@@ -276,6 +340,7 @@ fn handle_conn<B: AuthBackend>(stream: &mut TcpStream, view: &mut HttpView<B>) -
     let path = parts.next().unwrap_or("/").to_string();
 
     let mut content_len = 0usize;
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 {
@@ -285,13 +350,15 @@ fn handle_conn<B: AuthBackend>(stream: &mut TcpStream, view: &mut HttpView<B>) -
         if h.is_empty() {
             break;
         }
-        if let Some(v) = h
-            .to_ascii_lowercase()
-            .strip_prefix("content-length:")
-            .map(str::to_string)
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        let Some((name, value)) = h.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if name == "content-length" {
+            content_len = value.parse().unwrap_or(0);
         }
+        headers.push((name, value));
     }
     let too_large = content_len > MAX_BODY_BYTES;
     let mut body = Vec::new();
@@ -302,6 +369,7 @@ fn handle_conn<B: AuthBackend>(stream: &mut TcpStream, view: &mut HttpView<B>) -
     let req = HttpRequest {
         method,
         path,
+        headers,
         body,
         body_too_large: too_large,
     };
@@ -342,32 +410,67 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SEZOY Bootstrap Creator</title>
-<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}
+<style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem}
 label{display:block;margin:.6rem 0 .2rem}input{width:100%;padding:.4rem}
-button{margin-top:.8rem;padding:.5rem 1rem}pre{background:#f4f4f4;padding:1rem;overflow:auto}
-#err{color:#b00}</style></head>
+button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:1rem;overflow:auto}
+#err{color:#b00}#state{font-weight:700}</style></head>
 <body>
 <h1>SEZOY Bootstrap Creator</h1>
-<p>Status: <b id="state">...</b> <span id="code"></span></p>
+<p>Status: <span id="state">...</span> <span id="code"></span></p>
+<p id="link"></p>
 <button id="dev">Sign in with device code</button>
+<button id="child">Exchange child token</button>
+<button id="cfg">Write sezoy-client.json</button>
 <form id="login"><label>Account<input id="acc" autocomplete="username"></label>
 <label>Password<input id="pw" type="password" autocomplete="current-password"></label>
 <button type="submit">Sign in with password</button></form>
 <p id="err"></p>
 <pre id="out"></pre>
 <script>
+const H={'X-SEZOY-Request':'1'};
 const out=document.getElementById('out'),er=document.getElementById('err');
-async function j(method,path,body){const r=await fetch(path,{method,headers:body?{'Content-Type':'application/json'}:{},
-body:body?JSON.stringify(body):undefined});return [r.status,await r.json()];}
-function show(s,v){document.getElementById('state').textContent=v.state;
-document.getElementById('code').textContent=v.user_code?('code '+v.user_code):'';
-out.textContent=JSON.stringify(v,null,2);er.textContent=s>=400?('error '+s):'';}
-async function refresh(){const [s,v]=await j('GET','/api/status');show(s,v);}
-document.getElementById('dev').onclick=async()=>{const [s,v]=await j('POST','/api/auth/device/begin');show(s,v);
-if(v.verification_uri)out.textContent+='\n\nOpen: '+v.verification_uri;};
+let timer=null;
+async function j(method,path,body){
+  const h=Object.assign({},H); if(body) h['Content-Type']='application/json';
+  const r=await fetch(path,{method:method,headers:h,cache:'no-store',
+    body:body?JSON.stringify(body):undefined});
+  let v={}; try{v=await r.json();}catch(e){}
+  return [r.status,v];
+}
+function show(s,v){
+  document.getElementById('state').textContent=v.state||'?';
+  document.getElementById('code').textContent=v.user_code?('code '+v.user_code):'';
+  const l=document.getElementById('link');
+  if(v.verification_uri){l.innerHTML='Open: <a target="_blank" rel="noopener" href="'+v.verification_uri+'"></a>';
+    l.querySelector('a').textContent=v.verification_uri;}
+  else l.textContent='';
+  if(v.config_path){out.textContent='config: '+v.config_path+(v.ready_marker?'\nready: '+v.ready_marker:'');}
+  er.textContent=s>=400?('error '+s+' '+(v.error||'')):'';
+}
+async function refresh(){const [s,v]=await j('GET','/api/status');show(s,v);return v;}
+function stopPoll(){if(timer){clearInterval(timer);timer=null;}}
+function startPoll(){
+  stopPoll();
+  timer=setInterval(async()=>{
+    const [s,v]=await j('POST','/api/auth/device/poll');
+    show(s,v);
+    if(v.state!=='awaiting_approval'){stopPoll();}
+  },3000);
+}
+document.getElementById('dev').onclick=async()=>{
+  const [s,v]=await j('POST','/api/auth/device/begin'); show(s,v);
+  if(s<400 && v.state==='awaiting_approval') startPoll();
+};
+document.getElementById('child').onclick=async()=>{
+  const [s,v]=await j('POST','/api/auth/child',{}); show(s,v);
+};
+document.getElementById('cfg').onclick=async()=>{
+  const [s,v]=await j('POST','/api/auth/config'); show(s,v);
+};
 document.getElementById('login').onsubmit=async(ev)=>{ev.preventDefault();
-const [s,v]=await j('POST','/api/auth/login',{account:acc.value,password:pw.value});pw.value='';show(s,v);};
-refresh();
+  const [s,v]=await j('POST','/api/auth/login',{account:acc.value,password:pw.value});
+  pw.value=''; show(s,v);};
+refresh().then(v=>{if(v&&v.state==='awaiting_approval') startPoll();});
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -437,9 +540,22 @@ mod tests {
     }
 
     fn req(method: &str, path: &str, body: &str) -> HttpRequest {
+        req_h(
+            method,
+            path,
+            body,
+            &[("host", "127.0.0.1:18766"), (REQ_HEADER, "1")],
+        )
+    }
+
+    fn req_h(method: &str, path: &str, body: &str, extra: &[(&str, &str)]) -> HttpRequest {
         HttpRequest {
             method: method.to_string(),
             path: path.to_string(),
+            headers: extra
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             body: body.as_bytes().to_vec(),
             body_too_large: false,
         }
@@ -545,6 +661,7 @@ mod tests {
         let r = v.handle(&HttpRequest {
             method: "POST".to_string(),
             path: "/api/auth/login".to_string(),
+            headers: Vec::new(),
             body: Vec::new(),
             body_too_large: true,
         });
@@ -586,5 +703,90 @@ mod tests {
         // File config có token, nhưng response JSON thì không.
         assert!(!r.body.windows(4).any(|w| w == b"cid."));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_non_loopback_host() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h("GET", "/api/status", "", &[("host", "evil.com")]));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "bad_host");
+    }
+
+    #[test]
+    fn rejects_missing_host() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h("GET", "/", "", &[]));
+        assert_eq!(r.status, 400);
+    }
+
+    #[test]
+    fn rejects_missing_csrf_header() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h(
+            "POST",
+            "/api/auth/login",
+            "",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+    }
+
+    #[test]
+    fn rejects_non_loopback_origin() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h(
+            "POST",
+            "/api/auth/login",
+            "",
+            &[
+                ("host", "127.0.0.1:18766"),
+                (REQ_HEADER, "1"),
+                ("origin", "http://evil.com"),
+            ],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "bad_origin");
+    }
+
+    #[test]
+    fn allows_loopback_origin_and_host_variants() {
+        let mut v = view(Fake::default());
+        for host in ["127.0.0.1:18766", "localhost:18766", "[::1]:18766"] {
+            let r = v.handle(&req_h(
+                "GET",
+                "/api/status",
+                "",
+                &[
+                    (("host"), host),
+                    (REQ_HEADER, "1"),
+                    ("origin", "http://127.0.0.1:18766"),
+                ],
+            ));
+            assert_eq!(r.status, 200, "host {host}");
+        }
+    }
+
+    #[test]
+    fn index_html_ships_csrf_header_and_full_flow_buttons() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h("GET", "/", "", &[("host", "localhost:18766")]));
+        assert_eq!(r.status, 200);
+        assert!(r.body.windows(15).any(|w| w == b"X-SEZOY-Request"));
+        assert!(r.body.windows(11).any(|w| w == b"device/poll"));
+        assert!(r.body.windows(8).any(|w| w == b"api/auth"));
+    }
+
+    #[test]
+    fn host_and_origin_helpers() {
+        assert!(host_is_loopback("127.0.0.1:1"));
+        assert!(host_is_loopback("localhost"));
+        assert!(host_is_loopback("[::1]:8080"));
+        assert!(!host_is_loopback("evil.com"));
+        assert!(!host_is_loopback("[::2]:80"));
+        assert!(origin_is_loopback("http://127.0.0.1:9"));
+        assert!(!origin_is_loopback("https://127.0.0.1:9"));
+        assert!(!origin_is_loopback("http://evil.com"));
     }
 }
