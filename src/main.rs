@@ -4,12 +4,16 @@
 //! theo thu tu owner chot.
 //!
 //! Lenh:
-//!   `mok-gen`    sinh cap khoa + `.cer` cho MOK (CSPRNG that)
-//!   `mok-check`  kiem `.cer` (DER hoac EFI_SIGNATURE_LIST) + in fingerprint
+//!   `mok-gen`       sinh cap khoa + `.cer` cho MOK (CSPRNG that)
+//!   `mok-check`     kiem `.cer` (DER hoac EFI_SIGNATURE_LIST) + in fingerprint
+//!   `auth-device`   duyet thiet bi RFC 8628 -> `child_token` -> `sezoy-client.json`
+//!   `auth-login`    dang nhap account/password (`OD-135`) -> `sezoy-client.json`
 //!
-//! **Khong bao gio** ghi private key ra stdout/log; chi ghi theo duong nguoi
-//! dung chi dinh.
+//! **Khong bao gio** ghi private key / token ra stdout/log; chi ghi theo duong
+//! nguoi dung chi dinh. Mat khau doc tu file/stdin, **khong** qua argv.
 
+use sezoy_creator::auth::{AuthEngine, ClientSpec, SaasBackend};
+use sezoy_creator::saas::{CurlTransport, Secret};
 use std::process::ExitCode;
 
 fn usage() {
@@ -17,6 +21,12 @@ fn usage() {
     eprintln!();
     eprintln!("  mok-gen --out-dir <dir>    sinh private.pem + mok.cer + mok.esl");
     eprintln!("  mok-check <file.cer>       kiem `.cer` va in fingerprint");
+    eprintln!();
+    eprintln!("  auth-device --base-url <url> --label <ten> --out-dir <dir> \\");
+    eprintln!("              --resource-id <id> [--mode iscsi|nbd] [--local-bind ip:port]");
+    eprintln!("  auth-login  --base-url <url> --account <acc> --label <ten> \\");
+    eprintln!("              --out-dir <dir> --resource-id <id> \\");
+    eprintln!("              --password-file <path> | --password-stdin");
     eprintln!();
     eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
 }
@@ -30,6 +40,8 @@ fn main() -> ExitCode {
     match a[1].as_str() {
         "mok-gen" => cmd_mok_gen(&a[2..]),
         "mok-check" => cmd_mok_check(&a[2..]),
+        "auth-device" => cmd_auth(&a[2..], AuthMode::Device),
+        "auth-login" => cmd_auth(&a[2..], AuthMode::Password),
         "help" | "--help" | "-h" => {
             usage();
             ExitCode::SUCCESS
@@ -159,5 +171,242 @@ fn cmd_mok_check(args: &[String]) -> ExitCode {
             );
         }
     }
+    ExitCode::SUCCESS
+}
+
+// ───────────────────────────── Xác thực SaaS ─────────────────────────────
+
+#[derive(Clone, Copy)]
+enum AuthMode {
+    /// Duyệt thiết bị RFC 8628 (không cần mật khẩu).
+    Device,
+    /// Đăng nhập account/password để cấp lại `parent_token` (`OD-135`).
+    Password,
+}
+
+/// Tham số CLI của luồng xác thực — **không** chứa token/mật khẩu.
+struct AuthArgs {
+    base_url: String,
+    label: String,
+    out_dir: String,
+    account: Option<String>,
+    password_file: Option<String>,
+    password_stdin: bool,
+    spec: ClientSpec,
+}
+
+fn next_val<'a>(args: &'a [String], i: usize, key: &str) -> Result<&'a str, String> {
+    args.get(i + 1)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("thieu gia tri cho {key}"))
+}
+
+fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
+    let mut base_url = None;
+    let mut label = None;
+    let mut out_dir = None;
+    let mut account = None;
+    let mut password_file = None;
+    let mut password_stdin = false;
+    let mut spec = ClientSpec::default();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        match key {
+            "--base-url" => {
+                base_url = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--label" => {
+                label = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--out-dir" => {
+                out_dir = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--account" => {
+                account = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--password-file" => {
+                password_file = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--password-stdin" => {
+                password_stdin = true;
+                i += 1;
+            }
+            "--ticket-path" => {
+                spec.ticket_path = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--default-connector" => {
+                spec.default_connector = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--mode" => {
+                spec.mode = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--resource-id" => {
+                spec.resource_id = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--local-bind" => {
+                spec.local_bind = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--connect-timeout" => {
+                spec.connect_timeout_sec = next_val(args, i, key)?
+                    .parse()
+                    .map_err(|_| "connect-timeout khong phai so".to_string())?;
+                i += 2;
+            }
+            "--tls-min-version" => {
+                spec.tls_min_version = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--log-level" => {
+                spec.log_level = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            "--ready-dir" => {
+                spec.ready_dir = next_val(args, i, key)?.to_string();
+                i += 2;
+            }
+            other => return Err(format!("tham so la: {other}")),
+        }
+    }
+    Ok(AuthArgs {
+        base_url: base_url.ok_or("thieu --base-url")?,
+        label: label.ok_or("thieu --label")?,
+        out_dir: out_dir.ok_or("thieu --out-dir")?,
+        account,
+        password_file,
+        password_stdin,
+        spec,
+    })
+}
+
+/// Đọc mật khẩu từ `--password-file` hoặc stdin; **không** nhận qua argv.
+fn read_password(file: Option<&str>, stdin: bool) -> Result<String, String> {
+    let raw = match (file, stdin) {
+        (Some(p), _) => {
+            std::fs::read_to_string(p).map_err(|e| format!("khong doc duoc {p}: {e}"))?
+        }
+        (None, true) => {
+            use std::io::Read as _;
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .map_err(|e| format!("doc stdin loi: {e}"))?;
+            s
+        }
+        (None, false) => return Err("thieu --password-file hoac --password-stdin".to_string()),
+    };
+    let pw = raw.trim_end_matches(|c| c == '\r' || c == '\n').to_string();
+    if pw.is_empty() {
+        return Err("mat khau rong".to_string());
+    }
+    Ok(pw)
+}
+
+/// `auth-device` / `auth-login` — dùng chung `AuthEngine` (một máy trạng thái).
+fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
+    let a = match parse_auth_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[auth] {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Mật khẩu chỉ đọc khi cần; giữ trong `Secret` (Debug che giá trị).
+    let password = match mode {
+        AuthMode::Device => None,
+        AuthMode::Password => match a.account.as_deref() {
+            None => {
+                eprintln!("[auth-login] thieu --account");
+                return ExitCode::from(2);
+            }
+            Some(acc) if acc.trim().is_empty() => {
+                eprintln!("[auth-login] --account rong");
+                return ExitCode::from(2);
+            }
+            Some(_) => match read_password(a.password_file.as_deref(), a.password_stdin) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("[auth-login] {e}");
+                    return ExitCode::from(2);
+                }
+            },
+        },
+    };
+
+    let backend = SaasBackend::new(CurlTransport::default());
+    let mut eng = match AuthEngine::new(backend, a.base_url.clone(), a.label.clone()) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[auth] {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match mode {
+        AuthMode::Device => {
+            let auth = match eng.begin_device_grant() {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("[auth-device] {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            println!("Mo trinh duyet: {}", auth.verification_uri);
+            println!("Nhap ma: {}", auth.user_code);
+            if !auth.verification_uri_complete.is_empty() {
+                println!("Hoac mo: {}", auth.verification_uri_complete);
+            }
+            println!("Dang cho duyet (toi da 900s)...");
+            let wait = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
+            if let Err(e) = eng.await_device_grant(900, wait) {
+                eprintln!("[auth-device] {e}");
+                return ExitCode::from(1);
+            }
+        }
+        AuthMode::Password => {
+            // `parse_auth_args` đã kiểm `account`; đây là nhánh đã chắc có.
+            let acc = a.account.as_deref().unwrap_or_default();
+            let pw = Secret::new(password.unwrap_or_default());
+            if let Err(e) = eng.login_with_password(acc, &pw) {
+                eprintln!("[auth-login] {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if let Err(e) = eng.exchange_child_token(&a.label) {
+        eprintln!("[auth] doi child_token that bai: {e}");
+        return ExitCode::from(1);
+    }
+    let cfg = match eng.client_config(&a.spec) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[auth] {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let dir = std::path::Path::new(&a.out_dir);
+    let path = match eng.write_config(dir, &cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[auth] {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let ready = sezoy_creator::saas::ready_marker_path(&path, &cfg.ready_dir);
+    // KHONG in token; chi duong dan + noi connector se bao san sang.
+    println!("da ghi cau hinh: {}", path.display());
+    println!("connector se ghi bao san sang: {}", ready.display());
     ExitCode::SUCCESS
 }

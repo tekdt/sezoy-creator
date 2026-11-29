@@ -271,6 +271,8 @@ pub enum SaasError {
     InsecureUrl,
     /// Gọi sai thứ tự trong máy trạng thái xác thực (`auth.rs`).
     WrongState(&'static str),
+    /// Cấu hình `sezoy-client.json` không hợp lệ ([`ConfigError`]).
+    Config(ConfigError),
 }
 
 impl fmt::Display for SaasError {
@@ -291,6 +293,7 @@ impl fmt::Display for SaasError {
             SaasError::InvalidGrant => write!(f, "ma thiet bi khong hop le (invalid_grant)"),
             SaasError::InsecureUrl => write!(f, "base_url khong phai https (hoac loopback lab)"),
             SaasError::WrongState(s) => write!(f, "sai thu tu trang thai xac thuc: {s}"),
+            SaasError::Config(e) => write!(f, "cau hinh client khong hop le: {}", e.code()),
         }
     }
 }

@@ -318,6 +318,74 @@ impl<B: AuthBackend> AuthEngine<B> {
         self.state = AuthState::Configured(path.clone());
         Ok(path)
     }
+
+    /// Dựng [`ClientConfig`] từ `child_token` hiện có + [`ClientSpec`].
+    ///
+    /// Chưa qua [`AuthState::HaveChildToken`] ⇒ [`SaasError::WrongState`].
+    /// Validate fail-closed TRƯỚC khi trả về (`SaasError::Config`) để CLI báo
+    /// đúng mã thay vì ghi file hỏng.
+    pub fn client_config(&self, spec: &ClientSpec) -> Result<ClientConfig, SaasError> {
+        let child = match &self.state {
+            AuthState::HaveChildToken(t) => t.clone(),
+            _ => return Err(SaasError::WrongState("chua co child_token")),
+        };
+        let cfg = ClientConfig {
+            saas_url: saas::endpoint(&self.base_url, &spec.ticket_path),
+            bootstrap_token: child,
+            default_connector: spec.default_connector.clone(),
+            mode: spec.mode.clone(),
+            resource_id: spec.resource_id.clone(),
+            local_bind: spec.local_bind.clone(),
+            connect_timeout_sec: spec.connect_timeout_sec,
+            tls_min_version: spec.tls_min_version.clone(),
+            log_level: spec.log_level.clone(),
+            ready_dir: spec.ready_dir.clone(),
+        };
+        cfg.validate().map_err(SaasError::Config)?;
+        Ok(cfg)
+    }
+}
+
+/// Tham số dựng `sezoy-client.json` mà CLI/HTTP view thu từ người dùng.
+///
+/// Tách khỏi [`ClientConfig`] vì phần này **không** chứa token; token lấy từ
+/// [`AuthEngine`] sau khi đổi `child_token`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSpec {
+    /// Đường dẫn endpoint ticket, mặc định `/api/v1/auth/ticket`.
+    pub ticket_path: String,
+    /// Gợi ý connector (`host:port`) — server thật lấy từ ticket.
+    pub default_connector: String,
+    /// `iscsi` (WinPE) hoặc `nbd` (Linux Stage 1).
+    pub mode: String,
+    /// ID tài nguyên opaque do SaaS cấp quyền (bắt buộc).
+    pub resource_id: String,
+    /// `127.0.0.1:<port>` connector bind.
+    pub local_bind: String,
+    /// Timeout kết nối (giây).
+    pub connect_timeout_sec: u64,
+    /// Phiên bản TLS tối thiểu.
+    pub tls_min_version: String,
+    /// Mức log.
+    pub log_level: String,
+    /// Nơi connector ghi `.sezoy-ready`; rỗng = cạnh file config.
+    pub ready_dir: String,
+}
+
+impl Default for ClientSpec {
+    fn default() -> Self {
+        ClientSpec {
+            ticket_path: "/api/v1/auth/ticket".to_string(),
+            default_connector: String::new(),
+            mode: "iscsi".to_string(),
+            resource_id: String::new(),
+            local_bind: "127.0.0.1:13260".to_string(),
+            connect_timeout_sec: 10,
+            tls_min_version: "1.2".to_string(),
+            log_level: "info".to_string(),
+            ready_dir: String::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -626,5 +694,73 @@ mod tests {
             .unwrap();
         assert!(e.exchange_child_token("usb-lab").is_err());
         assert_eq!(e.parent_token().unwrap().expose(), "ptid.ptsecret");
+    }
+
+    fn child_engine() -> AuthEngine<Fake> {
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        f.child = Some(Ok(Secret::new("cid.csecret")));
+        let mut e = engine(f);
+        e.login_with_password("creator-lab", &Secret::new("s3cret"))
+            .unwrap();
+        e.exchange_child_token("usb-lab").unwrap();
+        e
+    }
+
+    #[test]
+    fn client_config_requires_child_token() {
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        let mut e = engine(f);
+        e.login_with_password("creator-lab", &Secret::new("s3cret"))
+            .unwrap();
+        assert_eq!(
+            e.client_config(&ClientSpec::default()),
+            Err(SaasError::WrongState("chua co child_token"))
+        );
+    }
+
+    #[test]
+    fn client_config_builds_ticket_url_and_accepts_valid_spec() {
+        let e = child_engine();
+        let spec = ClientSpec {
+            resource_id: "res_opaque_123".to_string(),
+            mode: "iscsi".to_string(),
+            local_bind: "127.0.0.1:13260".to_string(),
+            ..ClientSpec::default()
+        };
+        let cfg = e.client_config(&spec).expect("spec hợp lệ");
+        assert_eq!(cfg.saas_url, "https://tekdt.org/api/v1/auth/ticket");
+        assert_eq!(cfg.bootstrap_token.expose(), "cid.csecret");
+        assert_eq!(cfg.mode, "iscsi");
+        assert_eq!(cfg.local_bind, "127.0.0.1:13260");
+    }
+
+    #[test]
+    fn client_config_rejects_missing_resource_id() {
+        let e = child_engine();
+        assert_eq!(
+            e.client_config(&ClientSpec::default()),
+            Err(SaasError::Config(
+                crate::saas::ConfigError::MissingResourceId
+            ))
+        );
+    }
+
+    #[test]
+    fn client_config_rejects_iscsi_default_port() {
+        let e = child_engine();
+        let spec = ClientSpec {
+            resource_id: "res_1".to_string(),
+            mode: "iscsi".to_string(),
+            local_bind: "127.0.0.1:3260".to_string(),
+            ..ClientSpec::default()
+        };
+        assert_eq!(
+            e.client_config(&spec),
+            Err(SaasError::Config(
+                crate::saas::ConfigError::DefaultPortIscsi
+            ))
+        );
     }
 }
