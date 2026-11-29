@@ -36,6 +36,7 @@ pub mod mkimage;
 pub mod mkmedia;
 pub mod mok;
 pub mod ntfs;
+pub mod saas;
 pub mod sector;
 pub mod table;
 #[cfg(windows)]
