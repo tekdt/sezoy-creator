@@ -59,10 +59,10 @@ pub struct MediaSpec {
     pub strict_hash: bool,
     /// Nếu `Some`, nhúng **script iPXE pha 1** (`ipxeauth::render_phase1`) vào
     /// media dưới tên `ipxe-script.ipxe`. Đây là script chạy khi máy khởi động:
-    /// xác thực child token với SaaS, rồi SaaS trả kết nối trực tiếp tới SEZOY
+    /// xác thực với dịch vụ xác thực, rồi nhận kết nối trực tiếp tới SEZOY
     /// binary (`OD-124`).
     ///
-    /// `None` ⇒ không nhúng (media dùng cho test/lab không có SaaS).
+    /// `None` ⇒ không nhúng (media cho test/lab).
     pub auth: Option<crate::ipxeauth::SaasAuth>,
 }
 
@@ -290,7 +290,7 @@ where
         );
     }
 
-    // --- 3b. Script iPXE pha 1 (xác thực SaaS) ---
+    // --- 3b. Script iPXE pha 1 (xac thuc) ---
     if let Some(auth) = &spec.auth {
         let phase1 = crate::ipxeauth::render_phase1(auth);
         put(

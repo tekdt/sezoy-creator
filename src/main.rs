@@ -1,6 +1,6 @@
 //! `sezoy-creator` — Bootstrap Creator CLI.
 //!
-//! Giai doan hien tai: **module core** (`OD-107`/`OD-108`). GUI va SaaS se lam sau
+//! Giai doan hien tai: **module core**. GUI lam sau
 //! theo thu tu owner chot.
 //!
 //! Lenh:

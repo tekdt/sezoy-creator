@@ -1,7 +1,7 @@
 //! `sezoy_creator` — Bootstrap Creator (lib).
 //!
 //! Repo: `github.com/tekdt/sezoy-creator` (private). Thu tu owner chot:
-//! **kien truc → module core + test → SaaS → GUI** (`OD-107`/`OD-108`).
+//! **kien truc → module core + test → dich vu xac thuc → GUI**.
 //!
 //! Module hien co:
 //!   * [`mok`] — sinh/kiem `.cer` cho MOK, dung xuyen suot du an (`OD-110`).

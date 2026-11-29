@@ -222,7 +222,7 @@ pub fn render_prefix_entry(goto: &str) -> String {
 /// Script iPXE sinh sẵn để nhúng vào `.iso`/cấp qua DHCP.
 ///
 /// Đây là mẫu đã **chạy thật** ở `OD-119` trên cả Legacy và UEFI. `server` là
-/// gốc URL của SaaS/backend (ví dụ `https://sezoy.example`).
+/// gốc URL của dịch vụ (ví dụ `https://sezoy.example`).
 pub fn render_ipxe_script(server: &str, child_token: &str) -> String {
     format!(
         "#!ipxe\n\
