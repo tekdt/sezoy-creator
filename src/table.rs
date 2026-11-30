@@ -247,6 +247,15 @@ pub mod gpt {
         0xC7,
     ];
 
+    /// GUID loại "BIOS Boot Partition" (`21686148-6449-6E6F-744E-656564454649`).
+    ///
+    /// GPT không có "MBR gap" bảo đảm như MBR (`OD-150`), nên GRUB2 i386-pc cần
+    /// phân vùng riêng để nhúng `core.img`. UEFI **bỏ qua** phân vùng này.
+    pub const BIOS_BOOT_TYPE: [u8; 16] = [
+        0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x74, 0x65, 0x45, 0x64, 0x49, 0x64,
+        0x65,
+    ];
+
     /// CRC32 (IEEE 802.3, đa thức `0xEDB88320`) — GPT dùng đúng biến thể này.
     pub fn crc32(data: &[u8]) -> u32 {
         let mut c = 0xFFFF_FFFFu32;
