@@ -230,6 +230,22 @@ pub fn ensure(
     Err(FetchError::HashMismatch(last))
 }
 
+/// Tải/kiểm **một danh sách** asset, giữ đúng thứ tự đầu vào.
+///
+/// Mỗi loại fail-closed **riêng** ([`ensure`]); lỗi của loại này **không** chặn
+/// loại khác — CLI in tiếp để người dùng thấy đủ. Dùng cho `fetch-assets` và
+/// `build-media --fetch` (`OD-132`).
+pub fn ensure_all(
+    kinds: &[AssetKind],
+    dir: &Path,
+    download: Downloader<'_>,
+) -> Vec<(AssetKind, Result<Outcome, FetchError>)> {
+    kinds
+        .iter()
+        .map(|&k| (k, ensure(k, dir, download)))
+        .collect()
+}
+
 /// Ghi file **nguyên tử**: tạo `.part` rồi `rename`. Tránh file nửa vời khi
 /// tiến trình bị kill giữa chừng (đã mất thời gian vì lỗi này ở tầng khác).
 pub fn write_atomic(dst: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -349,6 +365,32 @@ mod tests {
             host: "evil.example".into(),
         };
         assert!(e.to_string().contains("CHINH THUC"), "{e}");
+    }
+
+    /// `ensure_all` giữ **đúng thứ tự** đầu vào, và một loại lỗi **không** chặn
+    /// loại khác (mỗi loại fail-closed riêng) — điều kiện để CLI `fetch-assets`
+    /// in được tình trạng của **mọi** asset trong một lượt chạy.
+    #[test]
+    fn ensure_all_is_order_preserving_and_isolates_failures() {
+        let d = tempdir();
+        let dl = |_: &str| Ok(vec![]); // tai "rong" => size sai => HashMismatch
+        let kinds = [
+            AssetKind::GrubShim,       // khong nguon => MustBundle
+            AssetKind::IpxeBinary,     // dong goi san, khong nguon => MustBundle
+            AssetKind::GrubWindowsZip, // co nguon => tai (nhung sai hash => Err)
+        ];
+        let out = ensure_all(&kinds, &d.path, &dl);
+        assert_eq!(out.len(), kinds.len(), "phai tra dung mot muc / asset");
+        assert_eq!(out[0].0, AssetKind::GrubShim);
+        assert_eq!(out[1].0, AssetKind::IpxeBinary);
+        assert_eq!(out[2].0, AssetKind::GrubWindowsZip);
+        assert_eq!(out[0].1, Ok(Outcome::MustBundle));
+        assert_eq!(out[1].1, Ok(Outcome::MustBundle));
+        assert!(
+            matches!(out[2].1, Err(FetchError::HashMismatch(_))),
+            "asset co nguon nhung hash sai phai la HashMismatch, nhan {:?}",
+            out[2].1
+        );
     }
 
     // ---------------- write_atomic ----------------

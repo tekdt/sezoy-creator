@@ -10,13 +10,16 @@
 //!   `auth-login`    dang nhap account/password (`OD-135`) -> `sezoy-client.json`
 //!   `serve`         HTTP view noi bo tren cung `AuthEngine` (`OD-014`)
 //!   `build-media`   dung noi dung phan vung boot tu `--assets-dir` (`CH-1066`)
+//!   `fetch-assets`  gom asset tu nguon CHINH THUC vao `--assets-dir` (`OD-132`)
 //!
 //! **Khong bao gio** ghi private key / token ra stdout/log; chi ghi theo duong
 //! nguoi dung chi dinh. Mat khau doc tu file/stdin, **khong** qua argv.
 
+use sezoy_creator::assets::AssetKind;
 use sezoy_creator::assetsdir::AssetDir;
 use sezoy_creator::auth::{AuthEngine, ClientSpec, SaasBackend};
 use sezoy_creator::bootplan;
+use sezoy_creator::fetch;
 use sezoy_creator::httpview::HttpView;
 use sezoy_creator::media::{self, MediaSpec};
 use sezoy_creator::saas::{ClientConfig, CurlTransport, Secret, WriteError};
@@ -44,10 +47,17 @@ fn usage() {
     eprintln!("  build-media --target <arch>-<bios|uefi[-sb|-nosb]> \\");
     eprintln!("              --assets-dir <dir> --iso <file.ipxe.iso> [--iso ...] \\");
     eprintln!("              --out-dir <dir> [--grub-modules <sub>=<dir>] \\");
-    eprintln!("              [--image <file.img>] [--allow-unpinned] \\");
+    eprintln!("              [--image <file.img>] [--allow-unpinned] [--fetch]");
     eprintln!("              [--base-url <url> --client-config <sezoy-client.json>]");
     eprintln!("              (noi dung phan vung boot; --image chi de kiem cheo/lab)");
     eprintln!("              (--allow-unpinned: chap nhan GRUB2 shim/core chua ghim hash)");
+    eprintln!("              (--fetch: tu tai asset thieu tu nguon CHINH THUC truoc)");
+    eprintln!();
+    eprintln!("  fetch-assets --assets-dir <dir> [--target <arch>-<bios|uefi[-sb|-nosb]>] \\");
+    eprintln!("              [--curl <path>]");
+    eprintln!("              (gom asset tu nguon CHINH THUC (OD-132) theo quy uoc");
+    eprintln!("               <assets-dir>/<ten-ghim>; khong --target => moi asset ghim)");
+    eprintln!("              (chi host trong allowlist, kiem sha256, khong tai khi da co)");
     eprintln!();
     eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
 }
@@ -65,6 +75,7 @@ fn main() -> ExitCode {
         "auth-login" => cmd_auth(&a[2..], AuthMode::Password),
         "serve" => cmd_serve(&a[2..]),
         "build-media" => cmd_build_media(&a[2..]),
+        "fetch-assets" => cmd_fetch_assets(&a[2..]),
         "help" | "--help" | "-h" => {
             usage();
             ExitCode::SUCCESS
@@ -551,6 +562,10 @@ struct MediaArgs {
     image: Option<String>,
     /// Cho phep asset `NotPinned` (GRUB2 shim/core do distro ky) — phai noi ro.
     allow_unpinned: bool,
+    /// Tai asset thieu tu nguon CHINH THUC truoc khi dung media (`OD-132`).
+    fetch: bool,
+    /// Duong dan binary `curl` dung cho `--fetch` (mac dinh theo OS).
+    curl: String,
     base_url: Option<String>,
     client_config: Option<String>,
 }
@@ -564,6 +579,8 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
         modules: Vec::new(),
         image: None,
         allow_unpinned: false,
+        fetch: false,
+        curl: default_curl(),
         base_url: None,
         client_config: None,
     };
@@ -590,6 +607,8 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
             }
             "--image" => a.image = Some(v(&mut i)?),
             "--allow-unpinned" => a.allow_unpinned = true,
+            "--fetch" => a.fetch = true,
+            "--curl" => a.curl = v(&mut i)?,
             "--base-url" => a.base_url = Some(v(&mut i)?),
             "--client-config" => a.client_config = Some(v(&mut i)?),
             other => return Err(format!("tham so la: {other}")),
@@ -629,6 +648,138 @@ fn presence_text(p: &sezoy_creator::assets::Presence) -> String {
     }
 }
 
+/// Duong dan binary `curl` mac dinh theo OS (trung voi `saas::CurlTransport`).
+fn default_curl() -> String {
+    if cfg!(windows) {
+        "curl.exe".to_string()
+    } else {
+        "curl".to_string()
+    }
+}
+
+/// Bo tai that bang `curl` cho [`fetch::ensure`] (`OD-132`).
+///
+/// Chi duoc goi voi URL **da qua allowlist** cua `fetch` (host chinh thuc), nen
+/// URL khong phai bi mat ⇒ de trong argv la chap nhan duoc. `--fail` bien ma HTTP
+/// loi thanh exit != 0; `-L` theo redirect (GitHub Releases chuyen huong).
+fn curl_download(curl: &str) -> impl Fn(&str) -> Result<Vec<u8>, String> + '_ {
+    move |url: &str| {
+        let out = std::process::Command::new(curl)
+            .args(["-sS", "-L", "--fail", "--max-time", "1800", url])
+            .output()
+            .map_err(|e| format!("khong chay duoc `{curl}`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "curl exit {}: {}",
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
+    }
+}
+
+/// `fetch-assets --assets-dir <dir> [--target <id>] [--curl <path>]`
+///
+/// Gom asset tu **nguon CHINH THUC** (`OD-132`) theo dung quy uoc cua
+/// [`sezoy_creator::assetsdir`] (`<assets-dir>/<file_name ghim>`), de
+/// `build-media --assets-dir` dung thang — khong buoc doi ten.
+///
+/// * **Khong** `--target` ⇒ gom **moi** asset ghim (`assets::PINNED`); loai
+///   khong co nguon tai bao `MustBundle` (mac dinh dong goi san).
+/// * Co `--target` ⇒ dung [`sezoy_creator::assets::required_for`] theo `plan`.
+///
+/// Ba bat bien an ninh cua [`fetch::ensure`] **khong** bi noi: chi host trong
+/// `OFFICIAL_HOSTS`, kiem sha256 ghim, khong tai khi da co ban dung.
+fn cmd_fetch_assets(args: &[String]) -> ExitCode {
+    let mut assets_dir: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut curl = default_curl();
+    let mut i = 0usize;
+    while i < args.len() {
+        let k = args[i].as_str();
+        let val = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{k} thieu gia tri"))
+        };
+        let r = match k {
+            "--assets-dir" => val(&mut i).map(|v| assets_dir = Some(v)),
+            "--target" => val(&mut i).map(|v| target = Some(v)),
+            "--curl" => val(&mut i).map(|v| curl = v),
+            other => Err(format!("tham so la: {other}")),
+        };
+        if let Err(e) = r {
+            eprintln!("[fetch-assets] {e}");
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+    let Some(dir) = assets_dir else {
+        eprintln!("[fetch-assets] thieu --assets-dir");
+        return ExitCode::from(2);
+    };
+
+    let kinds: Vec<AssetKind> = match &target {
+        Some(t) => {
+            let tgt = match sezoy_creator::assetsdir::parse_target(t) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("[fetch-assets] {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let plan = match bootplan::plan(&tgt) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[fetch-assets] {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            sezoy_creator::assets::required_for(&plan, tgt.arch)
+        }
+        None => sezoy_creator::assets::PINNED
+            .iter()
+            .map(|p| p.kind)
+            .collect(),
+    };
+
+    println!(
+        "thu muc    {dir}\nso asset   {} (allowlist: {} host)",
+        kinds.len(),
+        fetch::OFFICIAL_HOSTS.len()
+    );
+    let dl = curl_download(&curl);
+    let mut failed = 0usize;
+    let mut bundled = 0usize;
+    for (kind, res) in fetch::ensure_all(&kinds, std::path::Path::new(&dir), &dl) {
+        let file = sezoy_creator::assets::pinned(kind)
+            .map(|p| p.file_name)
+            .unwrap_or("");
+        match res {
+            Ok(fetch::Outcome::AlreadyPresent) => println!("da co      {kind:?}  {file}"),
+            Ok(fetch::Outcome::Fetched { url, bytes }) => {
+                println!("tai OK     {kind:?}  {file}  {bytes} B  <- {url}")
+            }
+            Ok(fetch::Outcome::MustBundle) => {
+                bundled += 1;
+                println!("dong goi   {kind:?}  {file}  (khong co nguon — phai co san trong goi)");
+            }
+            Err(e) => {
+                failed += 1;
+                eprintln!("[fetch-assets] THAT BAI {kind:?}: {e}");
+            }
+        }
+    }
+    if failed > 0 {
+        eprintln!("[fetch-assets] {failed} asset khong lay duoc — kiem mang/nguon");
+        return ExitCode::from(1);
+    }
+    println!("PASS fetch-assets ({bundled} asset phai dong goi san)");
+    ExitCode::SUCCESS
+}
+
 /// `build-media` — dung **noi dung phan vung boot** tu thu muc asset (`CH-1066`).
 ///
 /// Day la tang tren (CLI) goi dung luong core: [`media::layout`] (ham thuan) voi
@@ -664,6 +815,31 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         target.arch, target.firmware, target.secure_boot
     );
     println!("boot       grub={:?} ipxe={:?}", plan.grub, plan.ipxe);
+
+    // 0. (tuy chon) Tai asset thieu tu nguon CHINH THUC truoc khi kiem (`OD-132`).
+    //
+    // Khong fail ngay: buoc 1 kiem LAI tu dia la nguon su that duy nhat, nen
+    // asset tai hong/khong tai duoc se lo ra o buoc 1 nhu moi asset thieu khac.
+    if a.fetch {
+        let kinds = sezoy_creator::assets::required_for(&plan, target.arch);
+        println!(
+            "fetch      tu nguon chinh thuc ({} host)",
+            fetch::OFFICIAL_HOSTS.len()
+        );
+        let dl = curl_download(&a.curl);
+        for (kind, res) in fetch::ensure_all(&kinds, std::path::Path::new(&a.assets_dir), &dl) {
+            match res {
+                Ok(fetch::Outcome::AlreadyPresent) => println!("fetch OK   {kind:?}  da co"),
+                Ok(fetch::Outcome::Fetched { url, bytes }) => {
+                    println!("fetch OK   {kind:?}  {bytes} B  <- {url}")
+                }
+                Ok(fetch::Outcome::MustBundle) => eprintln!(
+                    "[build-media] CANH BAO {kind:?} — khong co nguon tai (phai co san trong --assets-dir)"
+                ),
+                Err(e) => eprintln!("[build-media] fetch {kind:?}: {e}"),
+            }
+        }
+    }
 
     // 1. Asset: chi `Good` (dung size + sha256 ghim) moi duoc dung.
     let adir = AssetDir::new(&a.assets_dir);
