@@ -78,8 +78,15 @@ pub const WINDOWS_MODE: &str = "iscsi";
 /// Mode cho Linux Stage 1 (§6.1).
 pub const LINUX_MODE: &str = "nbd";
 
-/// Cổng iSCSI mặc định — SaaS **từ chối** `local_bind` bằng cổng này (`CH-993`).
-pub const ISCSI_DEFAULT_PORT: u16 = 3260;
+/// Cổng loopback **cố định** cho connector (`CH-1079`) — khớp
+/// `sezoy-core::client_boot::LOCAL_BIND_PORT`. OSD/WinPE và Linux Stage 1 chỉ
+/// kết nối `127.0.0.1:13260`; `13260 ≠ 3260` (cổng iSCSI chuẩn) nên không đụng
+/// target/initiator thật.
+pub const LOCAL_BIND_PORT: u16 = 13260;
+
+/// `local_bind` cố định — creator **luôn** ghi đúng giá trị này, không nhận
+/// cổng khác (`CH-1079`).
+pub const LOCAL_BIND: &str = "127.0.0.1:13260";
 
 /// `interval` mặc định khi server không trả (RFC 8628 khuyến nghị 5 s).
 pub const DEFAULT_INTERVAL_SEC: u64 = 5;
@@ -757,8 +764,8 @@ pub enum ConfigError {
     NonLoopbackBind,
     /// Cổng `0`.
     ZeroPort,
-    /// Mode iSCSI mà `local_bind` dùng cổng mặc định `3260` (`CH-993`).
-    DefaultPortIscsi,
+    /// `local_bind` khác cổng cố định `13260` (`CH-1079`).
+    NonFixedPort,
     /// `resource_id` rỗng.
     MissingResourceId,
     /// `sezoy-client.json` không phải JSON đúng hình dạng (§6.1).
@@ -780,7 +787,7 @@ impl ConfigError {
             ConfigError::BadLocalBind => "config_local_bind",
             ConfigError::NonLoopbackBind => "config_not_loopback",
             ConfigError::ZeroPort => "config_port_zero",
-            ConfigError::DefaultPortIscsi => "config_port_default",
+            ConfigError::NonFixedPort => "config_port_fixed",
             ConfigError::MissingResourceId => "config_resource_id",
             ConfigError::MalformedJson => "config_json",
             ConfigError::UnsupportedSchema => "config_schema",
@@ -810,7 +817,7 @@ pub struct ClientConfig {
     pub mode: String,
     /// ID tài nguyên opaque do SaaS cấp quyền.
     pub resource_id: String,
-    /// `127.0.0.1:<port>` connector bind — nguồn DUY NHẤT cho cổng.
+    /// `127.0.0.1:13260` cố định — connector bind (`CH-1079`).
     pub local_bind: String,
     /// Timeout kết nối (giây).
     pub connect_timeout_sec: u64,
@@ -836,11 +843,11 @@ impl ClientConfig {
         if self.bootstrap_token.public_id().is_none() {
             return Err(ConfigError::BadToken);
         }
-        let mode = parse_mode(&self.mode).ok_or(ConfigError::UnknownMode)?;
+        parse_mode(&self.mode).ok_or(ConfigError::UnknownMode)?;
         if self.resource_id.trim().is_empty() {
             return Err(ConfigError::MissingResourceId);
         }
-        parse_local_bind(&self.local_bind, mode)?;
+        parse_local_bind(&self.local_bind)?;
         Ok(())
     }
 
@@ -1034,8 +1041,8 @@ fn parse_mode(mode: &str) -> Option<&'static str> {
     }
 }
 
-/// `localhost:port` → cổng; chặn host lạ/cổng `0`/cổng mặc định iSCSI.
-fn parse_local_bind(bind: &str, mode: &'static str) -> Result<u16, ConfigError> {
+/// `127.0.0.1:13260` **đúng** cổng cố định (`CH-1079`); chặn host lạ/cổng `0`/cổng khác.
+fn parse_local_bind(bind: &str) -> Result<u16, ConfigError> {
     let bind = bind.trim();
     let (host, port) = bind.rsplit_once(':').ok_or(ConfigError::BadLocalBind)?;
     if !host.trim().eq_ignore_ascii_case("127.0.0.1") {
@@ -1045,8 +1052,8 @@ fn parse_local_bind(bind: &str, mode: &'static str) -> Result<u16, ConfigError> 
     if port == 0 {
         return Err(ConfigError::ZeroPort);
     }
-    if mode == WINDOWS_MODE && port == ISCSI_DEFAULT_PORT {
-        return Err(ConfigError::DefaultPortIscsi);
+    if port != LOCAL_BIND_PORT {
+        return Err(ConfigError::NonFixedPort);
     }
     Ok(port)
 }
@@ -1539,9 +1546,9 @@ mod tests {
         c.bootstrap_token = Secret::new("   ");
         assert_eq!(c.validate(), Err(ConfigError::MissingToken));
 
+        // Mode `nbd` cung dung chung cong co dinh `13260` (`CH-1079`).
         let mut c = valid_config();
         c.mode = "nbd".to_string();
-        c.local_bind = "127.0.0.1:10809".to_string();
         assert!(c.validate().is_ok());
         c.mode = "udp".to_string();
         assert_eq!(c.validate(), Err(ConfigError::UnknownMode));
@@ -1554,12 +1561,14 @@ mod tests {
         c.local_bind = "127.0.0.1:0".to_string();
         assert_eq!(c.validate(), Err(ConfigError::ZeroPort));
 
-        // iSCSI + 3260 bi tu choi (CH-993); NBD + 3260 thi khong bi chan.
+        // Moi cong khac `13260` bi tu choi — ke ca `3260` va `10809` (`CH-1079`).
         let mut c = valid_config();
         c.local_bind = "127.0.0.1:3260".to_string();
-        assert_eq!(c.validate(), Err(ConfigError::DefaultPortIscsi));
+        assert_eq!(c.validate(), Err(ConfigError::NonFixedPort));
+        c.local_bind = "127.0.0.1:10809".to_string();
+        assert_eq!(c.validate(), Err(ConfigError::NonFixedPort));
         c.mode = "nbd".to_string();
-        assert!(c.validate().is_ok());
+        assert_eq!(c.validate(), Err(ConfigError::NonFixedPort));
 
         let mut c = valid_config();
         c.resource_id = "".to_string();
@@ -1660,7 +1669,7 @@ mod tests {
         let err = write_client_config(&dir, &c).unwrap_err();
         assert!(matches!(
             err,
-            WriteError::Invalid(ConfigError::DefaultPortIscsi)
+            WriteError::Invalid(ConfigError::NonFixedPort)
         ));
         assert!(!dir.join(CONFIG_FILE_NAME).exists());
     }

@@ -7,7 +7,6 @@
 //!   --base-url https://tekdt.org \
 //!   --label "may-ky-thuat-01" \
 //!   --resource-id iso_abc123 \
-//!   --local-bind 127.0.0.1:13260 \
 //!   --out-dir X:\Tools
 //! ```
 //!
@@ -29,13 +28,12 @@ struct Args {
     saas_url: String,
     connector: String,
     mode: String,
-    local_bind: String,
     out_dir: PathBuf,
 }
 
 fn usage() -> ExitCode {
     eprintln!("device-grant --base-url <url> --resource-id <id> --out-dir <dir>");
-    eprintln!("  [--label <nhan>] [--mode iscsi|nbd] [--local-bind 127.0.0.1:PORT]");
+    eprintln!("  [--label <nhan>] [--mode iscsi|nbd]");
     eprintln!("  [--saas-url <endpoint ticket>] [--connector <host:port>]");
     ExitCode::from(2)
 }
@@ -48,7 +46,6 @@ fn parse_args() -> Result<Args, ExitCode> {
     let mut saas_url = None;
     let mut connector = "connector-01.tekdt.org:443".to_string();
     let mut mode = WINDOWS_MODE.to_string();
-    let mut local_bind = "127.0.0.1:13260".to_string();
     let mut out_dir = None;
 
     let mut i = 0;
@@ -84,10 +81,6 @@ fn parse_args() -> Result<Args, ExitCode> {
                 mode = need(i)?.to_string();
                 i += 2;
             }
-            "--local-bind" => {
-                local_bind = need(i)?.to_string();
-                i += 2;
-            }
             "--out-dir" => {
                 out_dir = Some(PathBuf::from(need(i)?));
                 i += 2;
@@ -120,7 +113,6 @@ fn parse_args() -> Result<Args, ExitCode> {
         saas_url,
         connector,
         mode,
-        local_bind,
         out_dir,
     })
 }
@@ -184,7 +176,7 @@ fn main() -> ExitCode {
         default_connector: args.connector,
         mode: args.mode,
         resource_id: args.resource_id,
-        local_bind: args.local_bind,
+        local_bind: sezoy_creator::saas::LOCAL_BIND.to_string(),
         connect_timeout_sec: 10,
         tls_min_version: "1.2".to_string(),
         log_level: "info".to_string(),

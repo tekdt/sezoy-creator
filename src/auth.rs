@@ -417,7 +417,7 @@ pub struct ClientSpec {
     pub mode: String,
     /// ID tài nguyên opaque do SaaS cấp quyền (bắt buộc).
     pub resource_id: String,
-    /// `127.0.0.1:<port>` connector bind.
+    /// `127.0.0.1:13260` cố định (`CH-1079`).
     pub local_bind: String,
     /// Timeout kết nối (giây).
     pub connect_timeout_sec: u64,
@@ -436,7 +436,7 @@ impl Default for ClientSpec {
             default_connector: String::new(),
             mode: "iscsi".to_string(),
             resource_id: String::new(),
-            local_bind: "127.0.0.1:13260".to_string(),
+            local_bind: saas::LOCAL_BIND.to_string(),
             connect_timeout_sec: 10,
             tls_min_version: "1.2".to_string(),
             log_level: "info".to_string(),
@@ -938,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn client_config_rejects_iscsi_default_port() {
+    fn client_config_rejects_non_fixed_port() {
         let e = child_engine();
         let spec = ClientSpec {
             resource_id: "res_1".to_string(),
@@ -948,9 +948,7 @@ mod tests {
         };
         assert_eq!(
             e.client_config(&spec),
-            Err(SaasError::Config(
-                crate::saas::ConfigError::DefaultPortIscsi
-            ))
+            Err(SaasError::Config(crate::saas::ConfigError::NonFixedPort))
         );
     }
 }

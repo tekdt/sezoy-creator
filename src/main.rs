@@ -32,7 +32,7 @@ fn usage() {
     eprintln!("  mok-check <file.cer>       kiem `.cer` va in fingerprint");
     eprintln!();
     eprintln!("  auth-device --base-url <url> --label <ten> --out-dir <dir> \\");
-    eprintln!("              --resource-id <id> [--mode iscsi|nbd] [--local-bind ip:port]");
+    eprintln!("              --resource-id <id> [--mode iscsi|nbd]");
     eprintln!("  auth-login  --base-url <url> --account <acc> --label <ten> \\");
     eprintln!("              --out-dir <dir> --resource-id <id> \\");
     eprintln!("              --password-file <path> | --password-stdin");
@@ -308,10 +308,6 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             }
             "--resource-id" => {
                 spec.resource_id = next_val(args, i, key)?.to_string();
-                i += 2;
-            }
-            "--local-bind" => {
-                spec.local_bind = next_val(args, i, key)?.to_string();
                 i += 2;
             }
             "--connect-timeout" => {
