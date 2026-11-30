@@ -76,20 +76,19 @@ fn extract_member(iso: &str, member: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// Sinh core.img i386-pc với prefix `(hd0,1)/boot/grub` + module cần cho nhánh BIOS.
-fn build_core() -> Result<Vec<u8>, String> {
+/// Sinh core.img i386-pc. `prefix` là nơi core tìm `grub.cfg`/module lúc chạy
+/// (MBR: `(hd0,1)/boot/grub`; GPT: `(hd0,2)/boot/grub` vì ESP là phân vùng 2).
+fn build_core(prefix: &str) -> Result<Vec<u8>, String> {
     let out = std::env::temp_dir().join("sezoy-dual-sb-core.img");
     let mods = [
-        "biosdisk", "part_msdos", "fat", "normal", "linux", "echo", "test", "search",
+        "biosdisk", "part_msdos", "part_gpt", "fat", "normal", "linux", "echo", "test", "search",
         "configfile",
     ];
     let mut args: Vec<String> = vec![
         "-O".into(),
         "i386-pc".into(),
         "-p".into(),
-        // GPT: phân vùng 1 = BIOS Boot, phân vùng 2 = ESP. GRUB2 core định danh
-        // phân vùng GPT bằng `gpt<N>` (không phải số trơn).
-        "(hd0,1)/boot/grub".into(),
+        prefix.into(),
         "-o".into(),
         out.to_string_lossy().to_string(),
     ];
@@ -149,7 +148,7 @@ fn layout_mbr(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let mut img = vec![0u8; disk_bytes as usize];
     img[esp_start as usize..esp_start as usize + fat.len()].copy_from_slice(&fat);
 
-    let mut core2 = build_core()?;
+    let mut core2 = build_core("(hd0,1)/boot/grub")?;
     let can = core2.len().div_ceil(SECTOR as usize) * SECTOR as usize;
     core2.resize(can, 0);
     if 512 + core2.len() > esp_start as usize {
@@ -260,12 +259,20 @@ fn layout_gpt(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         .checked_sub(data_lba + 34)
         .ok_or("anh qua nho cho GPT")?;
 
-    let mut core = build_core()?;
+    let mut core = build_core("(hd0,2)/boot/grub")?;
     let can = core.len().div_ceil(SECTOR as usize) * SECTOR as usize;
     core.resize(can, 0);
     if (core.len() as u64) > bios_n * SECTOR {
         return Err("core.img lon hon BIOS Boot".into());
     }
+    // Blocklist của core (0x1F4) mặc định `start=2` — đúng cho MBR (core ở LBA 1,
+    // phần tiếp ở LBA 2). Trên GPT core ở `bios_lba`, nên phần TIẾP THEO là
+    // `bios_lba + 1`. Không patch thì diskboot đọc LBA 2 = bảng GPT ⇒ "GRUB loading..."
+    // treo (đã đo trên USB thật).
+    let core_sectors = (core.len() / SECTOR as usize) as u16;
+    core[0x1F4..0x1F8].copy_from_slice(&((bios_lba + 1) as u32).to_le_bytes());
+    core[0x1F8..0x1FC].copy_from_slice(&0u32.to_le_bytes());
+    core[0x1FC..0x1FE].copy_from_slice(&core_sectors.to_le_bytes());
 
     let mf: Vec<sezoy_creator::mkmedia::MediaFile> = files
         .iter()
