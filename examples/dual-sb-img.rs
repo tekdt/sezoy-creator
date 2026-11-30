@@ -207,13 +207,30 @@ fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
         files.push((format!("boot/grub/i386-pc/{rel}"), b));
     }
     for (dich, nguon) in [
-        ("EFI/BOOT/BOOTX64.EFI", format!(r"{ESP}\EFI\BOOT\BOOTX64.EFI")),
         ("EFI/BOOT/grubx64.efi", format!(r"{ESP}\EFI\BOOT\grubx64.efi")),
         ("EFI/BOOT/shim_ipxe.efi", format!(r"{ESP}\EFI\BOOT\shim_ipxe.efi")),
         ("EFI/BOOT/IPXE.EFI", format!(r"{ESP}\EFI\BOOT\IPXE.EFI")),
         ("boot/ipxe.lkrn", IPXE_LKRN.to_string()),
     ] {
         files.push((dich.to_string(), std::fs::read(&nguon).map_err(|e| format!("{nguon}: {e}"))?));
+    }
+
+    // BOOTX64.EFI — firmware nạp tên này.
+    //  SB ON : shim Canonical (Microsoft ký). Shim bật verifier shim_lock, nên
+    //          chain phải đi qua shim iPXE đã ký (đúng đường OD-111).
+    //  SB OFF: KHÔNG dùng shim. GRUB2 phát hiện shim đã nạp và bật verifier nội
+    //          bộ, từ chối chain IPXE.EFI trần (`bad shim signature`, đã đo — module
+    //          `shim_lock` không có trong bộ GRUB này để tắt). SB tắt thì firmware
+    //          không kiểm chữ ký, nên đặt THẲNG `grubx64.efi` làm BOOTX64.EFI:
+    //          GRUB chạy trực tiếp, verifier không bật, chain IPXE.EFI trần OK.
+    if sb_off {
+        let g = std::fs::read(format!(r"{ESP}\EFI\BOOT\grubx64.efi"))
+            .map_err(|e| format!("grubx64.efi: {e}"))?;
+        files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), g));
+    } else {
+        let s = std::fs::read(format!(r"{ESP}\EFI\BOOT\BOOTX64.EFI"))
+            .map_err(|e| format!("shim: {e}"))?;
+        files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), s));
     }
     // esp.img tách ra FAT (nhánh UEFI chain THẲNG esp.img -> ít tầng).
     let esp_bytes = extract_member(IPXE_ISO, "esp.img")?;
@@ -230,16 +247,7 @@ fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
         sb,
     ))
     .map_err(|e| format!("bootplan: {e}"))?;
-    let mut cfg = sezoy_creator::grubcfg::render_dual(&plan, "/esp.img", "/boot/ipxe.lkrn")?;
-    // SB OFF: GRUB2 `chainloader` có verifier shim_lock nội bộ; chain binary
-    // KHÔNG có chữ ký shim (IPXE.EFI trần) sẽ bị từ chối `Access Denied` khi
-    // firmware không bật SB (đo được). Tắt verifier đó ở nhánh `efi`.
-    if sb_off {
-        cfg = cfg.replace(
-            "    insmod loopback\n",
-            "    insmod loopback\n    insmod shim_lock\n    shim_lock -d\n",
-        );
-    }
+    let cfg = sezoy_creator::grubcfg::render_dual(&plan, "/esp.img", "/boot/ipxe.lkrn")?;
     files.push(("boot/grub/grub.cfg".to_string(), cfg.into_bytes()));
     let entry = sezoy_creator::grubcfg::render_prefix_entry("/boot/grub/grub.cfg");
     files.push(("EFI/ubuntu/grub.cfg".to_string(), entry.into_bytes()));
