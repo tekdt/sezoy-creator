@@ -77,7 +77,7 @@ fn extract_member(iso: &str, member: &str) -> Result<Vec<u8>, String> {
 fn build_core() -> Result<Vec<u8>, String> {
     let out = std::env::temp_dir().join("sezoy-dual-sb-core.img");
     let mods = [
-        "biosdisk", "part_msdos", "part_gpt", "fat", "normal", "linux", "echo", "test", "search",
+        "biosdisk", "part_msdos", "fat", "normal", "linux", "echo", "test", "search",
         "configfile",
     ];
     let mut args: Vec<String> = vec![
@@ -86,7 +86,7 @@ fn build_core() -> Result<Vec<u8>, String> {
         "-p".into(),
         // GPT: phân vùng 1 = BIOS Boot, phân vùng 2 = ESP. GRUB2 core định danh
         // phân vùng GPT bằng `gpt<N>` (không phải số trơn).
-        "(hd0,gpt2)/boot/grub".into(),
+        "(hd0,1)/boot/grub".into(),
         "-o".into(),
         out.to_string_lossy().to_string(),
     ];
@@ -157,48 +157,24 @@ fn run() -> Result<(), String> {
     let tong: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
     println!("{} file / {tong} B", files.len());
 
-    // --- GPT 3 phân vùng: BIOS Boot + ESP + DATA ---
-    // UEFI firmware (VMware, OVMF, máy thật) chỉ boot từ phân vùng ESP trong bảng
-    // **GPT**; với MBR nó nhảy thẳng vào Boot Manager (màn hình xanh) dù đĩa có
-    // FAT hợp lệ. Legacy BIOS trên GPT cần phân vùng BIOS Boot chứa core.img
-    // (`OD-150`). Bảng giá trị đã đo, không suy đoán.
+    // --- MBR: core.img vào "MBR gap" + ESP type 0xEF ---
+    //
+    // ĐO ĐƯỢC (2026-11-30): UEFI **boot được từ MBR** khi phân vùng ESP mang
+    // type **0xEF** (EFI System Partition) — QEMU/OVMF với Secure Boot BẬT +
+    // PK thật nạp shim → GRUB (`$grub_platform=efi`, `$shim_lock=y`). Bản trước
+    // dùng type 0x0E (FAT16 LBA), không đúng chuẩn ESP ⇒ firmware hãng có thể
+    // từ chối. MBR cũng cho Legacy `core.img` vào "MBR gap" (LBA 1..2047), đơn
+    // giản hơn GPT (không cần phân vùng BIOS Boot) và **đã PASS** ở OD-166/167.
     let disk_bytes = IMG_MB * 1024 * 1024;
-    let n_sector = disk_bytes / SECTOR;
-
-    let bios_lba = 2048u64; // căn 1 MiB
-    let bios_n = 2048u64; // 1 MiB cho core.img — dư sức (>31 KiB tối thiểu)
-    let esp_lba = bios_lba + bios_n;
     let esp_bytes = esp_len();
+    let esp_start = PART_LBA as u64 * SECTOR; // 1 MiB — chừa "MBR gap" cho core.img
     let esp_n = esp_bytes.div_ceil(SECTOR);
-    let data_lba = esp_lba + esp_n;
-    // Chừa 34 sector đầu (header + bảng) và 34 sector cuối (dự phòng).
+    let data_lba = PART_LBA as u64 + esp_n;
+    let n_sector = disk_bytes / SECTOR;
     let data_n = n_sector
-        .checked_sub(data_lba + 34)
-        .ok_or("anh qua nho cho GPT")?;
+        .checked_sub(data_lba)
+        .ok_or("anh qua nho")?;
 
-    // core.img (đã pad sector).
-    let core = build_core()?;
-    let mut core2 = core.clone();
-    // core.img có `diskboot` (sector đầu) với blocklist ở 0x1F4. `grub-mkimage`
-    // sinh blocklist `start=2` (đúng cho MBR, core ngay sau LBA1). Trên GPT core
-    // nằm ở `bios_lba`, nên blocklist phải trỏ tới `bios_lba` và bắt đầu core ở
-    // `bios_lba + 1`. Đặt: LBA `bios_lba` = blocklist sector; core data từ
-    // `bios_lba + 1`.
-    let can = core2.len().div_ceil(SECTOR as usize) * SECTOR as usize;
-    core2.resize(can, 0);
-    if (core2.len() / SECTOR as usize) as u64 + 1 > bios_n {
-        return Err("core.img lon hon phan vung BIOS Boot".into());
-    }
-    // Vị trí blocklist trong diskboot của core (offset 0x1F4). Quy ước GRUB2:
-    // diskboot nạp phần core TIẾP THEO ngay sau sector diskboot. Blocklist gốc
-    // `grub-mkimage` sinh `start=2` (tính từ LBA 1); đặt core ở `bios_lba` nên
-    // phần data kế tiếp là `bios_lba + 1`.
-    let core_sectors = (core2.len() / SECTOR as usize) as u16;
-    core2[0x1F4..0x1F8].copy_from_slice(&((bios_lba + 1) as u32).to_le_bytes());
-    core2[0x1F8..0x1FC].copy_from_slice(&0u32.to_le_bytes());
-    core2[0x1FC..0x1FE].copy_from_slice(&core_sectors.to_le_bytes());
-
-    // Nội dung FAT16 của ESP.
     let mf: Vec<sezoy_creator::mkmedia::MediaFile> = files
         .iter()
         .map(|(p, b)| sezoy_creator::mkmedia::MediaFile::new(format!("/{p}"), b.clone()))
@@ -206,78 +182,54 @@ fn run() -> Result<(), String> {
     let fat = sezoy_creator::mkmedia::build_fat16(esp_n * SECTOR, &mf)?;
 
     let mut img = vec![0u8; disk_bytes as usize];
+    img[esp_start as usize..esp_start as usize + fat.len()].copy_from_slice(&fat);
 
-    // core.img vào phân vùng BIOS Boot.
-    let bo = (bios_lba * SECTOR) as usize;
-    img[bo..bo + core2.len()].copy_from_slice(&core2);
+    // core.img @ LBA 1 (ngay sau MBR) — blocklist `start=2` do `grub-mkimage`
+    // sinh là ĐÚNG cho vị trí này; KHÔNG patch (bài học OD-167).
+    let core = build_core()?;
+    let mut core2 = core.clone();
+    let can = core2.len().div_ceil(SECTOR as usize) * SECTOR as usize;
+    core2.resize(can, 0);
+    if 512 + core2.len() > esp_start as usize {
+        return Err("core.img tran vao phan vung ESP".into());
+    }
+    img[512..512 + core2.len()].copy_from_slice(&core2);
 
-    // FAT vào ESP.
-    let eo = (esp_lba * SECTOR) as usize;
-    img[eo..eo + fat.len()].copy_from_slice(&fat);
-
-    // Bảng GPT + header chính + header dự phòng.
-    use sezoy_creator::table::gpt;
-    let mut table = vec![0u8; 128 * 128];
-    gpt::build_entry_into(
-        &mut table, 0, gpt::BIOS_BOOT_TYPE, [0x11; 16],
-        bios_lba, bios_lba + bios_n - 1, "SEZOY_GRUB",
-    );
-    gpt::build_entry_into(
-        &mut table, 1, gpt::ESP_TYPE, [0x22; 16],
-        esp_lba, esp_lba + esp_n - 1, "SEZOY_BOOT",
-    );
-    gpt::build_entry_into(
-        &mut table, 2, gpt::BASIC_DATA_TYPE, [0x33; 16],
-        data_lba, data_lba + data_n - 1, "SEZOY_DATA",
-    );
-
-    let lba_start_build = 34u64;
-    let lba_end_build = n_sector - 34;
-    let mut hdr = gpt::build_header(1, n_sector - 1, 2, 128, lba_start_build, lba_end_build);
-    // CRC header tính trên bảng CHÍNH (bảng dự phòng là bản sao y hệt).
-    gpt::set_crc_header(&mut hdr, &table);
-
-    img[512..1024].copy_from_slice(&hdr);
-    img[1024..1024 + table.len()].copy_from_slice(&table);
-
-    // Header + bảng dự phòng ở cuối đĩa.
-    let mut hdr2 = gpt::build_header(n_sector - 1, 1, n_sector - 33, 128, lba_start_build, lba_end_build);
-    gpt::set_crc_header(&mut hdr2, &table);
-    let bak_hdr = ((n_sector - 1) * SECTOR) as usize;
-    img[bak_hdr..bak_hdr + 512].copy_from_slice(&hdr2);
-    let bak_tbl = ((n_sector - 33) * SECTOR) as usize;
-    img[bak_tbl..bak_tbl + table.len()].copy_from_slice(&table);
-
-    // MBR bảo vệ (loại 0xEE) ở LBA 0 — để firmware/OS thấy đĩa GPT, không phải MBR trống.
-    let ps = 446;
-    img[ps] = 0x00;
-    img[ps + 1..ps + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
-    img[ps + 4] = 0xEE;
-    img[ps + 5..ps + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
-    img[ps + 8..ps + 12].copy_from_slice(&1u32.to_le_bytes());
-    let pm = (n_sector - 1).min(0xFFFFFFFF) as u32;
-    img[ps + 12..ps + 16].copy_from_slice(&pm.to_le_bytes());
-    img[510] = 0x55;
-    img[511] = 0xAA;
-
-    // boot.img: chỉ cần ở MBR cho Legacy. GRUB2 GPT đọc core.img từ phân vùng
-    // BIOS Boot (không phải MBR gap), nên KHÔNG ghi boot.img đè lên MBR bảo vệ.
-    // Legacy trên GPT do firmware BIOS nạp boot code ở MBR -> trỏ tới BIOS Boot.
-    // GRUB2 i386-pc trên GPT cần boot.img trong MBR + core.img ở BIOS Boot.
+    // boot.img 440 B + bảng phân vùng MBR.
     let boot512 = std::fs::read(format!(r"{GRUB_TOOLKIT}\i386-pc\boot.img"))
         .map_err(|e| format!("boot.img: {e}"))?;
     img[..440].copy_from_slice(&boot512[..440]);
-    // kernel_sector = bios_lba (core.img nằm ở phân vùng BIOS Boot).
-    img[0x5C..0x60].copy_from_slice(&(bios_lba as u32).to_le_bytes());
+    img[0x5C..0x60].copy_from_slice(&1u32.to_le_bytes()); // kernel_sector = 1
     img[0x60..0x64].copy_from_slice(&0u32.to_le_bytes());
-    img[0x64] = 0xFF;
-    // Giữ lại signature MBR bảo vệ + bảng phân vùng 0xEE đã ghi ở trên.
+    img[0x64] = 0xFF; // boot_drive = "dia dang boot"
+
+    // p1: ESP type 0xEF (UEFI), active.
+    let p = 446;
+    img[p] = 0x80;
+    img[p + 1..p + 4].copy_from_slice(&[0x01, 0x01, 0x00]);
+    img[p + 4] = sezoy_creator::table::mbr_type::ESP; // 0xEF
+    img[p + 5..p + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    img[p + 8..p + 12].copy_from_slice(&(PART_LBA).to_le_bytes());
+    img[p + 12..p + 16].copy_from_slice(&(esp_n as u32).to_le_bytes());
+
+    // p2: DATA type 0x07.
+    let p2 = 446 + 16;
+    img[p2] = 0x00;
+    img[p2 + 1..p2 + 4].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    img[p2 + 4] = sezoy_creator::table::mbr_type::BASIC_DATA;
+    img[p2 + 5..p2 + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    img[p2 + 8..p2 + 12].copy_from_slice(&(data_lba as u32).to_le_bytes());
+    img[p2 + 12..p2 + 16].copy_from_slice(&(data_n as u32).to_le_bytes());
+
+    img[440..444].copy_from_slice(&0x5E201125u32.to_le_bytes());
+    img[510] = 0x55;
+    img[511] = 0xAA;
 
     let mut f = std::fs::File::create(IMG).map_err(|e| e.to_string())?;
     f.write_all(&img).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     println!(
-        "PASS {IMG} ({} B) GPT: BIOS@{bios_lba}({bios_n}) ESP@{esp_lba}({esp_n}) DATA@{data_lba}({data_n})",
+        "PASS {IMG} ({} B) MBR: ESB(0xEF)@{PART_LBA}({esp_n}) DATA@{data_lba}({data_n}) core@LBA1",
         img.len()
     );
     Ok(())
