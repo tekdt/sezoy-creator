@@ -1166,6 +1166,9 @@ fn cmd_ghi_dia(
         file_boot: &file_boot,
         need_ky_tu: false,
         device_bi_de_assign_ky_tu: None,
+        // CLI chưa cấp core.img/boot.img ⇒ nhánh Legacy MBR bị bỏ (chỉ UEFI).
+        core_img: None,
+        boot_img_440: None,
     };
     println!(
         "ghi dia    {} ({} B) table={:?} datafs={:?}",

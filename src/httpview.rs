@@ -790,6 +790,10 @@ impl<B: AuthBackend> HttpView<B> {
             // Handle còn mở trong `create_media` ⇒ **không** gán ký tự ở bước cuối
             // (`OD-151`): Windows chưa cập nhật bảng phân vùng khi handle mở.
             device_bi_de_assign_ky_tu: None,
+            // Nhánh Legacy (MBR) cần `core.img` + `boot.img`; GUI chưa cấp
+            // (assets không có boot.img/core.img ở đường này) ⇒ chỉ UEFI.
+            core_img: None,
+            boot_img_440: None,
         };
         match self.flow.bat_dau_ghi_dia(yc) {
             Ok(_) => HttpResponse::json(200, &self.flow.json()),

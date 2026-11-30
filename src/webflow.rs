@@ -476,6 +476,8 @@ mod tests {
             table: crate::table::TableKind::Mbr,
             determine_form_data: crate::datafs::DataFs::Fat32,
             label_data: "SEZOY_DATA".to_string(),
+            core_img: None,
+            boot_img_440: None,
             file_boot: vec![(
                 "boot/grub/grub.cfg".to_string(),
                 b"set default=0\n".to_vec(),

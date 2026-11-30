@@ -90,6 +90,8 @@ fn main() {
         file_boot: &file,
         need_ky_tu: false,
         device_bi_de_assign_ky_tu: None,
+        core_img: None,
+        boot_img_440: None,
     };
     let mut td = sezoy_creator::workflow::KhongTheoDoi;
     match sezoy_creator::mediapipe::create_media(&mut t, &y, &mut td) {

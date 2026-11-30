@@ -300,6 +300,10 @@ pub struct YeuCauOwned {
     pub file_boot: Vec<(String, Vec<u8>)>,
     pub need_ky_tu: bool,
     pub device_bi_de_assign_ky_tu: Option<String>,
+    /// `core.img` cho nhánh Legacy MBR (None ⇒ chỉ UEFI).
+    pub core_img: Option<Vec<u8>>,
+    /// `boot.img` 440 B cho MBR sector 0.
+    pub boot_img_440: Option<Vec<u8>>,
 }
 
 impl YeuCauOwned {
@@ -314,6 +318,9 @@ impl YeuCauOwned {
             file_boot: &self.file_boot,
             need_ky_tu: self.need_ky_tu,
             device_bi_de_assign_ky_tu: self.device_bi_de_assign_ky_tu.as_deref(),
+            // Nhánh Legacy (MBR) chưa nối vào job — `None` ⇒ chỉ UEFI.
+            core_img: self.core_img.as_deref(),
+            boot_img_440: self.boot_img_440.as_deref(),
         }
     }
 }
@@ -495,6 +502,8 @@ mod tests {
             )],
             need_ky_tu: false,
             device_bi_de_assign_ky_tu: None,
+        core_img: None,
+        boot_img_440: None,
         }
     }
 

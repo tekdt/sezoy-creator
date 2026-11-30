@@ -78,6 +78,15 @@ pub struct YeuCauMedia<'a> {
     /// `None` (mặc định về mặt logic) ⇒ bỏ qua bước gán ký tự. Phải là `None`
     /// khi handle còn mở, vì Windows chưa cập nhật bảng phân vùng (`OD-151`).
     pub device_bi_de_assign_ky_tu: Option<&'a str>,
+    /// `core.img` cho nhánh Legacy (bắt buộc khi ghi **MBR** mà muốn boot BIOS).
+    ///
+    /// Nhúng vào "MBR gap" (LBA 1..2047, trước ESP @2048). `None` ⇒ bỏ qua
+    /// nhánh Legacy (media vẫn boot UEFI). Không dùng cho GPT ở đây.
+    pub core_img: Option<&'a [u8]>,
+    /// `boot.img` 440 byte của GRUB2 i386-pc — phần mã boot cho MBR sector 0.
+    ///
+    /// `None` ⇒ bước nhúng Legacy bị bỏ (không có mã boot thì BIOS không nạp).
+    pub boot_img_440: Option<&'a [u8]>,
 }
 
 /// Kết quả một lần ghi — đủ để kiểm mà không phải mở lại thiết bị.
@@ -190,8 +199,14 @@ where
     // ---------- 7. GRUB BIOS ----------
     // Media ở đây dùng bảng do ta tự ghi; phần nhúng GRUB BIOS nằm ở
     // [`crate::legacy`] và được tầng gọi thực hiện với `core.img` cụ thể.
-    // Bước vẫn báo tiến độ để thanh chạy liền mạch (bất biến của `workflow`).
     chay.enter(GiaiDoan::NhungGrubBios)?;
+    // MBR: `core.img` vào "MBR gap" (LBA 1..2047), `boot.img` 440 B vào LBA 0.
+    // GPT: phân vùng BIOS Boot riêng do `write_gpt` tạo — nhúng ở đó (chưa nối).
+    if yeu_require.table == TableKind::Mbr {
+        if let (Some(core), Some(boot440)) = (yeu_require.core_img, yeu_require.boot_img_440) {
+            nhung_grub_bios_mbr(device, core, boot440, ss)?;
+        }
+    }
     chay.finish_phase()?;
 
     // ---------- 8. Định dạng DATA — DISPATCH theo lựa chọn ----------
@@ -361,6 +376,56 @@ fn error_io(g: GiaiDoan, e: std::io::Error) -> WorkflowError {
         phase: g,
         reason_do: e.to_string(),
     }
+}
+
+/// Nhúng GRUB2 i386-pc vào **MBR gap** (LBA 1..2047) cho nhánh Legacy.
+///
+/// `boot.img` (440 B) vào LBA 0 với `kernel_sector=1`; `core.img` từ LBA 1,
+/// blocklist `start=2` (phần còn lại ngay sau diskboot). Giữ nguyên bảng phân
+/// vùng MBR đã ghi (`440..512`). Dùng lại `legacy::patch_boot_img/patch_blocklist`.
+///
+/// ⚠️ Đây là đường MBR; trên GPT dùng phân vùng BIOS Boot (chưa nối ở đây).
+fn nhung_grub_bios_mbr<D: Read + Write + Seek>(
+    d: &mut D,
+    core: &[u8],
+    boot440: &[u8],
+    ss: u64,
+) -> Result<(), WorkflowError> {
+    let g = GiaiDoan::NhungGrubBios;
+    let core_sectors = (core.len() as u64).div_ceil(ss);
+    // Phải vừa gap: LBA 1..2047 = 2047 sector.
+    if core_sectors > 2046 {
+        return Err(WorkflowError::GiaiDoanThatBai {
+            phase: g,
+            reason_do: format!("core.img {core_sectors} sector — vuot MBR gap (2046)"),
+        });
+    }
+    // 1. Ghi core.img từ LBA 1 (đã pad cho tròn sector).
+    let mut core_pad = core.to_vec();
+    core_pad.resize((core_sectors * ss) as usize, 0);
+    d.seek(SeekFrom::Start(ss)).map_err(|e| error_io(g, e))?;
+    d.write_all(&core_pad).map_err(|e| error_io(g, e))?;
+
+    // 2. Đọc bảng phân vùng hiện có (440..512) để giữ lại.
+    let mut mbr = [0u8; 512];
+    d.seek(SeekFrom::Start(0)).map_err(|e| error_io(g, e))?;
+    d.read_exact(&mut mbr).map_err(|e| error_io(g, e))?;
+    let mbr_goc = &mbr[440..512];
+
+    // 3. MBR sector 0: 440 byte mã boot + kernel_sector=1 + giữ bảng phân vùng
+    //    + chữ ký 55AA. (Tự ghép; `patch_boot_img` cần boot.img đủ 512 B, ta
+    //    chỉ có 440 B mã boot.)
+    let mut s0 = [0u8; 512];
+    s0[..440].copy_from_slice(boot440);
+    s0[0x5C..0x60].copy_from_slice(&1u32.to_le_bytes()); // kernel_sector = 1
+    s0[0x60..0x64].copy_from_slice(&0u32.to_le_bytes()); // high = 0
+    s0[0x64] = 0xFF; // boot_drive = firmware
+    s0[440..512].copy_from_slice(mbr_goc);
+    s0[510] = 0x55;
+    s0[511] = 0xAA;
+    d.seek(SeekFrom::Start(0)).map_err(|e| error_io(g, e))?;
+    d.write_all(&s0).map_err(|e| error_io(g, e))?;
+    Ok(())
 }
 
 /// Ghi bảng phân vùng (GPT hoặc MBR) với **đúng hai** phân vùng: ESP + DATA.
@@ -683,16 +748,41 @@ mod tests {
             table: TableKind::Mbr,
             determine_form_data: DataFs::Ntfs,
             label_data: "SEZOY_DATA",
+            core_img: None,
+            boot_img_440: None,
             file_boot: file,
             need_ky_tu: false,
             device_bi_de_assign_ky_tu: None,
         }
     }
 
-    /// **Bất biến quan trọng nhất**: media 256 MiB phải có **CẢ HAI** phân vùng.
+    /// Bất biến quan trọng nhất**: media 256 MiB phải có **CẢ HAI** phân vùng.
     ///
     /// Lỗi `OD-158`: USB 4 GB chỉ có ESP vì phân vùng DATA không bao giờ được
     /// tạo. Test này ghim rằng DATA luôn tồn tại và luôn được định dạng.
+    #[test]
+    fn mbr_legacy_embed_writes_core_and_boot_img() {
+        // `core.img` giả 4 sector, `boot.img` 440 B đặc trưng.
+        let core = vec![0xAAu8; 4 * 512];
+        let mut boot = vec![0u8; 440];
+        boot[0] = 0xEB; // mã boot GRUB
+        let file = vec![("boot/grub/grub.cfg".to_string(), b"echo x\n".to_vec())];
+        let mut d = DiaGia::moi(256 * 1024 * 1024);
+        let mut y = yeu_require(&file);
+        y.core_img = Some(&core);
+        y.boot_img_440 = Some(&boot);
+        let mut td = crate::workflow::KhongTheoDoi;
+        create_media(&mut d, &y, &mut td).expect("create_media");
+        let img = d.b;
+        // LBA 0: mã boot + kernel_sector=1 + 55AA.
+        assert_eq!(img[0], 0xEB, "boot.img phai o LBA0");
+        assert_eq!(u32::from_le_bytes([img[0x5C], img[0x5D], img[0x5E], img[0x5F]]), 1);
+        assert_eq!(&img[510..512], &[0x55, 0xAA]);
+        // LBA 1..5: core.img (0xAA).
+        assert_eq!(img[512], 0xAA, "core.img phai bat dau LBA 1");
+        assert_eq!(img[5 * 512 - 1], 0xAA);
+    }
+
     #[test]
     fn always_creates_both_esp_and_data() {
         let file = vec![(
