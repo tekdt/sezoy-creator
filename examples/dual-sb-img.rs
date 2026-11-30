@@ -32,6 +32,9 @@ use std::io::Write;
 
 const SECTOR: u64 = 512;
 const IMG: &str = r"D:\sezoy-lab\partres\out\dual-sb.img";
+const IMG_GPT: &str = r"D:\sezoy-lab\partres\out\dual-sb-gpt.img";
+const IMG_SBOFF: &str = r"D:\sezoy-lab\partres\out\dual-sboff.img";
+const IMG_GPT_SBOFF: &str = r"D:\sezoy-lab\partres\out\dual-sboff-gpt.img";
 const IMG_MB: u64 = 128;
 const PART_LBA: u32 = 2048;
 
@@ -102,78 +105,40 @@ fn build_core() -> Result<Vec<u8>, String> {
 }
 
 fn run() -> Result<(), String> {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let args: Vec<String> = std::env::args().collect();
+    // --sb-off : ảnh cho Secure Boot TẮT. `chainloader` của GRUB2 CÓ verifier
+    // shim_lock: khi chain một binary KHÔNG có chữ ký shim (IPXE.EFI trần) mà
+    // firmware KHÔNG bật SB, GRUB từ chối (`Access Denied`, đã đo). Phải `insmod
+    // shim_lock; shim_lock -d` để tắt verifier đó.
+    let sb_off = args.iter().any(|a| a == "--sb-off");
+    let gpt = args.iter().any(|a| a == "--gpt");
+    let files = build_files(sb_off)?;
+    let out = match (gpt, sb_off) {
+        (false, false) => IMG,
+        (false, true) => IMG_SBOFF,
+        (true, false) => IMG_GPT,
+        (true, true) => IMG_GPT_SBOFF,
+    };
+    let img = if gpt { layout_gpt(&files)? } else { layout_mbr(&files)? };
+    write_img(out, &img)?;
+    println!("PASS {out} ({} B) {}", img.len(), if gpt { "GPT" } else { "MBR" });
+    Ok(())
+}
 
-    // --- Module GRUB2 cho UEFI: tail vao /boot/grub/x86_64-efi ---
-    let mod_dir = format!(r"{ESP}\boot\grub\x86_64-efi");
-    let mut mods = Vec::new();
-    walk(std::path::Path::new(&mod_dir), std::path::Path::new(&mod_dir), &mut mods);
-    for (rel, b) in mods {
-        files.push((format!("boot/grub/x86_64-efi/{rel}"), b));
-    }
+fn write_img(path: &str, img: &[u8]) -> Result<(), String> {
+    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    f.write_all(img).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())
+}
 
-    // --- Module i386-pc (nhánh BIOS) ---
-    let bios_mod = format!(r"{GRUB_TOOLKIT}\i386-pc");
-    let mut bm = Vec::new();
-    walk(std::path::Path::new(&bios_mod), std::path::Path::new(&bios_mod), &mut bm);
-    for (rel, b) in bm {
-        files.push((format!("boot/grub/i386-pc/{rel}"), b));
-    }
-
-    // --- Chuỗi shim ĐÃ KÝ (đường OD-111) ---
-    // BOOTX64.EFI = shim GRUB (Canonical, MS ký); nó nạp grubx64.efi cùng thư mục.
-    // $prefix nhúng sẵn = /EFI/ubuntu -> phải đặt grub.cfg Ở ĐÓ.
-    for (dich, nguon) in [
-        ("EFI/BOOT/BOOTX64.EFI", format!(r"{ESP}\EFI\BOOT\BOOTX64.EFI")),
-        ("EFI/BOOT/grubx64.efi", format!(r"{ESP}\EFI\BOOT\grubx64.efi")),
-        ("EFI/BOOT/shim_ipxe.efi", format!(r"{ESP}\EFI\BOOT\shim_ipxe.efi")),
-        ("EFI/BOOT/IPXE.EFI", format!(r"{ESP}\EFI\BOOT\IPXE.EFI")),
-        ("boot/ipxe.lkrn", IPXE_LKRN.to_string()),
-    ] {
-        let b = std::fs::read(&nguon).map_err(|e| format!("{nguon}: {e}"))?;
-        files.push((dich.to_string(), b));
-    }
-
-    // esp.img (chứa iPXE EFI + shim iPXE) cho nhánh UEFI chain qua shim.
-    let esp_bytes = extract_member(IPXE_ISO, "esp.img")?;
-    files.push(("esp.img".to_string(), esp_bytes));
-
-    // --- grub.cfg HAI NHANH (SB Bật) ---
-    let plan = sezoy_creator::bootplan::plan(&sezoy_creator::bootplan::Target::new(
-        sezoy_creator::TargetArch::X86_64,
-        sezoy_creator::bootplan::Firmware::Uefi,
-        sezoy_creator::bootplan::SecureBoot::On,
-    ))
-    .map_err(|e| format!("bootplan: {e}"))?;
-
-    // UEFI + SB BẬT: chain shim trong esp.img.
-    let cfg = sezoy_creator::grubcfg::render_dual(&plan, "/esp.img", "/boot/ipxe.lkrn")?;
-    files.push(("boot/grub/grub.cfg".to_string(), cfg.into_bytes()));
-
-    // $prefix Canonical = /EFI/ubuntu -> entry point.
-    let entry = sezoy_creator::grubcfg::render_prefix_entry("/boot/grub/grub.cfg");
-    files.push(("EFI/ubuntu/grub.cfg".to_string(), entry.into_bytes()));
-
-    let tong: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
-    println!("{} file / {tong} B", files.len());
-
-    // --- MBR: core.img vào "MBR gap" + ESP type 0xEF ---
-    //
-    // ĐO ĐƯỢC (2026-11-30): UEFI **boot được từ MBR** khi phân vùng ESP mang
-    // type **0xEF** (EFI System Partition) — QEMU/OVMF với Secure Boot BẬT +
-    // PK thật nạp shim → GRUB (`$grub_platform=efi`, `$shim_lock=y`). Bản trước
-    // dùng type 0x0E (FAT16 LBA), không đúng chuẩn ESP ⇒ firmware hãng có thể
-    // từ chối. MBR cũng cho Legacy `core.img` vào "MBR gap" (LBA 1..2047), đơn
-    // giản hơn GPT (không cần phân vùng BIOS Boot) và **đã PASS** ở OD-166/167.
+/// Bố cục MBR: core.img ở MBR gap (LBA 1..2047), ESP type 0xEF @2048, DATA.
+fn layout_mbr(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let disk_bytes = IMG_MB * 1024 * 1024;
-    let esp_bytes = esp_len();
-    let esp_start = PART_LBA as u64 * SECTOR; // 1 MiB — chừa "MBR gap" cho core.img
-    let esp_n = esp_bytes.div_ceil(SECTOR);
+    let esp_start = PART_LBA as u64 * SECTOR;
+    let esp_n = esp_len().div_ceil(SECTOR);
     let data_lba = PART_LBA as u64 + esp_n;
     let n_sector = disk_bytes / SECTOR;
-    let data_n = n_sector
-        .checked_sub(data_lba)
-        .ok_or("anh qua nho")?;
+    let data_n = n_sector.checked_sub(data_lba).ok_or("anh qua nho")?;
 
     let mf: Vec<sezoy_creator::mkmedia::MediaFile> = files
         .iter()
@@ -184,37 +149,30 @@ fn run() -> Result<(), String> {
     let mut img = vec![0u8; disk_bytes as usize];
     img[esp_start as usize..esp_start as usize + fat.len()].copy_from_slice(&fat);
 
-    // core.img @ LBA 1 (ngay sau MBR) — blocklist `start=2` do `grub-mkimage`
-    // sinh là ĐÚNG cho vị trí này; KHÔNG patch (bài học OD-167).
-    let core = build_core()?;
-    let mut core2 = core.clone();
+    let mut core2 = build_core()?;
     let can = core2.len().div_ceil(SECTOR as usize) * SECTOR as usize;
     core2.resize(can, 0);
     if 512 + core2.len() > esp_start as usize {
-        return Err("core.img tran vao phan vung ESP".into());
+        return Err("core.img tran vao ESP".into());
     }
     img[512..512 + core2.len()].copy_from_slice(&core2);
 
-    // boot.img 440 B + bảng phân vùng MBR.
     let boot512 = std::fs::read(format!(r"{GRUB_TOOLKIT}\i386-pc\boot.img"))
         .map_err(|e| format!("boot.img: {e}"))?;
     img[..440].copy_from_slice(&boot512[..440]);
-    img[0x5C..0x60].copy_from_slice(&1u32.to_le_bytes()); // kernel_sector = 1
+    img[0x5C..0x60].copy_from_slice(&1u32.to_le_bytes());
     img[0x60..0x64].copy_from_slice(&0u32.to_le_bytes());
-    img[0x64] = 0xFF; // boot_drive = "dia dang boot"
+    img[0x64] = 0xFF;
 
-    // p1: ESP type 0xEF (UEFI), active.
     let p = 446;
     img[p] = 0x80;
     img[p + 1..p + 4].copy_from_slice(&[0x01, 0x01, 0x00]);
     img[p + 4] = sezoy_creator::table::mbr_type::ESP; // 0xEF
     img[p + 5..p + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
-    img[p + 8..p + 12].copy_from_slice(&(PART_LBA).to_le_bytes());
+    img[p + 8..p + 12].copy_from_slice(&PART_LBA.to_le_bytes());
     img[p + 12..p + 16].copy_from_slice(&(esp_n as u32).to_le_bytes());
 
-    // p2: DATA type 0x07.
     let p2 = 446 + 16;
-    img[p2] = 0x00;
     img[p2 + 1..p2 + 4].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
     img[p2 + 4] = sezoy_creator::table::mbr_type::BASIC_DATA;
     img[p2 + 5..p2 + 8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
@@ -224,18 +182,139 @@ fn run() -> Result<(), String> {
     img[440..444].copy_from_slice(&0x5E201125u32.to_le_bytes());
     img[510] = 0x55;
     img[511] = 0xAA;
+    Ok(img)
+}
 
-    let mut f = std::fs::File::create(IMG).map_err(|e| e.to_string())?;
-    f.write_all(&img).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    println!(
-        "PASS {IMG} ({} B) MBR: ESB(0xEF)@{PART_LBA}({esp_n}) DATA@{data_lba}({data_n}) core@LBA1",
-        img.len()
-    );
-    Ok(())
+/// Kích thước ESP.
+fn esp_len() -> u64 {
+    64 * 1024 * 1024
 }
 
 /// Kích thước ESP cần cho tập file hiện tại (làm tròn lên 1 MiB, tối thiểu 32 MiB).
-fn esp_len() -> u64 {
-    64 * 1024 * 1024
+
+/// Dựng danh sách file ESP — dùng chung cho MBR và GPT.
+fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mod_dir = format!(r"{ESP}\boot\grub\x86_64-efi");
+    let mut mods = Vec::new();
+    walk(std::path::Path::new(&mod_dir), std::path::Path::new(&mod_dir), &mut mods);
+    for (rel, b) in mods {
+        files.push((format!("boot/grub/x86_64-efi/{rel}"), b));
+    }
+    let bios_mod = format!(r"{GRUB_TOOLKIT}\i386-pc");
+    let mut bm = Vec::new();
+    walk(std::path::Path::new(&bios_mod), std::path::Path::new(&bios_mod), &mut bm);
+    for (rel, b) in bm {
+        files.push((format!("boot/grub/i386-pc/{rel}"), b));
+    }
+    for (dich, nguon) in [
+        ("EFI/BOOT/BOOTX64.EFI", format!(r"{ESP}\EFI\BOOT\BOOTX64.EFI")),
+        ("EFI/BOOT/grubx64.efi", format!(r"{ESP}\EFI\BOOT\grubx64.efi")),
+        ("EFI/BOOT/shim_ipxe.efi", format!(r"{ESP}\EFI\BOOT\shim_ipxe.efi")),
+        ("EFI/BOOT/IPXE.EFI", format!(r"{ESP}\EFI\BOOT\IPXE.EFI")),
+        ("boot/ipxe.lkrn", IPXE_LKRN.to_string()),
+    ] {
+        files.push((dich.to_string(), std::fs::read(&nguon).map_err(|e| format!("{nguon}: {e}"))?));
+    }
+    // esp.img tách ra FAT (nhánh UEFI chain THẲNG esp.img -> ít tầng).
+    let esp_bytes = extract_member(IPXE_ISO, "esp.img")?;
+    files.push(("esp.img".to_string(), esp_bytes));
+
+    let sb = if sb_off {
+        sezoy_creator::bootplan::SecureBoot::Off
+    } else {
+        sezoy_creator::bootplan::SecureBoot::On
+    };
+    let plan = sezoy_creator::bootplan::plan(&sezoy_creator::bootplan::Target::new(
+        sezoy_creator::TargetArch::X86_64,
+        sezoy_creator::bootplan::Firmware::Uefi,
+        sb,
+    ))
+    .map_err(|e| format!("bootplan: {e}"))?;
+    let mut cfg = sezoy_creator::grubcfg::render_dual(&plan, "/esp.img", "/boot/ipxe.lkrn")?;
+    // SB OFF: GRUB2 `chainloader` có verifier shim_lock nội bộ; chain binary
+    // KHÔNG có chữ ký shim (IPXE.EFI trần) sẽ bị từ chối `Access Denied` khi
+    // firmware không bật SB (đo được). Tắt verifier đó ở nhánh `efi`.
+    if sb_off {
+        cfg = cfg.replace(
+            "    insmod loopback\n",
+            "    insmod loopback\n    insmod shim_lock\n    shim_lock -d\n",
+        );
+    }
+    files.push(("boot/grub/grub.cfg".to_string(), cfg.into_bytes()));
+    let entry = sezoy_creator::grubcfg::render_prefix_entry("/boot/grub/grub.cfg");
+    files.push(("EFI/ubuntu/grub.cfg".to_string(), entry.into_bytes()));
+    Ok(files)
+}
+
+/// Bố cục GPT: BIOS Boot @2048 (core.img) + ESP @4096 (type EFI System) + DATA.
+fn layout_gpt(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let disk_bytes = IMG_MB * 1024 * 1024;
+    let n_sector = disk_bytes / SECTOR;
+    let bios_lba = 2048u64;
+    let bios_n = 2048u64;
+    let esp_lba = bios_lba + bios_n;
+    let esp_n = esp_len().div_ceil(SECTOR);
+    let data_lba = esp_lba + esp_n;
+    let data_n = n_sector
+        .checked_sub(data_lba + 34)
+        .ok_or("anh qua nho cho GPT")?;
+
+    let mut core = build_core()?;
+    let can = core.len().div_ceil(SECTOR as usize) * SECTOR as usize;
+    core.resize(can, 0);
+    if (core.len() as u64) > bios_n * SECTOR {
+        return Err("core.img lon hon BIOS Boot".into());
+    }
+
+    let mf: Vec<sezoy_creator::mkmedia::MediaFile> = files
+        .iter()
+        .map(|(p, b)| sezoy_creator::mkmedia::MediaFile::new(format!("/{p}"), b.clone()))
+        .collect();
+    let fat = sezoy_creator::mkmedia::build_fat16(esp_n * SECTOR, &mf)?;
+
+    let mut img = vec![0u8; disk_bytes as usize];
+    let bo = (bios_lba * SECTOR) as usize;
+    img[bo..bo + core.len()].copy_from_slice(&core);
+    let eo = (esp_lba * SECTOR) as usize;
+    img[eo..eo + fat.len()].copy_from_slice(&fat);
+
+    use sezoy_creator::table::gpt;
+    let mut table = vec![0u8; 128 * 128];
+    gpt::build_entry_into(&mut table, 0, gpt::BIOS_BOOT_TYPE, [0x11; 16],
+        bios_lba, bios_lba + bios_n - 1, "SEZOY_GRUB");
+    gpt::build_entry_into(&mut table, 1, gpt::ESP_TYPE, [0x22; 16],
+        esp_lba, esp_lba + esp_n - 1, "SEZOY_BOOT");
+    gpt::build_entry_into(&mut table, 2, gpt::BASIC_DATA_TYPE, [0x33; 16],
+        data_lba, data_lba + data_n - 1, "SEZOY_DATA");
+
+    let start = 34u64;
+    let end = n_sector - 34;
+    let mut hdr = gpt::build_header(1, n_sector - 1, 2, 128, start, end);
+    gpt::set_crc_header(&mut hdr, &table);
+    img[512..1024].copy_from_slice(&hdr);
+    img[1024..1024 + table.len()].copy_from_slice(&table);
+    let mut hdr2 = gpt::build_header(n_sector - 1, 1, n_sector - 33, 128, start, end);
+    gpt::set_crc_header(&mut hdr2, &table);
+    let bh = ((n_sector - 1) * SECTOR) as usize;
+    img[bh..bh + 512].copy_from_slice(&hdr2);
+    let bt = ((n_sector - 33) * SECTOR) as usize;
+    img[bt..bt + table.len()].copy_from_slice(&table);
+
+    // Protective MBR, boot.img trỏ core.img ở BIOS Boot.
+    let ps = 446;
+    img[ps + 1..ps + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
+    img[ps + 4] = 0xEE;
+    img[ps + 5..ps + 8].copy_from_slice(&[0xFF; 3]);
+    img[ps + 8..ps + 12].copy_from_slice(&1u32.to_le_bytes());
+    img[ps + 12..ps + 16].copy_from_slice(&((n_sector - 1).min(0xFFFFFFFF) as u32).to_le_bytes());
+    let boot512 = std::fs::read(format!(r"{GRUB_TOOLKIT}\i386-pc\boot.img"))
+        .map_err(|e| format!("boot.img: {e}"))?;
+    img[..440].copy_from_slice(&boot512[..440]);
+    img[0x5C..0x60].copy_from_slice(&(bios_lba as u32).to_le_bytes());
+    img[0x60..0x64].copy_from_slice(&0u32.to_le_bytes());
+    img[0x64] = 0xFF;
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    Ok(img)
 }

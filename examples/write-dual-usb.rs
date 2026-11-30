@@ -56,8 +56,10 @@ fn disks() -> Vec<(u32, String, String, u64, String)> {
 }
 
 fn main() {
-    let img = std::fs::read(IMG).unwrap_or_else(|e| die(&format!("doc {IMG}: {e}")));
-    println!("anh: {IMG} ({} B)", img.len());
+    // Cho phép chọn ảnh qua env `SEZOY_WRITE_IMG` (harness ma trận ghi nhiều ảnh).
+    let path = std::env::var("SEZOY_WRITE_IMG").unwrap_or_else(|_| IMG.to_string());
+    let img = std::fs::read(&path).unwrap_or_else(|e| die(&format!("doc {path}: {e}")));
+    println!("anh: {path} ({} B)", img.len());
 
     let ds = disks();
     println!("## Dia vat ly:");
