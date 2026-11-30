@@ -8,13 +8,18 @@
 //!   `mok-check`     kiem `.cer` (DER hoac EFI_SIGNATURE_LIST) + in fingerprint
 //!   `auth-device`   duyet thiet bi RFC 8628 -> `child_token` -> `sezoy-client.json`
 //!   `auth-login`    dang nhap account/password (`OD-135`) -> `sezoy-client.json`
+//!   `serve`         HTTP view noi bo tren cung `AuthEngine` (`OD-014`)
+//!   `build-media`   dung noi dung phan vung boot tu `--assets-dir` (`CH-1066`)
 //!
 //! **Khong bao gio** ghi private key / token ra stdout/log; chi ghi theo duong
 //! nguoi dung chi dinh. Mat khau doc tu file/stdin, **khong** qua argv.
 
+use sezoy_creator::assetsdir::AssetDir;
 use sezoy_creator::auth::{AuthEngine, ClientSpec, SaasBackend};
+use sezoy_creator::bootplan;
 use sezoy_creator::httpview::HttpView;
-use sezoy_creator::saas::{CurlTransport, Secret, WriteError};
+use sezoy_creator::media::{self, MediaSpec};
+use sezoy_creator::saas::{ClientConfig, CurlTransport, Secret, WriteError};
 use std::process::ExitCode;
 
 fn usage() {
@@ -35,6 +40,14 @@ fn usage() {
     eprintln!("              (HTTP view noi bo, chi loopback, OD-014;");
     eprintln!("               tu dong resume sezoy-client.json trong --out-dir)");
     eprintln!();
+    eprintln!("  build-media --target <arch>-<bios|uefi[-sb|-nosb]> \\");
+    eprintln!("              --assets-dir <dir> --iso <file.ipxe.iso> [--iso ...] \\");
+    eprintln!("              --out-dir <dir> [--grub-modules <sub>=<dir>] \\");
+    eprintln!("              [--image <file.img>] [--allow-unpinned] \\");
+    eprintln!("              [--base-url <url> --client-config <sezoy-client.json>]");
+    eprintln!("              (noi dung phan vung boot; --image chi de kiem cheo/lab)");
+    eprintln!("              (--allow-unpinned: chap nhan GRUB2 shim/core chua ghim hash)");
+    eprintln!();
     eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
 }
 
@@ -50,6 +63,7 @@ fn main() -> ExitCode {
         "auth-device" => cmd_auth(&a[2..], AuthMode::Device),
         "auth-login" => cmd_auth(&a[2..], AuthMode::Password),
         "serve" => cmd_serve(&a[2..]),
+        "build-media" => cmd_build_media(&a[2..]),
         "help" | "--help" | "-h" => {
             usage();
             ExitCode::SUCCESS
@@ -508,4 +522,331 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Tham so `build-media` (tang tren, `CH-1066`).
+struct MediaArgs {
+    target: String,
+    assets_dir: String,
+    isos: Vec<String>,
+    out_dir: String,
+    /// Cap `<ten-thu-muc-module>=<thu-muc-nguon>`, lap duoc theo arch.
+    modules: Vec<(String, String)>,
+    image: Option<String>,
+    /// Cho phep asset `NotPinned` (GRUB2 shim/core do distro ky) — phai noi ro.
+    allow_unpinned: bool,
+    base_url: Option<String>,
+    client_config: Option<String>,
+}
+
+fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
+    let mut a = MediaArgs {
+        target: String::new(),
+        assets_dir: String::new(),
+        isos: Vec::new(),
+        out_dir: String::new(),
+        modules: Vec::new(),
+        image: None,
+        allow_unpinned: false,
+        base_url: None,
+        client_config: None,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let k = args[i].as_str();
+        let v = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{k} thieu gia tri"))
+        };
+        match k {
+            "--target" => a.target = v(&mut i)?,
+            "--assets-dir" => a.assets_dir = v(&mut i)?,
+            "--iso" => a.isos.push(v(&mut i)?),
+            "--out-dir" => a.out_dir = v(&mut i)?,
+            "--grub-modules" => {
+                let raw = v(&mut i)?;
+                let (sub, dir) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--grub-modules can dang <sub>=<dir>, nhan `{raw}`"))?;
+                a.modules.push((sub.to_string(), dir.to_string()));
+            }
+            "--image" => a.image = Some(v(&mut i)?),
+            "--allow-unpinned" => a.allow_unpinned = true,
+            "--base-url" => a.base_url = Some(v(&mut i)?),
+            "--client-config" => a.client_config = Some(v(&mut i)?),
+            other => return Err(format!("tham so la: {other}")),
+        }
+        i += 1;
+    }
+    if a.target.is_empty() {
+        return Err("thieu --target".into());
+    }
+    if a.assets_dir.is_empty() {
+        return Err("thieu --assets-dir".into());
+    }
+    if a.isos.is_empty() {
+        return Err("thieu --iso (can it nhat mot .iso iPXE)".into());
+    }
+    if a.out_dir.is_empty() {
+        return Err("thieu --out-dir".into());
+    }
+    if a.base_url.is_some() != a.client_config.is_some() {
+        return Err("--base-url va --client-config phai di CUNG NHAU".into());
+    }
+    Ok(a)
+}
+
+fn presence_text(p: &sezoy_creator::assets::Presence) -> String {
+    use sezoy_creator::assets::Presence;
+    match p {
+        Presence::Missing => "khong co file".to_string(),
+        Presence::Corrupt { actual_sha256 } => {
+            format!(
+                "sai sha256 (thuc: {})",
+                &actual_sha256[..16.min(actual_sha256.len())]
+            )
+        }
+        Presence::Good => "ok".to_string(),
+        Presence::NotPinned => "chua ghim hash".to_string(),
+    }
+}
+
+/// `build-media` — dung **noi dung phan vung boot** tu thu muc asset (`CH-1066`).
+///
+/// Day la tang tren (CLI) goi dung luong core: [`media::layout`] (ham thuan) voi
+/// asset doc tu dia theo quy uoc [`AssetDir`], roi ghi cay file (mac dinh,
+/// `OD-133`) hoac anh FAT+MBR (`--image`, chi de kiem cheo/lab).
+///
+/// `--client-config` gan `MediaSpec::with_saas_auth`: media mang script iPXE
+/// pha 1 voi **chi** `child_token_id` cong khai (`OD-124`); secret khong len media.
+fn cmd_build_media(args: &[String]) -> ExitCode {
+    let a = match parse_media_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[build-media] {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let target = match sezoy_creator::assetsdir::parse_target(&a.target) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[build-media] {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let plan = match bootplan::plan(&target) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[build-media] {e}");
+            return ExitCode::from(2);
+        }
+    };
+    println!(
+        "target     {:?}/{:?}/{:?}",
+        target.arch, target.firmware, target.secure_boot
+    );
+    println!("boot       grub={:?} ipxe={:?}", plan.grub, plan.ipxe);
+
+    // 1. Asset: chi `Good` (dung size + sha256 ghim) moi duoc dung.
+    let adir = AssetDir::new(&a.assets_dir);
+    let mut bad = 0usize;
+    for s in adir.status(&plan, target.arch) {
+        if s.usable() {
+            println!("asset OK   {:?}  {}", s.kind, s.file_name);
+        } else if a.allow_unpinned
+            && s.presence == sezoy_creator::assets::Presence::NotPinned
+            && s.file_present(adir.dir())
+        {
+            // `--allow-unpinned`: nguoi dung da noi ro; van in canh bao de khong
+            // ai tuong file nay da duoc kiem hash.
+            eprintln!(
+                "[build-media] CANH BAO {:?}  {} — CHUA GHIM HASH (da cho phep bang --allow-unpinned)",
+                s.kind, s.file_name
+            );
+        } else {
+            bad += 1;
+            let hint = if s.presence == sezoy_creator::assets::Presence::NotPinned {
+                " — them --allow-unpinned neu chap nhan file do distro ky"
+            } else {
+                ""
+            };
+            eprintln!(
+                "[build-media] KHONG DUNG DUOC {:?} — can `{}` ({}){hint}",
+                s.kind,
+                adir.dir().join(s.file_name).display(),
+                presence_text(&s.presence)
+            );
+        }
+    }
+    if bad > 0 {
+        eprintln!("[build-media] {bad} asset thieu/hong — sua truoc khi dung media");
+        return ExitCode::from(1);
+    }
+
+    // 2. ISO: ten tren media la basename (GRUB `loopback` tim theo $root).
+    let mut isos: Vec<(String, Vec<u8>)> = Vec::new();
+    for p in &a.isos {
+        let path = std::path::Path::new(p);
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => {
+                eprintln!("[build-media] --iso khong hop le: {p}");
+                return ExitCode::from(2);
+            }
+        };
+        let dest = format!("/{name}");
+        if isos.iter().any(|(n, _)| n == &dest) {
+            eprintln!("[build-media] --iso trung ten tren media: {dest}");
+            return ExitCode::from(2);
+        }
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[build-media] doc iso {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        };
+        if data.is_empty() {
+            eprintln!("[build-media] iso rong: {}", path.display());
+            return ExitCode::from(2);
+        }
+        println!("iso        {dest}  {} B", data.len());
+        isos.push((dest, data));
+    }
+
+    // 3. Cay module GRUB2 (neu co) — dat duoi `$prefix` = /boot/grub.
+    let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (sub, dir) in &a.modules {
+        if seen.iter().any(|s| s == sub) {
+            eprintln!("[build-media] --grub-modules lap thu muc `{sub}`");
+            return ExitCode::from(2);
+        }
+        seen.push(sub.clone());
+        match sezoy_creator::assetsdir::read_grub_modules(sub, std::path::Path::new(dir)) {
+            Ok(files) => {
+                println!("modules    /boot/grub/{sub}/  {} file", files.len());
+                extra.extend(files);
+            }
+            Err(e) => {
+                eprintln!("[build-media] {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    // 4. Auth SaaS cho media (chi id cong khai; file phai cung base_url).
+    let auth = match (&a.base_url, &a.client_config) {
+        (None, None) => None,
+        (Some(base), Some(cfg_path)) => {
+            let raw = match std::fs::read_to_string(cfg_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[build-media] doc {cfg_path}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let cfg = match ClientConfig::from_json(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[build-media] {cfg_path}: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let backend = SaasBackend::new(CurlTransport::default());
+            let mut eng = match AuthEngine::new(backend, base.clone(), "creator-media") {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("[build-media] {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(e) = eng.resume_config(std::path::PathBuf::from(cfg_path), &cfg) {
+                eprintln!("[build-media] {e}");
+                return ExitCode::from(1);
+            }
+            match eng.saas_auth() {
+                Some(s) => println!(
+                    "auth       phase-1 script, child_token_id={} (chi id cong khai)",
+                    s.child_token_id
+                ),
+                None => {
+                    eprintln!("[build-media] cau hinh khong co child_token_id — khong dung media");
+                    return ExitCode::from(1);
+                }
+            }
+            Some(eng)
+        }
+        _ => unreachable!("parse_media_args da bat cap --base-url/--client-config"),
+    };
+
+    // 5. Lap noi dung (ham thuan) + kiem ngan sach ESP.
+    let mut spec = MediaSpec::new(target, isos);
+    spec.extra = extra;
+    if let Some(eng) = &auth {
+        spec = spec.with_saas_auth(eng);
+    }
+    let layout = match media::layout(&spec, adir.reader()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[build-media] {e}");
+            return ExitCode::from(1);
+        }
+    };
+    for w in media::sanity_check(&layout.plan, &layout.names()) {
+        eprintln!("[build-media] CANH BAO: {w}");
+    }
+    let total = sezoy_creator::assetsdir::total_bytes(&layout.files);
+    println!(
+        "noi dung   {} file, {} B / {} B (ESP)",
+        layout.files.len(),
+        total,
+        spec.fat_bytes
+    );
+    // 1 MiB du cho bang FAT + root directory; vuot la chac chan hong.
+    const FAT_META_MARGIN: u64 = 1024 * 1024;
+    if total + FAT_META_MARGIN > spec.fat_bytes {
+        eprintln!(
+            "[build-media] noi dung {total} B vuot phan vung boot {} B (tru {FAT_META_MARGIN} B metadata)",
+            spec.fat_bytes
+        );
+        return ExitCode::from(1);
+    }
+
+    // 6. Ghi cay file (mac dinh) — duong `OD-133`, khong ghi anh toan dia.
+    let out = std::path::Path::new(&a.out_dir);
+    match sezoy_creator::assetsdir::write_tree(&layout.files, out) {
+        Ok(n) => println!("da ghi     {n} file -> {}", out.display()),
+        Err(e) => {
+            eprintln!("[build-media] {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    // 7. Anh FAT+MBR tuy chon (kiem cheo bang boot/QEMU).
+    if let Some(img) = &a.image {
+        let built = match layout.pack(spec.fat_bytes, spec.part_start_lba) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[build-media] {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let dst = std::path::Path::new(img);
+        if let Err(e) = sezoy_creator::fetch::write_atomic(dst, &built.image) {
+            eprintln!("[build-media] ghi {}: {e}", dst.display());
+            return ExitCode::from(1);
+        }
+        println!(
+            "image      {}  {} B  sha256={}",
+            dst.display(),
+            built.image.len(),
+            built.sha256
+        );
+    }
+
+    println!("PASS build-media");
+    ExitCode::SUCCESS
 }

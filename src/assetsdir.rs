@@ -1,0 +1,425 @@
+//! `assetsdir.rs` — **thư mục asset** + cây module GRUB cho tầng trên (CLI/HTTP).
+//!
+//! # Vì sao module này tồn tại (`CH-1066`)
+//!
+//! [`crate::media`] lắp media từ `asset_of(AssetKind) -> Option<Vec<u8>>` nhưng
+//! **không có** chỗ nào đọc asset từ đĩa theo cùng một quy ước. Hai example
+//! (`build-usb-content`, `fetch-assets`) mỗi cái tự đặt đường dẫn tuyệt đối
+//! riêng, nên đường sản xuất không dùng lại được.
+//!
+//! Module này chốt **một** quy ước:
+//!
+//! ```text
+//! <assets-dir>/<file_name ghim>       # phẳng, đúng tên trong assets::PINNED
+//! ```
+//!
+//! Đây **chính là** bố cục mà [`crate::fetch::ensure`] ghi ra
+//! ([`crate::assets::PinnedAsset::file_name`]), nên `fetch-assets` lấy về rồi
+//! truyền thẳng `--assets-dir` là dùng được — không có bước đổi tên.
+//!
+//! # Ba tính chất bắt buộc
+//!
+//! 1. **Fail closed:** chỉ asset `Presence::Good` (đúng size + sha256 ghim) mới
+//!    được dùng; thiếu/sai hash đều chặn **trước khi** ghi ra đĩa.
+//!    `Presence::NotPinned` (bảng ghim cố ý để trống — GRUB2 theo distro) cũng
+//!    chặn; tầng gọi chỉ được dùng khi người dùng đã nói rõ (`--allow-unpinned`)
+//!    và **in cảnh báo** — module không tự nới.
+//! 2. **Không tự đoán:** loại asset lấy từ [`crate::assets::required_for`] theo
+//!    [`BootPlan`]; module này không tự thêm/bớt.
+//! 3. **Không path traversal:** đích trong ảnh FAT luôn bắt đầu `/` và không
+//!    chứa `..`/`\`; tên thư mục module nằm trong allowlist của GRUB2.
+
+use std::path::{Path, PathBuf};
+
+use crate::assets::{self, AssetKind, Presence};
+use crate::bootplan::{BootPlan, Firmware, SecureBoot, Target};
+use crate::mkmedia::MediaFile;
+use crate::TargetArch;
+
+/// Tên thư mục module GRUB2 hợp lệ (`$prefix/<tên>/`).
+///
+/// Danh sách lấy từ chính `bootplan` (`GrubFlavor`); giữ ở đây để kiểm tham số
+/// CLI trước khi chạm đĩa.
+pub const GRUB_MODULE_DIRS: &[&str] = &["i386-pc", "i386-efi", "x86_64-efi", "arm64-efi"];
+
+/// Phân giải `--target` của CLI thành [`Target`].
+///
+/// Dạng nhận: `<arch>-<bios|uefi>` với UEFI **bắt buộc** nêu rõ Secure Boot:
+///
+/// * `x86_64-bios`, `i386-bios` (BIOS không có SB)
+/// * `x86_64-uefi-sb`, `x86_64-uefi-nosb`
+/// * `i386-uefi-nosb` (i386 + UEFI + SB bị `bootplan` từ chối)
+/// * `aarch64-uefi-sb`, `aarch64-uefi-nosb` (arm64 không có BIOS)
+///
+/// Alias arch: `amd64`/`x64` -> `x86_64`, `arm64`/`aa64` -> `aarch64`.
+/// UEFI thiếu `-sb`/`-nosb` bị từ chối thay vì đoán — chọn sai làm media không
+/// boot được trên máy bật Secure Boot.
+pub fn parse_target(s: &str) -> Result<Target, String> {
+    let parts: Vec<String> = s
+        .trim()
+        .to_ascii_lowercase()
+        .split('-')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "target `{s}` sai dang — dung <arch>-<bios|uefi>[-sb|-nosb]"
+        ));
+    }
+    let arch = match parts[0].as_str() {
+        "x86_64" | "amd64" | "x64" => TargetArch::X86_64,
+        "i386" | "i686" | "x86" => TargetArch::I386,
+        "aarch64" | "arm64" | "aa64" => TargetArch::Aarch64,
+        other => return Err(format!("arch `{other}` khong ho tro (x86_64|i386|aarch64)")),
+    };
+    match parts[1].as_str() {
+        "bios" => {
+            if parts.len() != 2 {
+                return Err(format!("`{s}`: BIOS khong co Secure Boot, bo phan duoi"));
+            }
+            Ok(Target::new(arch, Firmware::Bios, SecureBoot::NotApplicable))
+        }
+        "uefi" => {
+            let sb = match parts.get(2).map(|p| p.as_str()) {
+                Some("sb") => SecureBoot::On,
+                Some("nosb") => SecureBoot::Off,
+                _ => {
+                    return Err(format!(
+                        "`{s}`: UEFI phai noi ro Secure Boot — them `-sb` hoac `-nosb`"
+                    ))
+                }
+            };
+            if parts.len() != 3 {
+                return Err(format!("`{s}`: qua nhieu phan, dung <arch>-uefi-sb|nosb"));
+            }
+            Ok(Target::new(arch, Firmware::Uefi, sb))
+        }
+        other => Err(format!("firmware `{other}` khong ho tro (bios|uefi)")),
+    }
+}
+
+/// Trạng thái một asset bắt buộc trong thư mục người dùng chỉ định.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetStatus {
+    pub kind: AssetKind,
+    /// Tên file phải có trong `--assets-dir` (rỗng nếu chưa ghim).
+    pub file_name: &'static str,
+    pub presence: Presence,
+}
+
+impl AssetStatus {
+    /// Chỉ `Good` mới dùng được: `Corrupt`/`Missing`/`NotPinned` đều chặn.
+    pub fn usable(&self) -> bool {
+        self.presence == Presence::Good
+    }
+
+    /// File có mặt trên đĩa, **kể cả** khi chưa ghim hash.
+    ///
+    /// Dùng cho nhánh opt-in của CLI (`--allow-unpinned`): tầng gọi phải nói
+    /// rõ là chấp nhận file không kiểm được hash, không được tự đoán.
+    pub fn file_present(&self, dir: &Path) -> bool {
+        !self.file_name.is_empty() && dir.join(self.file_name).is_file()
+    }
+}
+
+/// Thư mục asset phẳng theo [`assets::PinnedAsset::file_name`].
+#[derive(Debug, Clone)]
+pub struct AssetDir {
+    dir: PathBuf,
+}
+
+impl AssetDir {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        AssetDir { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Trạng thái **từng** asset bắt buộc cho `plan`, giữ đúng thứ tự
+    /// [`assets::required_for`] (để thông báo CLI ổn định).
+    ///
+    /// Đọc + kiểm size/sha256 thật ([`crate::fetch::present`]), không chỉ `exists()`.
+    pub fn status(&self, plan: &BootPlan, arch: TargetArch) -> Vec<AssetStatus> {
+        assets::required_for(plan, arch)
+            .into_iter()
+            .map(|kind| AssetStatus {
+                kind,
+                file_name: assets::pinned(kind).map(|p| p.file_name).unwrap_or(""),
+                presence: crate::fetch::present(kind, &self.dir),
+            })
+            .collect()
+    }
+
+    /// Đọc nội dung một asset theo tên ghim. `None` khi thiếu file/chưa ghim.
+    ///
+    /// **Không** kiểm hash ở đây: [`crate::media::layout`] kiểm lần nữa khi
+    /// `strict_hash` (mặc định `true`), và `status()` đã chặn trước đó.
+    pub fn read(&self, kind: AssetKind) -> Option<Vec<u8>> {
+        let pin = assets::pinned(kind)?;
+        std::fs::read(self.dir.join(pin.file_name)).ok()
+    }
+
+    /// Closure để truyền thẳng cho [`crate::media::layout`].
+    pub fn reader(&self) -> impl Fn(AssetKind) -> Option<Vec<u8>> + '_ {
+        move |kind| self.read(kind)
+    }
+}
+
+/// Đọc **cây module GRUB2** và đặt dưới `/boot/grub/<subdir>/`.
+///
+/// `subdir` phải nằm trong [`GRUB_MODULE_DIRS`] — chặn `..`/đường dẫn tuyệt đối
+/// từ tham số CLI. Kết quả sắp xếp theo đường dẫn đích để lần dựng sau giống
+/// hệt lần trước (so sánh/ghim được).
+pub fn read_grub_modules(subdir: &str, dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !GRUB_MODULE_DIRS.contains(&subdir) {
+        return Err(format!(
+            "thu muc module `{subdir}` khong hop le (chi {})",
+            GRUB_MODULE_DIRS.join("|")
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(format!("khong phai thu muc: {}", dir.display()));
+    }
+
+    let mut rel: Vec<PathBuf> = Vec::new();
+    walk(dir, dir, &mut rel)?;
+    rel.sort();
+
+    let mut out = Vec::with_capacity(rel.len());
+    for r in rel {
+        let data = std::fs::read(dir.join(&r))
+            .map_err(|e| format!("doc {}: {e}", dir.join(&r).display()))?;
+        let name = r
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        out.push((format!("/boot/grub/{subdir}/{name}"), data));
+    }
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("doc {}: {e}", dir.display()))?;
+    for e in rd {
+        let e = e.map_err(|e| format!("doc {}: {e}", dir.display()))?;
+        let p = e.path();
+        let ty = e
+            .file_type()
+            .map_err(|e| format!("stat {}: {e}", p.display()))?;
+        if ty.is_dir() {
+            walk(root, &p, out)?;
+        } else if ty.is_file() {
+            let r = p
+                .strip_prefix(root)
+                .map_err(|_| format!("{} nam ngoai {}", p.display(), root.display()))?;
+            out.push(r.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// Tổng số byte nội dung sẽ nằm trên phân vùng boot.
+pub fn total_bytes(files: &[MediaFile]) -> u64 {
+    files.iter().map(|f| f.data.len() as u64).sum()
+}
+
+/// Ghi nội dung media ra **thư mục** (đường `Sidecar`/`OD-133`, không phải ảnh).
+///
+/// Từ chối thư mục đích **không rỗng** để không trộn file của lần dựng trước
+/// (media cũ + mới = cây sai, khó phát hiện). Ghi qua
+/// [`crate::fetch::write_atomic`] (`.part` + rename).
+pub fn write_tree(files: &[MediaFile], out_dir: &Path) -> Result<usize, String> {
+    if out_dir.exists() {
+        if !out_dir.is_dir() {
+            return Err(format!("{} khong phai thu muc", out_dir.display()));
+        }
+        let mut rd =
+            std::fs::read_dir(out_dir).map_err(|e| format!("doc {}: {e}", out_dir.display()))?;
+        if rd.next().is_some() {
+            return Err(format!(
+                "thu muc dich khong rong: {} — xoa truoc khi dung",
+                out_dir.display()
+            ));
+        }
+    }
+    let mut n = 0usize;
+    for f in files {
+        let rel = f
+            .path
+            .strip_prefix('/')
+            .ok_or_else(|| format!("duong dan trong anh phai bat dau `/`: {}", f.path))?;
+        if rel
+            .split('/')
+            .any(|c| c == ".." || c == "." || c.is_empty())
+        {
+            return Err(format!("duong dan trong anh khong hop le: {}", f.path));
+        }
+        if rel.contains('\\') {
+            return Err(format!("duong dan trong anh phai dung `/`: {}", f.path));
+        }
+        let dst = out_dir.join(rel);
+        crate::fetch::write_atomic(&dst, &f.data)
+            .map_err(|e| format!("ghi {}: {e}", dst.display()))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootplan::plan;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("sezoy-assetsdir-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn parse_target_accepts_documented_forms() {
+        let t = parse_target("x86_64-uefi-sb").unwrap();
+        assert_eq!(t.arch, TargetArch::X86_64);
+        assert_eq!(t.firmware, Firmware::Uefi);
+        assert_eq!(t.secure_boot, SecureBoot::On);
+
+        let t = parse_target("AMD64-BIOS").unwrap();
+        assert_eq!(t.arch, TargetArch::X86_64);
+        assert_eq!(t.firmware, Firmware::Bios);
+        assert_eq!(t.secure_boot, SecureBoot::NotApplicable);
+
+        let t = parse_target("arm64-uefi-nosb").unwrap();
+        assert_eq!(t.arch, TargetArch::Aarch64);
+        assert_eq!(t.secure_boot, SecureBoot::Off);
+
+        let t = parse_target("i386-uefi-nosb").unwrap();
+        assert_eq!(t.arch, TargetArch::I386);
+        assert_eq!(t.secure_boot, SecureBoot::Off);
+    }
+
+    #[test]
+    fn parse_target_rejects_ambiguous_or_unknown() {
+        for bad in [
+            "x86_64-uefi",    // thieu lua chon SB
+            "x86_64",         // thieu firmware
+            "mips-bios",      // arch la
+            "x86_64-bios-sb", // BIOS khong co SB
+            "x86_64-uefi-sb-on",
+            "x86_64-efi", // firmware la
+        ] {
+            assert!(parse_target(bad).is_err(), "phai tu choi `{bad}`");
+        }
+    }
+
+    #[test]
+    fn parse_target_combines_with_plan_guards() {
+        // i386 + UEFI + SB: parse duoc, nhung `plan` phai tu choi (D1).
+        let t = parse_target("i386-uefi-sb").unwrap();
+        assert!(plan(&t).is_err());
+        let t = parse_target("aarch64-bios").unwrap();
+        assert!(plan(&t).is_err());
+    }
+
+    #[test]
+    fn status_reports_missing_and_corrupt_without_trusting_names() {
+        let d = tmp("status");
+        // File dung TEN nhung noi dung sai => Corrupt, khong phai Good.
+        std::fs::write(d.join("ipxe.efi"), b"khong phai ipxe").unwrap();
+        let t = parse_target("x86_64-uefi-sb").unwrap();
+        let p = plan(&t).unwrap();
+        let st = AssetDir::new(&d).status(&p, t.arch);
+
+        let ipxe = st.iter().find(|s| s.kind == AssetKind::IpxeBinary).unwrap();
+        assert!(matches!(ipxe.presence, Presence::Corrupt { .. }));
+        assert!(!ipxe.usable());
+
+        let shim = st.iter().find(|s| s.kind == AssetKind::IpxeShim).unwrap();
+        assert_eq!(shim.presence, Presence::Missing);
+        assert!(!st.iter().any(|s| s.usable()));
+
+        // GRUB2 shim chua ghim hash: `file_present` phan anh dung file, khong
+        // bao gio bien `NotPinned` thanh `Good`.
+        let grub_shim = st.iter().find(|s| s.kind == AssetKind::GrubShim).unwrap();
+        assert_eq!(grub_shim.presence, Presence::NotPinned);
+        assert!(!grub_shim.file_present(&d));
+        std::fs::write(d.join("shimx64.efi"), b"shim distro").unwrap();
+        assert!(grub_shim.file_present(&d));
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn reader_uses_pinned_file_name_and_refuses_unknown() {
+        let d = tmp("reader");
+        std::fs::write(d.join("ipxe.efi"), b"noi dung").unwrap();
+        let ad = AssetDir::new(&d);
+        assert_eq!(
+            ad.read(AssetKind::IpxeBinary).as_deref(),
+            Some(&b"noi dung"[..])
+        );
+        assert!(ad.read(AssetKind::GrubShim).is_none());
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn grub_modules_map_under_prefix_and_are_sorted() {
+        let d = tmp("modules");
+        std::fs::create_dir_all(d.join("nested")).unwrap();
+        std::fs::write(d.join("z.mod"), b"z").unwrap();
+        std::fs::write(d.join("nested/a.mod"), b"a").unwrap();
+
+        let files = read_grub_modules("x86_64-efi", &d).unwrap();
+        let names: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "/boot/grub/x86_64-efi/nested/a.mod",
+                "/boot/grub/x86_64-efi/z.mod"
+            ]
+        );
+
+        assert!(read_grub_modules("../etc", &d).is_err());
+        assert!(read_grub_modules("/abs", &d).is_err());
+        assert!(read_grub_modules("x86_64-efi", &d.join("khong-co")).is_err());
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn write_tree_refuses_non_empty_target_and_rejects_bad_paths() {
+        let d = tmp("tree");
+        let files = vec![
+            MediaFile::new("/EFI/BOOT/BOOTX64.EFI", b"x".to_vec()),
+            MediaFile::new("/autoexec.ipxe", b"y".to_vec()),
+        ];
+        assert_eq!(write_tree(&files, &d).unwrap(), 2);
+        assert!(d.join("EFI/BOOT/BOOTX64.EFI").is_file());
+        assert!(write_tree(&files, &d).is_err(), "lan 2 phai tu choi");
+
+        let d2 = tmp("tree-bad");
+        for bad in ["/../x", "/a//b", "/a\\b", "khong-slash"] {
+            let f = vec![MediaFile::new(bad, Vec::new())];
+            assert!(write_tree(&f, &d2).is_err(), "phai tu choi `{bad}`");
+        }
+        let clean = vec![MediaFile::new("/ok/SHORT.TXT", b"ok".to_vec())];
+        assert_eq!(write_tree(&clean, &d2).unwrap(), 1);
+
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
+    }
+
+    #[test]
+    fn total_bytes_sums_content_not_paths() {
+        let files = vec![
+            MediaFile::new("/a", vec![1, 2, 3]),
+            MediaFile::new("/b", vec![4, 5]),
+        ];
+        assert_eq!(total_bytes(&files), 5);
+    }
+}
