@@ -236,6 +236,20 @@ fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
     let esp_bytes = extract_member(IPXE_ISO, "esp.img")?;
     files.push(("esp.img".to_string(), esp_bytes));
 
+    // ĐO: iPXE tự dò `autoexec.ipxe`. Đặt ở GỐC ESP ngoài (phân vùng nó được
+    // chain từ đó) để đo xem iPXE EFI có đọc file này không. Script pha 1 chỉ
+    // in marker rồi exit — để log cho biết nó CÓ chạy hay không.
+    {
+        let saas = std::env::var("SEZOY_SAAS_BASE")
+            .unwrap_or_else(|_| "https://saas.tekdt.org".to_string());
+        let tok = std::env::var("SEZOY_CHILD_TOKEN").unwrap_or_else(|_| "TESTTOKEN".to_string());
+        let auth = sezoy_creator::ipxeauth::SaasAuth::new(&saas, &tok);
+        files.push((
+            "autoexec.ipxe".to_string(),
+            sezoy_creator::ipxeauth::render_phase1(&auth).into_bytes(),
+        ));
+    }
+
     let sb = if sb_off {
         sezoy_creator::bootplan::SecureBoot::Off
     } else {
