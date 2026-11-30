@@ -67,8 +67,28 @@ fn ipxe_lkrn() -> std::path::PathBuf {
 /// `7z` theo nền: Windows là `7z.exe` (mặc định Program Files, đổi qua
 /// `SEZOY_7Z`), Linux là `7zz` (Tools_Linux/7z/7zz hoặc binary trên PATH).
 fn mkimage_tool() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("SEZOY_GRUB_MKIMAGE") {
+        return p.into();
+    }
     let name = if cfg!(windows) { "grub-mkimage.exe" } else { "grub-mkimage" };
-    grub_toolkit().join(name)
+    let in_lab = grub_toolkit().join(name);
+    // Không có trong lab (Linux hay dùng gói `grub-common` của hệ thống) =>
+    // dùng tên trần để OS tìm trên PATH.
+    if in_lab.exists() {
+        in_lab
+    } else {
+        std::path::PathBuf::from(name)
+    }
+}
+
+/// Thư mục module GRUB: bộ trong lab, hoặc `/usr/lib/grub` của bản hệ thống.
+fn grub_module_dir(arch: &str) -> std::path::PathBuf {
+    let in_lab = grub_toolkit().join(arch);
+    if in_lab.exists() {
+        in_lab
+    } else {
+        std::path::PathBuf::from("/usr/lib/grub").join(arch)
+    }
 }
 
 fn seven_zip() -> std::path::PathBuf {
@@ -210,7 +230,7 @@ fn layout_mbr(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     }
     img[512..512 + core2.len()].copy_from_slice(&core2);
 
-    let boot512 = std::fs::read(grub_toolkit().join("i386-pc/boot.img").to_string_lossy().to_string())
+    let boot512 = std::fs::read(grub_module_dir("i386-pc").join("boot.img").to_string_lossy().to_string())
         .map_err(|e| format!("boot.img: {e}"))?;
     img[..440].copy_from_slice(&boot512[..440]);
     img[0x5C..0x60].copy_from_slice(&1u32.to_le_bytes());
@@ -254,7 +274,7 @@ fn build_files(sb_off: bool, universal: bool) -> Result<Vec<(String, Vec<u8>)>, 
     for (rel, b) in mods {
         files.push((format!("boot/grub/x86_64-efi/{rel}"), b));
     }
-    let bios_mod = grub_toolkit().join("i386-pc");
+    let bios_mod = grub_module_dir("i386-pc");
     let mut bm = Vec::new();
     walk(&bios_mod, &bios_mod, &mut bm);
     for (rel, b) in bm {
@@ -402,7 +422,7 @@ fn layout_gpt(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     img[ps + 5..ps + 8].copy_from_slice(&[0xFF; 3]);
     img[ps + 8..ps + 12].copy_from_slice(&1u32.to_le_bytes());
     img[ps + 12..ps + 16].copy_from_slice(&((n_sector - 1).min(0xFFFFFFFF) as u32).to_le_bytes());
-    let boot512 = std::fs::read(grub_toolkit().join("i386-pc/boot.img").to_string_lossy().to_string())
+    let boot512 = std::fs::read(grub_module_dir("i386-pc").join("boot.img").to_string_lossy().to_string())
         .map_err(|e| format!("boot.img: {e}"))?;
     img[..440].copy_from_slice(&boot512[..440]);
     img[0x5C..0x60].copy_from_slice(&(bios_lba as u32).to_le_bytes());
