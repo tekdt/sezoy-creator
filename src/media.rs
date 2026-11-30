@@ -547,7 +547,7 @@ mod tests {
             vec![iso("a.iso")],
         );
         spec.auth = Some(crate::ipxeauth::SaasAuth::new(
-            "https://saas.tekdt.org",
+            "http://child.tekdt.org",
             "PUBTOK",
         ));
         let m = assemble(&spec, provider).unwrap();

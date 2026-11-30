@@ -247,14 +247,19 @@ fn build_files(sb_off: bool, universal: bool) -> Result<Vec<(String, Vec<u8>)>, 
     let esp_bytes = extract_member(IPXE_ISO, "esp.img")?;
     files.push(("esp.img".to_string(), esp_bytes));
 
-    // ĐO: iPXE tự dò `autoexec.ipxe`. Đặt ở GỐC ESP ngoài (phân vùng nó được
-    // chain từ đó) để đo xem iPXE EFI có đọc file này không. Script pha 1 chỉ
-    // in marker rồi exit — để log cho biết nó CÓ chạy hay không.
+    // Script pha 1. ĐÍCH là `http://child.tekdt.org` (KHÔNG https, KHÔNG phải
+    // saas.tekdt.org): iPXE BIOS (undionly.kpxe/ipxe.pxe) KHÔNG có TLS stack
+    // (`src/config/general.h` `#undef DOWNLOAD_PROTO_HTTPS` cho PLATFORM_pcbios),
+    // nên child token phải xác thực qua HTTP. `child.tekdt.org` là edge HTTP
+    // DUY NHẤT, trả `text/plain` + 200 (proxy byte-for-byte sang
+    // https://tekdt.org/auth/<token> phía sau). Xem `OD-127`/`OD-154`,
+    // `docs/SAAS_CONNECTION_PLAN.md` §10, và module PHP
+    // `child.tekdt.org/index.php`. Token/UUID là THAM SỐ, không phải secret.
     {
-        let saas = std::env::var("SEZOY_SAAS_BASE")
-            .unwrap_or_else(|_| "https://saas.tekdt.org".to_string());
+        let base = std::env::var("SEZOY_CHILD_BASE")
+            .unwrap_or_else(|_| "http://child.tekdt.org".to_string());
         let tok = std::env::var("SEZOY_CHILD_TOKEN").unwrap_or_else(|_| "TESTTOKEN".to_string());
-        let auth = sezoy_creator::ipxeauth::SaasAuth::new(&saas, &tok);
+        let auth = sezoy_creator::ipxeauth::SaasAuth::new(&base, &tok);
         files.push((
             "autoexec.ipxe".to_string(),
             sezoy_creator::ipxeauth::render_phase1(&auth).into_bytes(),
