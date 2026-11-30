@@ -31,20 +31,65 @@
 use std::io::Write;
 
 const SECTOR: u64 = 512;
-const IMG: &str = r"D:\sezoy-lab\partres\out\dual-sb.img";
-const IMG_GPT: &str = r"D:\sezoy-lab\partres\out\dual-sb-gpt.img";
-const IMG_SBOFF: &str = r"D:\sezoy-lab\partres\out\dual-sboff.img";
-const IMG_GPT_SBOFF: &str = r"D:\sezoy-lab\partres\out\dual-sboff-gpt.img";
-const IMG_UNIV: &str = r"D:\sezoy-lab\partres\out\univ.img";
-const IMG_UNIV_GPT: &str = r"D:\sezoy-lab\partres\out\univ-gpt.img";
+fn img() -> std::path::PathBuf { out_dir().join("dual-sb.img") }
+fn img_gpt() -> std::path::PathBuf { out_dir().join("dual-sb-gpt.img") }
+fn img_sboff() -> std::path::PathBuf { out_dir().join("dual-sboff.img") }
+fn img_gpt_sboff() -> std::path::PathBuf { out_dir().join("dual-sboff-gpt.img") }
+fn img_univ() -> std::path::PathBuf { out_dir().join("univ.img") }
+fn img_univ_gpt() -> std::path::PathBuf { out_dir().join("univ-gpt.img") }
+// Gốc asset/out lấy từ env khi có (harness), mặc định đường lab. KHÔNG hard-code
+// một nền: dùng `Path` + join, để chạy được cả Windows lẫn Linux.
+fn lab_root() -> std::path::PathBuf {
+    std::env::var("SEZOY_LAB").map(Into::into).unwrap_or_else(|_| {
+        if cfg!(windows) {
+            std::path::PathBuf::from(r"D:\sezoy-lab")
+        } else {
+            std::path::PathBuf::from("/sezoy-lab")
+        }
+    })
+}
+fn out_dir() -> std::path::PathBuf {
+    std::env::var("SEZOY_OUT").map(Into::into).unwrap_or_else(|_| lab_root().join("partres/out"))
+}
+fn esp_dir() -> std::path::PathBuf {
+    lab_root().join("saasboot/esp")
+}
+fn grub_toolkit() -> std::path::PathBuf {
+    lab_root().join("official/grubwin/grub-2.16-for-windows")
+}
+fn ipxe_iso() -> std::path::PathBuf {
+    lab_root().join("ipxe-official/ipxe-x86_64-sb.iso")
+}
+fn ipxe_lkrn() -> std::path::PathBuf {
+    lab_root().join("ipxe-official/ipxe.lkrn")
+}
+
+/// `7z` theo nền: Windows là `7z.exe` (mặc định Program Files, đổi qua
+/// `SEZOY_7Z`), Linux là `7zz` (Tools_Linux/7z/7zz hoặc binary trên PATH).
+fn mkimage_tool() -> std::path::PathBuf {
+    let name = if cfg!(windows) { "grub-mkimage.exe" } else { "grub-mkimage" };
+    grub_toolkit().join(name)
+}
+
+fn seven_zip() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("SEZOY_7Z") {
+        return p.into();
+    }
+    if cfg!(windows) {
+        std::path::PathBuf::from(r"C:\Program Files\7-Zip\7z.exe")
+    } else {
+        // Tools_Linux bundle có sẵn `7zz`; nếu không, dùng `7z`/`7zz` trên PATH.
+        let bundle = std::path::PathBuf::from("/sezoy/Tools_Linux/7z/7zz");
+        if bundle.exists() {
+            bundle
+        } else {
+            std::path::PathBuf::from("7zz")
+        }
+    }
+}
+
 const IMG_MB: u64 = 128;
 const PART_LBA: u32 = 2048;
-
-const ESP: &str = r"D:\sezoy-lab\saasboot\esp";
-const GRUB_TOOLKIT: &str = r"D:\sezoy-lab\official\grubwin\grub-2.16-for-windows";
-const MKIMAGE: &str = r"D:\sezoy-lab\official\grubwin\grub-2.16-for-windows\grub-mkimage.exe";
-const IPXE_ISO: &str = r"D:\sezoy-lab\ipxe-official\ipxe-x86_64-sb.iso";
-const IPXE_LKRN: &str = r"D:\sezoy-lab\ipxe-official\ipxe.lkrn";
 
 fn main() {
     if let Err(e) = run() {
@@ -68,7 +113,7 @@ fn walk(dir: &std::path::Path, goc: &std::path::Path, out: &mut Vec<(String, Vec
 }
 
 fn extract_member(iso: &str, member: &str) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new(r"C:\Program Files\7-Zip\7z.exe")
+    let out = std::process::Command::new(seven_zip())
         .args(["e", "-so", iso, member])
         .output()
         .map_err(|e| format!("7z: {e}"))?;
@@ -95,7 +140,7 @@ fn build_core(prefix: &str) -> Result<Vec<u8>, String> {
         out.to_string_lossy().to_string(),
     ];
     args.extend(mods.iter().map(|s| s.to_string()));
-    let st = std::process::Command::new(MKIMAGE)
+    let st = std::process::Command::new(crate::mkimage_tool())
         .args(&args)
         .output()
         .map_err(|e| format!("grub-mkimage: {e}"))?;
@@ -118,22 +163,22 @@ fn run() -> Result<(), String> {
     let universal = args.iter().any(|a| a == "--universal");
     let files = build_files(sb_off, universal)?;
     let out = if universal {
-        if gpt { IMG_UNIV_GPT } else { IMG_UNIV }
+        if gpt { img_univ_gpt() } else { img_univ() }
     } else {
         match (gpt, sb_off) {
-            (false, false) => IMG,
-            (false, true) => IMG_SBOFF,
-            (true, false) => IMG_GPT,
-            (true, true) => IMG_GPT_SBOFF,
+            (false, false) => img(),
+            (false, true) => img_sboff(),
+            (true, false) => img_gpt(),
+            (true, true) => img_gpt_sboff(),
         }
     };
     let img = if gpt { layout_gpt(&files)? } else { layout_mbr(&files)? };
-    write_img(out, &img)?;
-    println!("PASS {out} ({} B) {}", img.len(), if gpt { "GPT" } else { "MBR" });
+    write_img(&out, &img)?;
+    println!("PASS {} ({} B) {}", out.display(), img.len(), if gpt { "GPT" } else { "MBR" });
     Ok(())
 }
 
-fn write_img(path: &str, img: &[u8]) -> Result<(), String> {
+fn write_img(path: &std::path::Path, img: &[u8]) -> Result<(), String> {
     let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
     f.write_all(img).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())
@@ -165,7 +210,7 @@ fn layout_mbr(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     }
     img[512..512 + core2.len()].copy_from_slice(&core2);
 
-    let boot512 = std::fs::read(format!(r"{GRUB_TOOLKIT}\i386-pc\boot.img"))
+    let boot512 = std::fs::read(grub_toolkit().join("i386-pc/boot.img").to_string_lossy().to_string())
         .map_err(|e| format!("boot.img: {e}"))?;
     img[..440].copy_from_slice(&boot512[..440]);
     img[0x5C..0x60].copy_from_slice(&1u32.to_le_bytes());
@@ -203,23 +248,23 @@ fn esp_len() -> u64 {
 /// Dựng danh sách file ESP — dùng chung cho MBR và GPT.
 fn build_files(sb_off: bool, universal: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mod_dir = format!(r"{ESP}\boot\grub\x86_64-efi");
+    let mod_dir = esp_dir().join("boot/grub/x86_64-efi");
     let mut mods = Vec::new();
-    walk(std::path::Path::new(&mod_dir), std::path::Path::new(&mod_dir), &mut mods);
+    walk(&mod_dir, &mod_dir, &mut mods);
     for (rel, b) in mods {
         files.push((format!("boot/grub/x86_64-efi/{rel}"), b));
     }
-    let bios_mod = format!(r"{GRUB_TOOLKIT}\i386-pc");
+    let bios_mod = grub_toolkit().join("i386-pc");
     let mut bm = Vec::new();
-    walk(std::path::Path::new(&bios_mod), std::path::Path::new(&bios_mod), &mut bm);
+    walk(&bios_mod, &bios_mod, &mut bm);
     for (rel, b) in bm {
         files.push((format!("boot/grub/i386-pc/{rel}"), b));
     }
     for (dich, nguon) in [
-        ("EFI/BOOT/grubx64.efi", format!(r"{ESP}\EFI\BOOT\grubx64.efi")),
-        ("EFI/BOOT/shim_ipxe.efi", format!(r"{ESP}\EFI\BOOT\shim_ipxe.efi")),
-        ("EFI/BOOT/IPXE.EFI", format!(r"{ESP}\EFI\BOOT\IPXE.EFI")),
-        ("boot/ipxe.lkrn", IPXE_LKRN.to_string()),
+        ("EFI/BOOT/grubx64.efi", esp_dir().join("EFI/BOOT/grubx64.efi").to_string_lossy().to_string()),
+        ("EFI/BOOT/shim_ipxe.efi", esp_dir().join("EFI/BOOT/shim_ipxe.efi").to_string_lossy().to_string()),
+        ("EFI/BOOT/IPXE.EFI", esp_dir().join("EFI/BOOT/IPXE.EFI").to_string_lossy().to_string()),
+        ("boot/ipxe.lkrn", ipxe_lkrn().to_string_lossy().to_string()),
     ] {
         files.push((dich.to_string(), std::fs::read(&nguon).map_err(|e| format!("{nguon}: {e}"))?));
     }
@@ -233,18 +278,18 @@ fn build_files(sb_off: bool, universal: bool) -> Result<Vec<(String, Vec<u8>)>, 
     //          không kiểm chữ ký, nên đặt THẲNG `grubx64.efi` làm BOOTX64.EFI:
     //          GRUB chạy trực tiếp, verifier không bật, chain IPXE.EFI trần OK.
     if sb_off && !universal {
-        let g = std::fs::read(format!(r"{ESP}\EFI\BOOT\grubx64.efi"))
+        let g = std::fs::read(esp_dir().join("EFI/BOOT/grubx64.efi").to_string_lossy().to_string())
             .map_err(|e| format!("grubx64.efi: {e}"))?;
         files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), g));
     } else {
         // SB-On VÀ universal đều dùng shim: shim nạp grubx64.efi, GRUB rẽ nhánh
         // lúc chạy (universal) hoặc cố định theo plan (dual).
-        let s = std::fs::read(format!(r"{ESP}\EFI\BOOT\BOOTX64.EFI"))
+        let s = std::fs::read(esp_dir().join("EFI/BOOT/BOOTX64.EFI").to_string_lossy().to_string())
             .map_err(|e| format!("shim: {e}"))?;
         files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), s));
     }
     // esp.img tách ra FAT (nhánh UEFI chain THẲNG esp.img -> ít tầng).
-    let esp_bytes = extract_member(IPXE_ISO, "esp.img")?;
+    let esp_bytes = extract_member(&ipxe_iso().to_string_lossy(), "esp.img")?;
     files.push(("esp.img".to_string(), esp_bytes));
 
     // Script pha 1. ĐÍCH là `http://child.tekdt.org` (KHÔNG https, KHÔNG phải
@@ -357,7 +402,7 @@ fn layout_gpt(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     img[ps + 5..ps + 8].copy_from_slice(&[0xFF; 3]);
     img[ps + 8..ps + 12].copy_from_slice(&1u32.to_le_bytes());
     img[ps + 12..ps + 16].copy_from_slice(&((n_sector - 1).min(0xFFFFFFFF) as u32).to_le_bytes());
-    let boot512 = std::fs::read(format!(r"{GRUB_TOOLKIT}\i386-pc\boot.img"))
+    let boot512 = std::fs::read(grub_toolkit().join("i386-pc/boot.img").to_string_lossy().to_string())
         .map_err(|e| format!("boot.img: {e}"))?;
     img[..440].copy_from_slice(&boot512[..440]);
     img[0x5C..0x60].copy_from_slice(&(bios_lba as u32).to_le_bytes());
