@@ -35,6 +35,8 @@ const IMG: &str = r"D:\sezoy-lab\partres\out\dual-sb.img";
 const IMG_GPT: &str = r"D:\sezoy-lab\partres\out\dual-sb-gpt.img";
 const IMG_SBOFF: &str = r"D:\sezoy-lab\partres\out\dual-sboff.img";
 const IMG_GPT_SBOFF: &str = r"D:\sezoy-lab\partres\out\dual-sboff-gpt.img";
+const IMG_UNIV: &str = r"D:\sezoy-lab\partres\out\univ.img";
+const IMG_UNIV_GPT: &str = r"D:\sezoy-lab\partres\out\univ-gpt.img";
 const IMG_MB: u64 = 128;
 const PART_LBA: u32 = 2048;
 
@@ -111,12 +113,19 @@ fn run() -> Result<(), String> {
     // shim_lock; shim_lock -d` để tắt verifier đó.
     let sb_off = args.iter().any(|a| a == "--sb-off");
     let gpt = args.iter().any(|a| a == "--gpt");
-    let files = build_files(sb_off)?;
-    let out = match (gpt, sb_off) {
-        (false, false) => IMG,
-        (false, true) => IMG_SBOFF,
-        (true, false) => IMG_GPT,
-        (true, true) => IMG_GPT_SBOFF,
+    // --universal: MỘT ảnh cho cả SB Bật lẫn Tắt (rẽ nhánh lúc chạy theo
+    // $shim_lock). Luôn đi qua shim GRUB2; grub.cfg tự chọn shim iPXE hay IPXE.EFI.
+    let universal = args.iter().any(|a| a == "--universal");
+    let files = build_files(sb_off, universal)?;
+    let out = if universal {
+        if gpt { IMG_UNIV_GPT } else { IMG_UNIV }
+    } else {
+        match (gpt, sb_off) {
+            (false, false) => IMG,
+            (false, true) => IMG_SBOFF,
+            (true, false) => IMG_GPT,
+            (true, true) => IMG_GPT_SBOFF,
+        }
     };
     let img = if gpt { layout_gpt(&files)? } else { layout_mbr(&files)? };
     write_img(out, &img)?;
@@ -192,7 +201,7 @@ fn esp_len() -> u64 {
 /// Kích thước ESP cần cho tập file hiện tại (làm tròn lên 1 MiB, tối thiểu 32 MiB).
 
 /// Dựng danh sách file ESP — dùng chung cho MBR và GPT.
-fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn build_files(sb_off: bool, universal: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mod_dir = format!(r"{ESP}\boot\grub\x86_64-efi");
     let mut mods = Vec::new();
@@ -223,11 +232,13 @@ fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
     //          `shim_lock` không có trong bộ GRUB này để tắt). SB tắt thì firmware
     //          không kiểm chữ ký, nên đặt THẲNG `grubx64.efi` làm BOOTX64.EFI:
     //          GRUB chạy trực tiếp, verifier không bật, chain IPXE.EFI trần OK.
-    if sb_off {
+    if sb_off && !universal {
         let g = std::fs::read(format!(r"{ESP}\EFI\BOOT\grubx64.efi"))
             .map_err(|e| format!("grubx64.efi: {e}"))?;
         files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), g));
     } else {
+        // SB-On VÀ universal đều dùng shim: shim nạp grubx64.efi, GRUB rẽ nhánh
+        // lúc chạy (universal) hoặc cố định theo plan (dual).
         let s = std::fs::read(format!(r"{ESP}\EFI\BOOT\BOOTX64.EFI"))
             .map_err(|e| format!("shim: {e}"))?;
         files.push(("EFI/BOOT/BOOTX64.EFI".to_string(), s));
@@ -250,7 +261,7 @@ fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
         ));
     }
 
-    let sb = if sb_off {
+    let sb = if sb_off && !universal {
         sezoy_creator::bootplan::SecureBoot::Off
     } else {
         sezoy_creator::bootplan::SecureBoot::On
@@ -261,7 +272,11 @@ fn build_files(sb_off: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
         sb,
     ))
     .map_err(|e| format!("bootplan: {e}"))?;
-    let cfg = sezoy_creator::grubcfg::render_dual(&plan, "/esp.img", "/boot/ipxe.lkrn")?;
+    let cfg = if universal {
+        sezoy_creator::grubcfg::render_universal(&plan, "/esp.img", "/boot/ipxe.lkrn")?
+    } else {
+        sezoy_creator::grubcfg::render_dual(&plan, "/esp.img", "/boot/ipxe.lkrn")?
+    };
     files.push(("boot/grub/grub.cfg".to_string(), cfg.into_bytes()));
     let entry = sezoy_creator::grubcfg::render_prefix_entry("/boot/grub/grub.cfg");
     files.push(("EFI/ubuntu/grub.cfg".to_string(), entry.into_bytes()));
