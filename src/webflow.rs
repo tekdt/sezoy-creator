@@ -23,7 +23,7 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-use crate::job::{CheDo, JobStore, TrangThaiJob};
+use crate::job::{CheDo, JobStore, TrangThaiJob, YeuCauOwned};
 use crate::mkmedia::MediaFile;
 
 /// Các chặng của một tiến trình GUI.
@@ -204,6 +204,30 @@ impl WebFlow {
         self.dau_ra = thu_muc.clone();
         self.store = Some(store.clone());
         let _ = crate::job::start_tree_job_tu_nguon(store, nguon, thu_muc);
+        Ok(id)
+    }
+
+    /// Bắt đầu job **ghi đĩa thật** (`create_media`, phá huỷ) trên luồng nền.
+    ///
+    /// Cổng an toàn (`device::plan_write` + `writer::build_script`/`final_gate`
+    /// và xác nhận người dùng) **phải** đã đạt ở tầng gọi (view HTTP) trước khi
+    /// gọi hàm này — hàm không tự kiểm lại, khớp
+    /// [`crate::job::start_write_job`].
+    ///
+    /// Ghi đĩa: [`crate::mediapipe::create_media`] tự báo tiến độ toàn bộ qua
+    /// `GiaiDoan` ⇒ chặng [`Stage::WriteDisk`] chiếm trọn dải `0..=100`.
+    pub fn bat_dau_ghi_dia(&mut self, yc: YeuCauOwned) -> Result<u64, String> {
+        if self.dang_chay() {
+            return Err("job dang chay".to_string());
+        }
+        self.dem += 1;
+        let store = JobStore::moi(CheDo::GhiDia);
+        let id = store.id();
+        self.active = vec![Stage::WriteDisk];
+        self.stage = Stage::WriteDisk;
+        self.dau_ra = PathBuf::from(&yc.device);
+        self.store = Some(store.clone());
+        let _ = crate::job::start_write_job(store, yc);
         Ok(id)
     }
 
@@ -430,6 +454,58 @@ mod tests {
         let t = f.snapshot().unwrap();
         assert_eq!(t.trang_thai, TrangThaiJob::HuyBo);
         let _ = std::fs::remove_dir_all(&goc);
+    }
+
+    fn temp_image(name: &str, bytes: u64) -> std::path::PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("sezoy-webflow-img-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn bat_dau_ghi_dia_ghi_vao_file_anh() {
+        // Ghi thật vào **file ảnh** (Read+Write+Seek) — không cần USB.
+        let bytes = 256u64 * 1024 * 1024;
+        let img = temp_image("ok", bytes);
+        let yc = crate::job::YeuCauOwned {
+            device: img.display().to_string(),
+            total_byte: bytes,
+            table: crate::table::TableKind::Mbr,
+            determine_form_data: crate::datafs::DataFs::Fat32,
+            label_data: "SEZOY_DATA".to_string(),
+            file_boot: vec![(
+                "boot/grub/grub.cfg".to_string(),
+                b"set default=0\n".to_vec(),
+            )],
+            need_ky_tu: false,
+            device_bi_de_assign_ky_tu: None,
+        };
+        let mut f = WebFlow::moi();
+        let id = f.bat_dau_ghi_dia(yc).unwrap();
+        let bat = Instant::now();
+        while !f
+            .snapshot()
+            .map(|t| t.trang_thai.ket_thuc())
+            .unwrap_or(false)
+            && bat.elapsed() < Duration::from_secs(60)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t = f.snapshot().unwrap();
+        assert_eq!(t.id, id);
+        assert_eq!(t.trang_thai, TrangThaiJob::HoanTat, "{:?}", t.loi);
+        assert_eq!(t.stage, Stage::Xong);
+        assert!((t.part_tram - 100.0).abs() < f32::EPSILON);
+        // Chữ ký MBR trên file ảnh chứng minh `create_media` chạy thật.
+        use std::io::Read as _;
+        let mut fh = std::fs::File::open(&img).unwrap();
+        let mut mbr = [0u8; 512];
+        fh.read_exact(&mut mbr).unwrap();
+        assert_eq!([mbr[510], mbr[511]], [0x55, 0xAA]);
+        let _ = std::fs::remove_file(&img);
     }
 
     #[test]

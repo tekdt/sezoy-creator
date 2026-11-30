@@ -26,12 +26,15 @@ use crate::assess::{self, DeviceSnapshot, Verdict};
 use crate::assetsdir::{self, AssetDir};
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
 use crate::bootplan;
+use crate::datafs::DataFs;
 use crate::device;
 use crate::devicesrc::{DeviceSource, EmptySource};
 use crate::i18n;
+use crate::job::YeuCauOwned;
 use crate::media::{self, MediaSpec};
 use crate::mkmedia::MediaFile;
 use crate::saas::{self, SaasError, Secret, WriteError};
+use crate::table::TableKind;
 use crate::webflow::WebFlow;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -512,7 +515,7 @@ impl<B: AuthBackend> HttpView<B> {
     /// * `cay-file` (mặc định): dựng **cây file** media (`OD-133`) vào
     ///   `<out-dir>/media-<n>`; phải có `--assets-dir` + `--iso`.
     /// * `ghi-dia`: kiểm cổng an toàn (`plan_write` + `final_gate` + xác nhận)
-    ///   rồi spawn — **U3**; thiếu điều kiện ⇒ `409`, chưa cài ⇒ `501`.
+    ///   rồi spawn `create_media` — thiếu điều kiện ⇒ `409`, không spawn.
     fn start_job(&mut self, body: &[u8]) -> HttpResponse {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -583,8 +586,13 @@ impl<B: AuthBackend> HttpView<B> {
         }
     }
 
-    /// Job ghi đĩa thật — **chỉ** khi cổng an toàn đã đạt. U2 kiểm cổng và trả
-    /// `501`; U3 mới nối `create_media` (chưa có ở đơn vị này).
+    /// Job ghi đĩa thật — **chỉ** sau khi cổng an toàn đã đạt (`OD-014` §5.4).
+    ///
+    /// Thứ tự bắt buộc: chọn thiết bị → `assess` → xác nhận ≥ 2 →
+    /// `device::format_precondition` → `device::plan_write` →
+    /// `writer::build_script`/`writer::final_gate` → mới
+    /// [`WebFlow::bat_dau_ghi_dia`] (`create_media`). Thiếu bước nào ⇒ `409`,
+    /// **không** spawn.
     fn start_ghi_dia(&mut self, v: &Value) -> HttpResponse {
         let Some(id) = self.selected.clone() else {
             return err_json(409, "wrong_state", "chua chon thiet bi");
@@ -613,7 +621,139 @@ impl<B: AuthBackend> HttpView<B> {
         if let Some(r) = device::format_precondition(dev.system_disk, dev.removable) {
             return err_json(409, r.kind(), &r.to_string());
         }
-        err_json(501, "not_implemented", "ghi dia that mo o U3")
+
+        // --- Lắp nội dung ESP (cần target + assets + iso) -----------------
+        let Some(id_t) = v
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json(400, "missing_target", "thieu target media");
+        };
+        let target = match assetsdir::parse_target(id_t) {
+            Ok(t) => t,
+            Err(e) => return err_json(400, "bad_target", &e),
+        };
+        let Some(dir) = self.assets_dir.clone() else {
+            return err_json(
+                400,
+                "assets_dir_not_set",
+                "serve chua co --assets-dir (khong doan thu muc)",
+            );
+        };
+        if self.isos.is_empty() {
+            return err_json(
+                400,
+                "no_iso",
+                "serve chua co --iso (can it nhat mot .iso iPXE)",
+            );
+        }
+        let mut list: Vec<(String, Vec<u8>)> = Vec::new();
+        for p in &self.isos {
+            let name = match p.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => {
+                    return err_json(
+                        400,
+                        "bad_iso",
+                        &format!("iso khong hop le: {}", p.display()),
+                    )
+                }
+            };
+            let data = match std::fs::read(p) {
+                Ok(d) => d,
+                Err(e) => {
+                    return err_json(400, "iso_read", &format!("doc iso {}: {e}", p.display()))
+                }
+            };
+            if data.is_empty() {
+                return err_json(400, "empty_iso", &format!("iso rong: {}", p.display()));
+            }
+            list.push((format!("/{name}"), data));
+        }
+        let spec = MediaSpec::new(target, list);
+        let layout = match media::layout(&spec, AssetDir::new(&dir).reader()) {
+            Ok(l) => l,
+            Err(e) => return err_json(400, "media", &e.to_string()),
+        };
+        let file_boot: Vec<(String, Vec<u8>)> =
+            layout.files.into_iter().map(|f| (f.path, f.data)).collect();
+
+        // --- Cổng an toàn: plan_write + build_script + final_gate ---------
+        let datafs = match v.get("datafs").and_then(Value::as_str) {
+            Some(s) => match DataFs::tu_string(s) {
+                Ok(d) => d,
+                Err(e) => return err_json(400, "bad_datafs", &e),
+            },
+            None => DataFs::Fat32,
+        };
+        let table = match v
+            .get("table")
+            .and_then(Value::as_str)
+            .unwrap_or("mbr")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "gpt" => TableKind::Gpt,
+            "mbr" => TableKind::Mbr,
+            other => return err_json(400, "bad_table", &format!("table la: {other}")),
+        };
+        let label = v
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SEZOY_DATA")
+            .to_string();
+        let payload_bytes: u64 = file_boot.iter().map(|(_, d)| d.len() as u64).sum();
+        let now = device::Device {
+            id: dev.id.clone(),
+            path: dev.path.clone(),
+            size_bytes: dev.size,
+            removable: dev.removable,
+            system_disk: dev.system_disk,
+            volumes: Vec::new(),
+        };
+        let plan = match device::plan_write(&device::Request {
+            device: now.clone(),
+            intent: device::Intent::WholeDevice,
+            // Creator chay Admin/sudo (D4) — nhu `executor.rs`/`examples/`.
+            is_admin: true,
+            confirmations: have,
+            payload_bytes,
+        }) {
+            Ok(p) => p,
+            Err(r) => return err_json(409, r.kind(), &r.to_string()),
+        };
+        let sizes: Vec<(String, u64)> = file_boot
+            .iter()
+            .map(|(n, d)| (n.clone(), d.len() as u64))
+            .collect();
+        let script = match crate::writer::build_script(&plan, &now, &sizes) {
+            Ok(s) => s,
+            Err(e) => return err_json(409, "write_gate", &e.to_string()),
+        };
+        if let Err(e) = crate::writer::final_gate(&script, &now) {
+            return err_json(409, "final_gate", &e.to_string());
+        }
+
+        let yc = YeuCauOwned {
+            device: dev.path.clone(),
+            total_byte: dev.size,
+            table,
+            determine_form_data: datafs,
+            label_data: label,
+            file_boot,
+            need_ky_tu: cfg!(windows) && datafs != DataFs::Raw,
+            // Handle còn mở trong `create_media` ⇒ **không** gán ký tự ở bước cuối
+            // (`OD-151`): Windows chưa cập nhật bảng phân vùng khi handle mở.
+            device_bi_de_assign_ky_tu: None,
+        };
+        match self.flow.bat_dau_ghi_dia(yc) {
+            Ok(_) => HttpResponse::json(200, &self.flow.json()),
+            Err(e) => err_json(409, "job_running", &e),
+        }
     }
 }
 
@@ -1875,9 +2015,25 @@ mod tests {
     }
 
     #[test]
-    fn job_start_ghi_dia_ready_is_not_implemented_in_u2() {
-        // U2 chưa nối `create_media`; qua cổng an toàn thì trả 501 chứ KHÔNG
-        // ghi gì (fail-closed).
+    fn job_start_ghi_dia_system_disk_is_409() {
+        // Đĩa hệ thống đủ chỗ ghi ké ⇒ `assess` NonDestructive, nhưng
+        // `format_precondition` vẫn từ chối cứng (OD-014) — không spawn.
+        let mut sys = snap("sda", true, TableKind::Mbr, mbr_full());
+        sys.free_in_largest = 128 << 20;
+        let mut v = view_with(StaticSource(vec![sys]));
+        v.selected = Some("sda".into());
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":0}"#,
+        ));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "system_disk");
+        assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_missing_target_is_400() {
         let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
         let mut v = view_with(StaticSource(vec![dev]));
         v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
@@ -1886,8 +2042,36 @@ mod tests {
             "/api/job/start",
             r#"{"mode":"ghi-dia","confirmations":2}"#,
         ));
-        assert_eq!(r.status, 501);
-        assert_eq!(body_json(&r)["error"], "not_implemented");
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "missing_target");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_no_assets_dir_is_400() {
+        let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
+        let mut v = view_with(StaticSource(vec![dev]));
+        v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":2,"target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "assets_dir_not_set");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_no_iso_is_400() {
+        let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
+        let mut v = view_with(StaticSource(vec![dev])).with_assets_dir(std::env::temp_dir());
+        v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":2,"target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "no_iso");
     }
 
     #[test]
