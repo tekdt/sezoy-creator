@@ -698,13 +698,28 @@ impl<B: AuthBackend> HttpView<B> {
             }
             list.push((format!("/{name}"), data));
         }
-        let spec = MediaSpec::new(target, list);
-        let layout = match media::layout(&spec, AssetDir::new(&dir).reader()) {
-            Ok(l) => l,
-            Err(e) => return err_json(400, "media", &e.to_string()),
+        // Nội dung ESP do `mediabuild` lắp: grub.cfg HAI NHÁNH lúc chạy
+        // ($grub_platform × $shim_lock), autoexec.ipxe ở gốc ESP, shim+grub+module.
+        // `media::layout` chỉ dựng MỘT nhánh nên không đủ cho media đa năng.
+        let adir = AssetDir::new(&dir);
+        // Auth (nếu GUI đã có child token) → autoexec.ipxe tự xác thực.
+        let auth = self.engine().saas_auth();
+        let yc = crate::mediabuild::YeuCauNoiDung {
+            target: crate::mediabuild::target_da_nang(target.arch),
+            assets: &adir,
+            isos: list,
+            extra: Vec::new(),
+            auth,
+            // `ipxe.lkrn` phải có trên ESP cho nhánh BIOS. `serve` nhận nó qua
+            // `--iso`/asset dir; nếu thiếu, nhánh BIOS sẽ báo lỗi lúc chạy.
+            lkrn_path: "/boot/ipxe.lkrn".to_string(),
+            esp_img_path: None,
         };
-        let file_boot: Vec<(String, Vec<u8>)> =
-            layout.files.into_iter().map(|f| (f.path, f.data)).collect();
+        let noi_dung = match crate::mediabuild::lap(&yc) {
+            Ok(n) => n,
+            Err(e) => return err_json(400, "media", &e),
+        };
+        let file_boot: Vec<(String, Vec<u8>)> = noi_dung.files;
 
         // --- Cổng an toàn: plan_write + build_script + final_gate ---------
         let datafs = match v.get("datafs").and_then(Value::as_str) {

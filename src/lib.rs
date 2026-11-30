@@ -38,6 +38,7 @@ pub mod ipxeauth;
 pub mod job;
 pub mod legacy;
 pub mod media;
+pub mod mediabuild;
 pub mod mediapipe;
 pub mod mkimage;
 pub mod mkmedia;

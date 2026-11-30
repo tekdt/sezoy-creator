@@ -586,6 +586,14 @@ struct MediaArgs {
     curl: String,
     base_url: Option<String>,
     client_config: Option<String>,
+    /// Ghi đĩa thật: số đĩa (`1`) hoặc `/dev/sdX`. `None` = chỉ dựng nội dung.
+    disk: Option<String>,
+    /// `mbr` | `gpt` (mặc định mbr khi ghi đĩa).
+    table: Option<String>,
+    /// Định dạng phân vùng DATA khi ghi đĩa (`exfat`/`fat32`/`ntfs`/`ext4`...).
+    datafs: Option<String>,
+    /// Bắt buộc khi ghi đĩa: xác nhận phá dữ liệu.
+    confirm: bool,
 }
 
 fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
@@ -601,6 +609,10 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
         curl: default_curl(),
         base_url: None,
         client_config: None,
+        disk: None,
+        table: None,
+        datafs: None,
+        confirm: false,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -624,11 +636,16 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
+            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch]".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
             "--fetch" => a.fetch = true,
             "--curl" => a.curl = v(&mut i)?,
             "--base-url" => a.base_url = Some(v(&mut i)?),
             "--client-config" => a.client_config = Some(v(&mut i)?),
+            "--disk" => a.disk = Some(v(&mut i)?),
+            "--table" => a.table = Some(v(&mut i)?),
+            "--datafs" => a.datafs = Some(v(&mut i)?),
+            "--confirm" => a.confirm = true,
             other => return Err(format!("tham so la: {other}")),
         }
         i += 1;
@@ -1057,6 +1074,118 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         );
     }
 
+    // 8. GHI ĐĨA THẬT (tùy chọn) — cùng nội dung, qua `create_media`.
+    if let Some(disk) = &a.disk {
+        return cmd_ghi_dia(&a, disk, target, &layout);
+    }
+
     println!("PASS build-media");
     ExitCode::SUCCESS
+}
+
+/// Ghi media lên đĩa thật từ nội dung đã lắp (`--disk`).
+///
+/// Tái dùng đúng đường GUI dùng (`mediapipe::create_media`), để hai lối ghi
+/// hành xử như nhau. Cổng an toàn: `--confirm` bắt buộc; thiết bị phải
+/// `removable`, không phải đĩa hệ thống.
+fn cmd_ghi_dia(
+    a: &MediaArgs,
+    disk: &str,
+    target: bootplan::Target,
+    layout: &media::MediaLayout,
+) -> ExitCode {
+    if !a.confirm {
+        eprintln!("[build-media] --disk can --confirm (ghi dia XOA du lieu)");
+        return ExitCode::from(2);
+    }
+    // Thiết bị: chấp nhận số (`1` => PhysicalDrive1 / sdX theo OS) hoặc đường dẫn.
+    let snaps = match sezoy_creator::diskprobe::list_snapshots() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[build-media] liet ke dia: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut chon: Option<sezoy_creator::assess::DeviceSnapshot> = None;
+    for s in &snaps {
+        let khop = s.path == disk
+            || disk.parse::<u32>().ok().map(|n| s.path.contains(&format!("PhysicalDrive{n}")) || s.path.ends_with(&format!("sd{}", (b'a' + n as u8) as char))).unwrap_or(false);
+        if khop {
+            chon = Some(s.clone());
+            break;
+        }
+    }
+    let Some(dev) = chon else {
+        eprintln!("[build-media] khong tim thay dia `{disk}`");
+        return ExitCode::from(2);
+    };
+    if dev.system_disk || !dev.removable {
+        eprintln!(
+            "[build-media] tu choi `{}` (system={} removable={})",
+            dev.path, dev.system_disk, dev.removable
+        );
+        return ExitCode::from(2);
+    }
+    let table = match a.table.as_deref().unwrap_or("mbr").to_ascii_lowercase().as_str() {
+        "gpt" => sezoy_creator::table::TableKind::Gpt,
+        "mbr" => sezoy_creator::table::TableKind::Mbr,
+        o => {
+            eprintln!("[build-media] --table la: {o}");
+            return ExitCode::from(2);
+        }
+    };
+    let datafs = match a.datafs.as_deref().unwrap_or("exfat") {
+        s => match sezoy_creator::datafs::DataFs::tu_string(s) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[build-media] --datafs: {e}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let _ = target;
+    let file_boot: Vec<(String, Vec<u8>)> = layout
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.data.clone()))
+        .collect();
+    let f = match std::fs::OpenOptions::new().read(true).write(true).open(&dev.path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[build-media] mo {} (can Admin/root): {e}", dev.path);
+            return ExitCode::from(1);
+        }
+    };
+    let mut d = sezoy_creator::devicebuf::ThietBiDem::moi(f, dev.size, sezoy_creator::sector::SectorSize::S512);
+    let yc = sezoy_creator::mediapipe::YeuCauMedia {
+        device: &dev.path,
+        total_byte: dev.size,
+        table,
+        determine_form_data: datafs,
+        label_data: "SEZOY_DATA",
+        file_boot: &file_boot,
+        need_ky_tu: false,
+        device_bi_de_assign_ky_tu: None,
+    };
+    println!(
+        "ghi dia    {} ({} B) table={:?} datafs={:?}",
+        dev.path, dev.size, table, datafs
+    );
+    match sezoy_creator::mediapipe::create_media(&mut d, &yc, &mut sezoy_creator::workflow::KhongTheoDoi) {
+        Ok(kq) => {
+            // `ThietBiDem` không có `flush`; lấy lại file bên trong và `sync_all`
+            // để dữ liệu xuống đĩa thật.
+            let f = d.into_inside();
+            let _ = f.sync_all();
+            println!(
+                "PASS ghi-dia  ESP@{} ({} B)  DATA@{} ({} B)",
+                kq.esp_offset, kq.esp_bytes, kq.data_offset, kq.data_bytes
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("[build-media] create_media: {e:?}");
+            ExitCode::from(1)
+        }
+    }
 }

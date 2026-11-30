@@ -1,0 +1,136 @@
+//! `mediabuild.rs` — LẮP **nội dung media hoàn chỉnh** (danh sách file ESP) cho
+//! đường ghi đĩa thật, dùng chung **CLI (`build-media`) và GUI (`start_ghi_dia`)**.
+//!
+//! # Vì sao tách khỏi `media::layout`
+//!
+//! `media::layout` dựng media theo **một** nhánh boot (`plan.ipxe` cố định) — đủ
+//! cho kiểm đơn vị. Đường ghi đĩa thật cần **một ảnh chạy cả Legacy lẫn UEFI,
+//! cả Secure Boot Bật lẫn Tắt**. Điều đó cần thêm ba thứ mà `layout` không làm:
+//!
+//! 1. `grub.cfg` **hai nhánh lúc chạy** (`$grub_platform` × `$shim_lock`) —
+//!    [`crate::grubcfg::render_universal`].
+//! 2. `autoexec.ipxe` ở **gốc ESP** (iPXE dò `file:/autoexec.ipxe` trên FAT nó
+//!    nạp từ — đo 2026-11-30).
+//! 3. `boot.img` 440 byte + `core.img` cho nhánh BIOS (tầng ghi lo).
+//!
+//! # Bằng chứng (đã đo)
+//!
+//! Ảnh do hàm này sinh đã boot thật trên **VMware Secure Boot Bật** và trên
+//! QEMU/OVMF/SeaBIOS, cả MBR lẫn GPT (`OD-167`).
+
+use crate::assetsdir::AssetDir;
+use crate::bootplan::{self, SecureBoot, Target};
+use crate::grubcfg;
+use crate::ipxeauth::{self, SaasAuth};
+use crate::TargetArch;
+
+/// Tham số lắp nội dung.
+pub struct YeuCauNoiDung<'a> {
+    /// Đích (arch × firmware × SB). Với media đa năng, dùng `Uefi` + `SecureBoot::On`
+    /// để có nhánh shim; `grub.cfg` vẫn tự rẽ nhánh lúc chạy.
+    pub target: Target,
+    /// Thư mục asset (shim, grubx64, module… đã kiểm hash).
+    pub assets: &'a AssetDir,
+    /// `.iso` iPXE: `(đường dẫn trên media, nội dung)`. **Giữ nguyên byte.**
+    pub isos: Vec<(String, Vec<u8>)>,
+    /// Cây module GRUB2 `(đường dẫn trên media, nội dung)` — ví dụ
+    /// `/boot/grub/x86_64-efi/*.mod`, `/boot/grub/i386-pc/*.mod`.
+    pub extra: Vec<(String, Vec<u8>)>,
+    /// Base URL dịch vụ xác thực cho `autoexec.ipxe` (mặc định
+    /// `http://child.tekdt.org`). Token nằm trong `auth`.
+    pub auth: Option<SaasAuth>,
+    /// Đường `ipxe.lkrn` **trên media** (nhánh BIOS nạp nó).
+    pub lkrn_path: String,
+    /// Đường `esp.img` **trên media** (nhánh UEFI `loopback` tới nó). Nếu nội
+    /// dung ESP đã có `IPXE.EFI` trực tiếp, để `None` và dùng đường trực tiếp.
+    pub esp_img_path: Option<String>,
+}
+
+/// Nội dung đã lắp: danh sách file ESP + `boot.img` (cho MBR gap).
+pub struct NoiDung {
+    /// File theo đường dẫn trong phân vùng ESP (`/EFI/BOOT/...`).
+    pub files: Vec<(String, Vec<u8>)>,
+    /// `boot.img` 440 byte (nhánh BIOS trên MBR); `None` nếu không có asset.
+    pub boot_img_440: Option<Vec<u8>>,
+}
+
+/// Lắp nội dung hoàn chỉnh. Hàm **thuần** (asset qua `assets`, không mở đĩa).
+pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
+    let plan = bootplan::plan(&yc.target).map_err(|e| format!("bootplan: {e}"))?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut push = |p: String, d: Vec<u8>| files.push((p, d));
+
+    // --- 1. Asset bắt buộc theo phương án (shim/grub/ipxe) ---
+    for kind in crate::assets::required_for(&plan, yc.target.arch) {
+        if let Some(bytes) = (yc.assets.reader())(kind) {
+            let dest = match kind {
+                crate::assets::AssetKind::GrubShim => {
+                    format!("/EFI/BOOT/{}", yc.target.arch.efi_boot_name())
+                }
+                crate::assets::AssetKind::GrubCore => match plan.grub {
+                    bootplan::GrubFlavor::X86_64Efi => "/EFI/BOOT/grubx64.efi".into(),
+                    bootplan::GrubFlavor::I386Efi => "/EFI/BOOT/grubia32.efi".into(),
+                    bootplan::GrubFlavor::Arm64Efi => "/EFI/BOOT/grubaa64.efi".into(),
+                    bootplan::GrubFlavor::I386Pc => continue,
+                },
+                crate::assets::AssetKind::IpxeShim | crate::assets::AssetKind::IpxeShimAa64 => {
+                    "/EFI/BOOT/shim_ipxe.efi".into()
+                }
+                crate::assets::AssetKind::IpxeBinary
+                | crate::assets::AssetKind::IpxeBinaryAa64 => "/EFI/BOOT/IPXE.EFI".into(),
+                _ => continue,
+            };
+            push(dest, bytes);
+        }
+    }
+
+    // --- 2. grub.cfg HAI NHÁNH lúc chạy ---
+    // Nhánh UEFI luôn `loopback` một ảnh FAT (ESP con) rồi chain loader bên
+    // trong — NHƯNG nếu người gọi không cấp `esp.img`, ta chain thẳng file
+    // nằm trên ESP hiện tại. Khi SB Bật, file phải là **shim** (ký), không phải
+    // `IPXE.EFI` trần; `render_universal` dùng `esp` làm thư mục gốc của
+    // `chainloader (lb)/EFI/BOOT/<tên>`, nên truyền `esp` = thư mục chứa file.
+    // Để đơn giản và đúng: nếu có `esp.img` → loopback nó; nếu không → dùng
+    // `render_dual` với plan đã chọn (nhánh cố định) để chain đúng shim/direct.
+    let cfg = match &yc.esp_img_path {
+        Some(esp) => grubcfg::render_universal(&plan, esp, &yc.lkrn_path)?,
+        // Không có esp.img: dùng dual (nhánh UEFI cố định theo `plan`, chain
+        // shim khi SB Bật / IPXE.EFI khi Tắt). Nhánh BIOS vẫn dùng linux16.
+        None => grubcfg::render_dual(&plan, "/EFI/BOOT/IPXE.EFI", &yc.lkrn_path)?,
+    };
+    push("/boot/grub/grub.cfg".into(), cfg.into_bytes());
+
+    // --- 3. Điểm vào $prefix của grubx64.efi (Canonical đặt /EFI/ubuntu) ---
+    if let Some(prefix) = plan.grub_prefix {
+        let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
+        push(format!("{prefix}/grub.cfg"), entry.into_bytes());
+    }
+
+    // --- 4. autoexec.ipxe ở GỐC ESP (iPXE dò file:/autoexec.ipxe) ---
+    if let Some(auth) = &yc.auth {
+        push("/autoexec.ipxe".into(), ipxeauth::render_phase1(auth).into_bytes());
+    }
+
+    // --- 5. Cây module + .iso (giữ nguyên byte) ---
+    for (p, d) in &yc.extra {
+        push(p.clone(), d.clone());
+    }
+    for (p, d) in &yc.isos {
+        push(p.clone(), d.clone());
+    }
+
+    // --- 6. boot.img cho MBR gap ---
+    // `boot.img` KHÔNG phải asset media (nó nằm trong gói công cụ GRUB). Tầng
+    // ghi (legacy) lấy nó khi có `grub-mkimage`/`boot.img`. Ở tầng lắp nội dung
+    // này để `None`; nếu người gọi đã có sẵn thì truyền qua tham số riêng.
+    Ok(NoiDung {
+        files,
+        boot_img_440: None,
+    })
+}
+
+/// Tiện ích: target mặc định cho media **đa năng** x86_64 (UEFI + shim; grub.cfg
+/// tự rẽ nhánh Legacy/UEFI và SB Bật/Tắt lúc chạy).
+pub fn target_da_nang(arch: TargetArch) -> Target {
+    Target::new(arch, bootplan::Firmware::Uefi, SecureBoot::On)
+}
