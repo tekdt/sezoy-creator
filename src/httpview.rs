@@ -153,6 +153,9 @@ pub struct HttpView<B: AuthBackend> {
     isos: Vec<PathBuf>,
     /// Bộ điều khiển job + tiến trình cho GUI (`OD-014`).
     flow: WebFlow,
+    /// Thư mục bộ công cụ GRUB2 (`grub-mkimage` + `i386-pc`) để sinh Legacy
+    /// MBR (`core.img`/`boot.img`). Thiếu ⇒ ghi MBR không có nhánh Legacy.
+    grub_toolkit: Option<PathBuf>,
 }
 
 impl<B: AuthBackend> HttpView<B> {
@@ -166,7 +169,14 @@ impl<B: AuthBackend> HttpView<B> {
             assets_dir: None,
             isos: Vec::new(),
             flow: WebFlow::moi(),
+            grub_toolkit: None,
         }
+    }
+
+    /// Gắn thư mục bộ công cụ GRUB2 (`serve --grub-toolkit`).
+    pub fn with_grub_toolkit(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.grub_toolkit = Some(dir.into());
+        self
     }
 
     /// Gắn thư mục asset cho view media (`serve --assets-dir`).
@@ -779,6 +789,16 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(409, "final_gate", &e.to_string());
         }
 
+        let (legacy_core, legacy_boot) =
+            match (table, self.grub_toolkit.as_deref()) {
+                (crate::table::TableKind::Mbr, Some(dir)) => {
+                    match crate::mediabuild::sinh_legacy_mbr(dir) {
+                        Some((c, b)) => (Some(c), Some(b)),
+                        None => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
         let yc = YeuCauOwned {
             device: dev.path.clone(),
             total_byte: dev.size,
@@ -790,10 +810,10 @@ impl<B: AuthBackend> HttpView<B> {
             // Handle còn mở trong `create_media` ⇒ **không** gán ký tự ở bước cuối
             // (`OD-151`): Windows chưa cập nhật bảng phân vùng khi handle mở.
             device_bi_de_assign_ky_tu: None,
-            // Nhánh Legacy (MBR) cần `core.img` + `boot.img`; GUI chưa cấp
-            // (assets không có boot.img/core.img ở đường này) ⇒ chỉ UEFI.
-            core_img: None,
-            boot_img_440: None,
+            // Nhánh Legacy (MBR): sinh core.img + boot.img từ bộ GRUB2 nếu có
+            // `--grub-toolkit`. Thiếu ⇒ chỉ UEFI (không phá gì).
+            core_img: legacy_core,
+            boot_img_440: legacy_boot,
         };
         match self.flow.bat_dau_ghi_dia(yc) {
             Ok(_) => HttpResponse::json(200, &self.flow.json()),

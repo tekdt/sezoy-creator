@@ -134,3 +134,19 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
 pub fn target_da_nang(arch: TargetArch) -> Target {
     Target::new(arch, bootplan::Firmware::Uefi, SecureBoot::On)
 }
+
+/// Sinh `(core.img, boot.img_440)` cho nhánh **Legacy trên MBR** từ bộ GRUB2.
+///
+/// `toolkit_dir` là thư mục `grub-2.16-for-windows/` (có `grub-mkimage` + cây
+/// module `i386-pc`). `prefix` là nơi GRUB2 core tìm `grub.cfg` lúc chạy —
+/// cho MBR là `(hd0,1)/boot/grub` (phân vùng 1 = ESP @2048).
+///
+/// Trả `None` khi thiếu bộ công cụ (media vẫn dùng được, chỉ không có Legacy).
+pub fn sinh_legacy_mbr(toolkit_dir: &std::path::Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    let tk = crate::mkimage::Toolkit::new(toolkit_dir);
+    let core = tk
+        .generate(crate::bootplan::GrubFlavor::I386Pc, "(hd0,1)/boot/grub")
+        .ok()?;
+    let boot = tk.boot_img_440().ok()?;
+    Some((core, boot))
+}

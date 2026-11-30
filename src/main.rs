@@ -238,6 +238,8 @@ struct AuthArgs {
     /// ISO iPXE cho job dựng cây media của `serve` (`OD-133`), lặp được.
     /// Thiếu ⇒ `POST /api/job/start` trả `no_iso`.
     isos: Vec<String>,
+    /// Thư mục bộ công cụ GRUB2 cho `serve` (sinh Legacy MBR core.img/boot.img).
+    grub_toolkit: Option<String>,
     spec: ClientSpec,
 }
 
@@ -257,6 +259,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
     let mut bind = None;
     let mut devices_json = None;
     let mut assets_dir = None;
+    let mut grub_toolkit: Option<String> = None;
     let mut isos: Vec<String> = Vec::new();
     let mut spec = ClientSpec::default();
     let mut i = 0;
@@ -297,6 +300,10 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             }
             "--assets-dir" => {
                 assets_dir = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--grub-toolkit" => {
+                grub_toolkit = Some(next_val(args, i, key)?.to_string());
                 i += 2;
             }
             "--iso" => {
@@ -351,6 +358,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         devices_json,
         assets_dir,
         isos,
+        grub_toolkit,
         spec,
     })
 }
@@ -541,6 +549,10 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         view = view.with_assets_dir(p);
         println!("[serve] assets-dir {p}");
     }
+    if let Some(p) = a.grub_toolkit.as_ref() {
+        view = view.with_grub_toolkit(p);
+        println!("[serve] grub-toolkit {p}");
+    }
     // ISO iPXE cho job dựng cây media (`POST /api/job/start`, `OD-133`).
     if !a.isos.is_empty() {
         let isos: Vec<std::path::PathBuf> = a.isos.iter().map(std::path::PathBuf::from).collect();
@@ -594,6 +606,9 @@ struct MediaArgs {
     datafs: Option<String>,
     /// Bắt buộc khi ghi đĩa: xác nhận phá dữ liệu.
     confirm: bool,
+    /// Thư mục bộ công cụ GRUB2 (có `grub-mkimage` + module `i386-pc`) để sinh
+    /// `core.img`/`boot.img` cho nhánh Legacy khi ghi MBR.
+    grub_toolkit: Option<String>,
 }
 
 fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
@@ -613,6 +628,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
         table: None,
         datafs: None,
         confirm: false,
+        grub_toolkit: None,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -646,6 +662,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
             "--table" => a.table = Some(v(&mut i)?),
             "--datafs" => a.datafs = Some(v(&mut i)?),
             "--confirm" => a.confirm = true,
+            "--grub-toolkit" => a.grub_toolkit = Some(v(&mut i)?),
             other => return Err(format!("tham so la: {other}")),
         }
         i += 1;
@@ -1144,6 +1161,22 @@ fn cmd_ghi_dia(
         },
     };
     let _ = target;
+    // Nhánh Legacy MBR: sinh core.img + boot.img từ bộ GRUB2 nếu có --grub-toolkit.
+    let (core_img, boot_img_440) = match (table, a.grub_toolkit.as_deref()) {
+        (sezoy_creator::table::TableKind::Mbr, Some(dir)) => {
+            match sezoy_creator::mediabuild::sinh_legacy_mbr(std::path::Path::new(dir)) {
+                Some((c, b)) => {
+                    println!("legacy     core.img {} B + boot.img 440 B tu {dir}", c.len());
+                    (Some(c), Some(b))
+                }
+                None => {
+                    eprintln!("[build-media] CANH BAO: khong sinh duoc core.img (thieu grub-mkimage/module) — bo nhanh Legacy");
+                    (None, None)
+                }
+            }
+        }
+        _ => (None, None),
+    };
     let file_boot: Vec<(String, Vec<u8>)> = layout
         .files
         .iter()
@@ -1166,9 +1199,8 @@ fn cmd_ghi_dia(
         file_boot: &file_boot,
         need_ky_tu: false,
         device_bi_de_assign_ky_tu: None,
-        // CLI chưa cấp core.img/boot.img ⇒ nhánh Legacy MBR bị bỏ (chỉ UEFI).
-        core_img: None,
-        boot_img_440: None,
+        core_img: core_img.as_deref(),
+        boot_img_440: boot_img_440.as_deref(),
     };
     println!(
         "ghi dia    {} ({} B) table={:?} datafs={:?}",
