@@ -763,7 +763,7 @@ mod tests {
     use super::*;
     use crate::assess::{ExistingPartition, TableKind};
     use crate::devicesrc::StaticSource;
-    use crate::saas::{ChildToken, DeviceAuthorization, PollOutcome, Quota};
+    use crate::saas::{ChildToken, ClientConfig, DeviceAuthorization, PollOutcome, Quota};
     use std::collections::VecDeque;
 
     struct Fake {
@@ -866,6 +866,42 @@ mod tests {
         assert_eq!(j["state"], "idle");
         assert_eq!(j["authenticated"], false);
         assert!(!r.body.windows(6).any(|w| w == b"ptid."));
+    }
+
+    #[test]
+    fn status_reflects_resumed_config_and_never_leaks_token() {
+        // `OD-014`: `serve` resume `sezoy-client.json` ⇒ view HTTP thay
+        // `configured` (cung state voi CLI), van khong lo token.
+        let mut eng = AuthEngine::new(Fake::default(), "https://tekdt.org", "may-01").unwrap();
+        let cfg = ClientConfig {
+            saas_url: "https://tekdt.org/api/v1/auth/ticket".to_string(),
+            bootstrap_token: Secret::new("cid.csecret"),
+            default_connector: "connector-01.tekdt.org:443".to_string(),
+            mode: "iscsi".to_string(),
+            resource_id: "res_1".to_string(),
+            local_bind: "127.0.0.1:13260".to_string(),
+            connect_timeout_sec: 10,
+            tls_min_version: "1.2".to_string(),
+            log_level: "info".to_string(),
+            ready_dir: String::new(),
+        };
+        let path = std::env::temp_dir().join("sezoy-client.json");
+        eng.resume_config(path.clone(), &cfg).unwrap();
+        let spec = ClientSpec {
+            resource_id: "res_1".to_string(),
+            ..ClientSpec::default()
+        };
+        let mut v = HttpView::new(eng, spec, std::env::temp_dir());
+
+        let r = v.handle(&req("GET", "/api/status", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        assert_eq!(j["state"], "configured");
+        assert_eq!(j["authenticated"], true);
+        assert_eq!(j["config_path"], path.display().to_string());
+        assert!(j.get("quota").is_none(), "khong doan quota sau resume");
+        assert!(!r.body.windows(7).any(|w| w == b"csecret"));
+        assert!(!r.body.windows(15).any(|w| w == b"bootstrap_token"));
     }
 
     #[test]

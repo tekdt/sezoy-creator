@@ -14,7 +14,7 @@
 
 use sezoy_creator::auth::{AuthEngine, ClientSpec, SaasBackend};
 use sezoy_creator::httpview::HttpView;
-use sezoy_creator::saas::{CurlTransport, Secret};
+use sezoy_creator::saas::{CurlTransport, Secret, WriteError};
 use std::process::ExitCode;
 
 fn usage() {
@@ -32,7 +32,8 @@ fn usage() {
     eprintln!("  serve       --base-url <url> --label <ten> --out-dir <dir> \\");
     eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765] \\");
     eprintln!("              [--devices-json <snapshots.json>]");
-    eprintln!("              (HTTP view noi bo, chi loopback, OD-014)");
+    eprintln!("              (HTTP view noi bo, chi loopback, OD-014;");
+    eprintln!("               tu dong resume sezoy-client.json trong --out-dir)");
     eprintln!();
     eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
 }
@@ -457,14 +458,31 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         .clone()
         .unwrap_or_else(|| "127.0.0.1:8765".to_string());
     let backend = SaasBackend::new(CurlTransport::default());
-    let eng = match AuthEngine::new(backend, a.base_url.clone(), a.label.clone()) {
+    let mut eng = match AuthEngine::new(backend, a.base_url.clone(), a.label.clone()) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("[serve] {e}");
             return ExitCode::from(1);
         }
     };
-    let mut view = HttpView::new(eng, a.spec.clone(), std::path::PathBuf::from(&a.out_dir));
+    // `OD-014`: một state chung, hai view. `serve` đọc lại file CLI đã ghi để
+    // view HTTP thấy `configured` thay vì `idle`; thiếu file thì bắt đầu Idle.
+    let out_dir = std::path::PathBuf::from(&a.out_dir);
+    match sezoy_creator::saas::read_client_config(&out_dir) {
+        Ok((path, cfg)) => {
+            if let Err(e) = eng.resume_config(path.clone(), &cfg) {
+                eprintln!("[serve] {e}");
+                return ExitCode::from(1);
+            }
+            println!("[serve] resume {} (configured)", path.display());
+        }
+        Err(WriteError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!("[serve] {e}");
+            return ExitCode::from(1);
+        }
+    }
+    let mut view = HttpView::new(eng, a.spec.clone(), out_dir);
     if let Some(p) = a.devices_json.as_ref() {
         view = view.with_device_source(Box::new(sezoy_creator::devicesrc::JsonFileSource {
             path: std::path::PathBuf::from(p),

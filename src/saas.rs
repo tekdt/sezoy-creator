@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::obf;
@@ -747,6 +747,8 @@ pub enum ConfigError {
     InsecureUrl,
     /// `bootstrap_token` rỗng.
     MissingToken,
+    /// `bootstrap_token` không đúng dạng `<id>.<secret>` (`OD-124`).
+    BadToken,
     /// `mode` không phải `iscsi`/`nbd`.
     UnknownMode,
     /// `local_bind` không có dạng `host:port`.
@@ -759,6 +761,12 @@ pub enum ConfigError {
     DefaultPortIscsi,
     /// `resource_id` rỗng.
     MissingResourceId,
+    /// `sezoy-client.json` không phải JSON đúng hình dạng (§6.1).
+    MalformedJson,
+    /// `schema_version` khác bản creator hỗ trợ.
+    UnsupportedSchema,
+    /// `sezoy-client.json` thuộc `base_url` khác phiên đang chạy.
+    UrlMismatch,
 }
 
 impl ConfigError {
@@ -767,12 +775,16 @@ impl ConfigError {
         match self {
             ConfigError::InsecureUrl => "config_saas_url",
             ConfigError::MissingToken => "config_token",
+            ConfigError::BadToken => "config_token_shape",
             ConfigError::UnknownMode => "config_mode",
             ConfigError::BadLocalBind => "config_local_bind",
             ConfigError::NonLoopbackBind => "config_not_loopback",
             ConfigError::ZeroPort => "config_port_zero",
             ConfigError::DefaultPortIscsi => "config_port_default",
             ConfigError::MissingResourceId => "config_resource_id",
+            ConfigError::MalformedJson => "config_json",
+            ConfigError::UnsupportedSchema => "config_schema",
+            ConfigError::UrlMismatch => "config_url_base",
         }
     }
 }
@@ -819,6 +831,11 @@ impl ClientConfig {
         if self.bootstrap_token.is_empty() {
             return Err(ConfigError::MissingToken);
         }
+        // `OD-124`: `child_token` phải là `<id>.<secret>` — `<id>` mới được lên
+        // URL iPXE pha 1; token sai dạng thì không thể dựng media an toàn.
+        if self.bootstrap_token.public_id().is_none() {
+            return Err(ConfigError::BadToken);
+        }
         let mode = parse_mode(&self.mode).ok_or(ConfigError::UnknownMode)?;
         if self.resource_id.trim().is_empty() {
             return Err(ConfigError::MissingResourceId);
@@ -861,6 +878,47 @@ impl ClientConfig {
         let mut s = serde_json::to_string_pretty(&wire).unwrap_or_else(|_| "{}".to_string());
         s.push('\n');
         s
+    }
+
+    /// Đọc lại `sezoy-client.json` (§6.1) — **fail closed**.
+    ///
+    /// `serve` dùng để resume trạng thái `Configured` sau khi CLI đã ghi
+    /// (`OD-014`: một state chung, hai view). Chỉ nhận đúng
+    /// [`SCHEMA_VERSION`]; khoá lạ bị bỏ qua, khoá thiếu/sai kiểu ⇒ lỗi.
+    pub fn from_json(raw: &str) -> Result<ClientConfig, ConfigError> {
+        #[derive(Deserialize)]
+        struct Wire {
+            schema_version: u32,
+            saas_url: String,
+            bootstrap_token: String,
+            default_connector: String,
+            mode: String,
+            resource_id: String,
+            local_bind: String,
+            connect_timeout_sec: u64,
+            tls_min_version: String,
+            log_level: String,
+            #[serde(default)]
+            ready_dir: String,
+        }
+        let w: Wire = serde_json::from_str(raw).map_err(|_| ConfigError::MalformedJson)?;
+        if w.schema_version != SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchema);
+        }
+        let cfg = ClientConfig {
+            saas_url: w.saas_url,
+            bootstrap_token: Secret::new(w.bootstrap_token),
+            default_connector: w.default_connector,
+            mode: w.mode,
+            resource_id: w.resource_id,
+            local_bind: w.local_bind,
+            connect_timeout_sec: w.connect_timeout_sec,
+            tls_min_version: w.tls_min_version,
+            log_level: w.log_level,
+            ready_dir: w.ready_dir,
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 }
 
@@ -911,6 +969,18 @@ pub fn write_client_config(dir: &Path, cfg: &ClientConfig) -> Result<PathBuf, Wr
         let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
     }
     Ok(dst)
+}
+
+/// Đọc `sezoy-client.json` từ `dir` — dùng cho `serve` resume (`OD-014`).
+///
+/// `Err(WriteError::Io(e))` giữ nguyên `ErrorKind` để caller phân biệt "chưa
+/// có file" (`NotFound`) với lỗi thật; nội dung hỏng/sai schema ⇒
+/// [`WriteError::Invalid`] (fail closed).
+pub fn read_client_config(dir: &Path) -> Result<(PathBuf, ClientConfig), WriteError> {
+    let path = dir.join(CONFIG_FILE_NAME);
+    let raw = std::fs::read_to_string(&path).map_err(WriteError::Io)?;
+    let cfg = ClientConfig::from_json(&raw)?;
+    Ok((path, cfg))
 }
 
 /// Đường dẫn `.sezoy-ready` connector sẽ ghi (§6.2) — dùng để GUI hiển thị.
@@ -1494,6 +1564,67 @@ mod tests {
         let mut c = valid_config();
         c.resource_id = "".to_string();
         assert_eq!(c.validate(), Err(ConfigError::MissingResourceId));
+    }
+
+    #[test]
+    fn validate_rejects_token_without_public_id() {
+        // `OD-124`: token phải `<id>.<secret>`; thiếu dấu `.` là không dựng
+        // được URL iPXE pha 1 ⇒ fail closed, không ghi file.
+        let mut c = valid_config();
+        c.bootstrap_token = Secret::new("khong-co-dau-cham");
+        assert_eq!(c.validate(), Err(ConfigError::BadToken));
+        c.bootstrap_token = Secret::new(".chi-co-secret");
+        assert_eq!(c.validate(), Err(ConfigError::BadToken));
+        c.bootstrap_token = Secret::new("chi-co-id.");
+        assert_eq!(c.validate(), Err(ConfigError::BadToken));
+    }
+
+    #[test]
+    fn client_config_json_roundtrips_and_rejects_bad_schema() {
+        let cfg = valid_config();
+        let raw = cfg.to_json();
+        assert_eq!(ClientConfig::from_json(&raw).unwrap(), cfg);
+
+        let shifted = raw.replace("\"schema_version\": 1", "\"schema_version\": 2");
+        assert_eq!(
+            ClientConfig::from_json(&shifted),
+            Err(ConfigError::UnsupportedSchema)
+        );
+        assert_eq!(
+            ClientConfig::from_json("khong-phai-json"),
+            Err(ConfigError::MalformedJson)
+        );
+        assert_eq!(
+            ClientConfig::from_json("{}"),
+            Err(ConfigError::MalformedJson)
+        );
+
+        // Hình dạng đúng nhưng `saas_url` không an toàn ⇒ vẫn fail closed.
+        let insecure = raw.replace(
+            "https://tekdt.org/api/v1/auth/ticket",
+            "http://example.com/api",
+        );
+        assert_eq!(
+            ClientConfig::from_json(&insecure),
+            Err(ConfigError::InsecureUrl)
+        );
+    }
+
+    #[test]
+    fn read_client_config_reports_not_found_then_reads_written_file() {
+        let dir = std::env::temp_dir().join(format!("sezoy-cfg-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        match read_client_config(&dir) {
+            Err(WriteError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            other => panic!("phai NotFound, gap: {other:?}"),
+        }
+
+        let cfg = valid_config();
+        let path = write_client_config(&dir, &cfg).unwrap();
+        let (read_path, back) = read_client_config(&dir).unwrap();
+        assert_eq!(read_path, path);
+        assert_eq!(back, cfg);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

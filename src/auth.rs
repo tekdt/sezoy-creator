@@ -347,6 +347,27 @@ impl<B: AuthBackend> AuthEngine<B> {
         Ok(path)
     }
 
+    /// Resume [`AuthState::Configured`] từ `sezoy-client.json` đã có — `serve`
+    /// gọi lúc khởi động để hai view thấy **cùng** trạng thái (`OD-014`).
+    ///
+    /// Chỉ nhận file thuộc **cùng** `base_url` của phiên (tránh dùng
+    /// `child_token` cấp cho SaaS khác); giữ `child_token_id` công khai để
+    /// luồng media vẫn dựng được URL pha 1. `quota` không có trong schema
+    /// §6.1 nên sau resume là `None` — **không đoán** số lượt.
+    pub fn resume_config(&mut self, path: PathBuf, cfg: &ClientConfig) -> Result<(), SaasError> {
+        cfg.validate().map_err(SaasError::Config)?;
+        if !url_under_base(&self.base_url, &cfg.saas_url) {
+            return Err(SaasError::Config(saas::ConfigError::UrlMismatch));
+        }
+        let id = cfg
+            .bootstrap_token
+            .public_id()
+            .ok_or(SaasError::Config(saas::ConfigError::BadToken))?;
+        self.child_token_id = Some(id.to_string());
+        self.state = AuthState::Configured(path);
+        Ok(())
+    }
+
     /// Dựng [`ClientConfig`] từ `child_token` hiện có + [`ClientSpec`].
     ///
     /// Chưa qua [`AuthState::HaveChildToken`] ⇒ [`SaasError::WrongState`].
@@ -371,6 +392,14 @@ impl<B: AuthBackend> AuthEngine<B> {
         };
         cfg.validate().map_err(SaasError::Config)?;
         Ok(cfg)
+    }
+}
+
+/// `url` nằm dưới `base` cùng origin — chặn `https://tekdt.org.evil` khớp tiền tố.
+fn url_under_base(base: &str, url: &str) -> bool {
+    match url.strip_prefix(base) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'),
+        None => false,
     }
 }
 
@@ -725,6 +754,56 @@ mod tests {
         let e = engine(Fake::new());
         assert!(e.saas_auth().is_none());
         assert_eq!(e.quota(), None);
+    }
+
+    fn client_cfg() -> ClientConfig {
+        ClientConfig {
+            saas_url: "https://tekdt.org/api/v1/auth/ticket".to_string(),
+            bootstrap_token: Secret::new("cid.csecret"),
+            default_connector: "connector-01.tekdt.org:443".to_string(),
+            mode: "iscsi".to_string(),
+            resource_id: "res_1".to_string(),
+            local_bind: "127.0.0.1:13260".to_string(),
+            connect_timeout_sec: 10,
+            tls_min_version: "1.2".to_string(),
+            log_level: "info".to_string(),
+            ready_dir: String::new(),
+        }
+    }
+
+    #[test]
+    fn resume_config_marks_configured_and_keeps_public_id() {
+        let mut e = engine(Fake::new());
+        let path = PathBuf::from("lab/sezoy-client.json");
+        e.resume_config(path.clone(), &client_cfg()).unwrap();
+
+        // `OD-014`: `serve` goi resume ⇒ hai view thay cung `Configured`.
+        assert_eq!(e.state(), &AuthState::Configured(path));
+        let a = e.saas_auth().expect("resume giu id cong khai");
+        assert_eq!(a.saas_base, "https://tekdt.org");
+        assert_eq!(a.child_token_id, "cid");
+        assert!(!format!("{:?}", e.state()).contains("csecret"));
+        // Quota khong nam trong schema §6.1 ⇒ None, khong doan so luot.
+        assert_eq!(e.quota(), None);
+    }
+
+    #[test]
+    fn resume_config_rejects_base_url_mismatch() {
+        let mut e = engine(Fake::new());
+        let mut cfg = client_cfg();
+        cfg.saas_url = "https://khac.example/api/v1/auth/ticket".to_string();
+        assert_eq!(
+            e.resume_config(PathBuf::from("x"), &cfg),
+            Err(SaasError::Config(saas::ConfigError::UrlMismatch))
+        );
+        // Hau to giong tien to (`tekdt.org.evil`) cung bi tu choi.
+        let mut cfg = client_cfg();
+        cfg.saas_url = "https://tekdt.org.evil/api/v1/auth/ticket".to_string();
+        assert_eq!(
+            e.resume_config(PathBuf::from("x"), &cfg),
+            Err(SaasError::Config(saas::ConfigError::UrlMismatch))
+        );
+        assert_eq!(e.state(), &AuthState::Idle);
     }
 
     #[test]
