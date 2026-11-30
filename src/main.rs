@@ -235,6 +235,9 @@ struct AuthArgs {
     /// Thư mục asset ghim hash cho các route media của `serve` (`CH-1067`).
     /// Thiếu ⇒ `/api/media/assets` trả `assets_dir_not_set` (không đoán).
     assets_dir: Option<String>,
+    /// ISO iPXE cho job dựng cây media của `serve` (`OD-133`), lặp được.
+    /// Thiếu ⇒ `POST /api/job/start` trả `no_iso`.
+    isos: Vec<String>,
     spec: ClientSpec,
 }
 
@@ -254,6 +257,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
     let mut bind = None;
     let mut devices_json = None;
     let mut assets_dir = None;
+    let mut isos: Vec<String> = Vec::new();
     let mut spec = ClientSpec::default();
     let mut i = 0;
     while i < args.len() {
@@ -293,6 +297,10 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             }
             "--assets-dir" => {
                 assets_dir = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--iso" => {
+                isos.push(next_val(args, i, key)?.to_string());
                 i += 2;
             }
             "--ticket-path" => {
@@ -342,6 +350,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         bind,
         devices_json,
         assets_dir,
+        isos,
         spec,
     })
 }
@@ -531,6 +540,12 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     if let Some(p) = a.assets_dir.as_ref() {
         view = view.with_assets_dir(p);
         println!("[serve] assets-dir {p}");
+    }
+    // ISO iPXE cho job dựng cây media (`POST /api/job/start`, `OD-133`).
+    if !a.isos.is_empty() {
+        let isos: Vec<std::path::PathBuf> = a.isos.iter().map(std::path::PathBuf::from).collect();
+        println!("[serve] iso {}", a.isos.join(", "));
+        view = view.with_media_isos(isos);
     }
     // Kiểm loopback TRƯỚC khi in URL để không in địa chỉ sẽ bị từ chối.
     match bind.parse::<std::net::SocketAddr>() {

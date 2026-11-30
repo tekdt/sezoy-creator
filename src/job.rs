@@ -372,8 +372,33 @@ pub fn start_tree_job(
     files: Vec<MediaFile>,
     out_dir: PathBuf,
 ) -> std::thread::JoinHandle<()> {
+    start_tree_job_tu_nguon(store, move || Ok(files), out_dir)
+}
+
+/// Như [`start_tree_job`] nhưng **danh sách file** được dựng **trên luồng nền**
+/// bằng `nguon` — tránh chặn vòng lặp HTTP khi lắp media (đọc ISO, đối chiếu
+/// hash asset). `nguon` trả `Err` ⇒ job kết thúc ở [`TrangThaiJob::Loi`].
+pub fn start_tree_job_tu_nguon<F>(
+    store: JobStore,
+    nguon: F,
+    out_dir: PathBuf,
+) -> std::thread::JoinHandle<()>
+where
+    F: FnOnce() -> Result<Vec<MediaFile>, String> + Send + 'static,
+{
     std::thread::spawn(move || {
         store.dat_dang_chay();
+        let files = match nguon() {
+            Ok(f) => f,
+            Err(e) => {
+                if store.bi_huy() {
+                    store.dat_huy();
+                } else {
+                    store.dat_loi(&e);
+                }
+                return;
+            }
+        };
         let kq = crate::assetsdir::write_tree_theo_doi(&files, &out_dir, |da, tong| {
             store.dat_tien_do_cay(da, tong);
             store.bi_huy()
@@ -635,6 +660,39 @@ mod tests {
         assert_eq!(j.trang_thai, TrangThaiJob::HuyBo);
         assert_eq!(j.so_file, None);
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn start_tree_job_tu_nguon_dung_file_tren_luong_nen() {
+        let s = JobStore::moi(CheDo::CayFile);
+        let out = tmp_dir("tree-nguon-ok");
+        let h = start_tree_job_tu_nguon(
+            s.clone(),
+            || {
+                Ok(vec![
+                    MediaFile::new("/EFI/BOOT/X.EFI", b"1".to_vec()),
+                    MediaFile::new("/boot/grub/grub.cfg", b"2".to_vec()),
+                ])
+            },
+            out.clone(),
+        );
+        h.join().unwrap();
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::HoanTat);
+        assert_eq!(j.so_file, Some(2));
+        assert!(out.join("EFI/BOOT/X.EFI").is_file());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn start_tree_job_tu_nguon_loi_dat_loi() {
+        let s = JobStore::moi(CheDo::CayFile);
+        let out = tmp_dir("tree-nguon-loi");
+        let h = start_tree_job_tu_nguon(s.clone(), || Err("thieu asset".to_string()), out);
+        h.join().unwrap();
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::Loi);
+        assert!(j.loi.as_deref().unwrap_or("").contains("thieu asset"));
     }
 
     #[test]

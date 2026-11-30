@@ -29,7 +29,10 @@ use crate::bootplan;
 use crate::device;
 use crate::devicesrc::{DeviceSource, EmptySource};
 use crate::i18n;
+use crate::media::{self, MediaSpec};
+use crate::mkmedia::MediaFile;
 use crate::saas::{self, SaasError, Secret, WriteError};
+use crate::webflow::WebFlow;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -133,6 +136,11 @@ pub struct HttpView<B: AuthBackend> {
     /// `--assets-dir`; route `/api/media/assets` trả `assets_dir_not_set`
     /// thay vì đoán thư mục.
     assets_dir: Option<PathBuf>,
+    /// ISO iPXE (`serve --iso`, lặp được) cho job dựng cây media. Thiếu ⇒
+    /// `POST /api/job/start` trả `no_iso` (không bịa nội dung).
+    isos: Vec<PathBuf>,
+    /// Bộ điều khiển job + tiến trình cho GUI (`OD-014`).
+    flow: WebFlow,
 }
 
 impl<B: AuthBackend> HttpView<B> {
@@ -144,12 +152,20 @@ impl<B: AuthBackend> HttpView<B> {
             devices: Box::new(EmptySource),
             selected: None,
             assets_dir: None,
+            isos: Vec::new(),
+            flow: WebFlow::moi(),
         }
     }
 
     /// Gắn thư mục asset cho view media (`serve --assets-dir`).
     pub fn with_assets_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.assets_dir = Some(dir.into());
+        self
+    }
+
+    /// Gắn danh sách ISO iPXE cho job dựng cây media (`serve --iso`).
+    pub fn with_media_isos(mut self, isos: Vec<PathBuf>) -> Self {
+        self.isos = isos;
         self
     }
 
@@ -202,6 +218,9 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/device/confirm"
                 | "/api/media/targets"
                 | "/api/media/assets"
+                | "/api/job/start"
+                | "/api/job"
+                | "/api/job/cancel"
         );
         match (req.method.as_str(), path) {
             ("GET", "/") => HttpResponse::html(200, index_html()),
@@ -217,6 +236,12 @@ impl<B: AuthBackend> HttpView<B> {
             ("POST", "/api/device/confirm") => self.confirm_device(&req.body),
             ("GET", "/api/media/targets") => HttpResponse::json(200, &self.media_targets()),
             ("GET", "/api/media/assets") => self.media_assets(&req.path),
+            ("POST", "/api/job/start") => self.start_job(&req.body),
+            ("GET", "/api/job") => HttpResponse::json(200, &self.flow.json()),
+            ("POST", "/api/job/cancel") => {
+                self.flow.huy();
+                HttpResponse::json(200, &self.flow.json())
+            }
             _ if known => err_json(405, "method_not_allowed", "sai method"),
             _ => err_json(404, "not_found", "khong co route"),
         }
@@ -479,6 +504,116 @@ impl<B: AuthBackend> HttpView<B> {
                 "warnings": a.detail,
             }),
         )
+    }
+
+    /// `POST /api/job/start {"mode":"cay-file","target":"x86_64-...","confirmations":N}`
+    /// — bắt đầu một job nền (`OD-014`).
+    ///
+    /// * `cay-file` (mặc định): dựng **cây file** media (`OD-133`) vào
+    ///   `<out-dir>/media-<n>`; phải có `--assets-dir` + `--iso`.
+    /// * `ghi-dia`: kiểm cổng an toàn (`plan_write` + `final_gate` + xác nhận)
+    ///   rồi spawn — **U3**; thiếu điều kiện ⇒ `409`, chưa cài ⇒ `501`.
+    fn start_job(&mut self, body: &[u8]) -> HttpResponse {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return err_json(400, "malformed", "body khong phai JSON"),
+        };
+        if self.flow.dang_chay() {
+            return err_json(409, "job_running", "dang co job chay");
+        }
+        let mode = v.get("mode").and_then(Value::as_str).unwrap_or("cay-file");
+        match mode {
+            "cay-file" => self.start_cay(&v),
+            "ghi-dia" => self.start_ghi_dia(&v),
+            other => err_json(400, "bad_mode", &format!("mode la: {other}")),
+        }
+    }
+
+    /// Job dựng cây file: đóng gói việc lắp media vào **closure chạy trên luồng
+    /// nền** để không chặn vòng lặp HTTP.
+    fn start_cay(&mut self, v: &Value) -> HttpResponse {
+        let Some(dir) = self.assets_dir.clone() else {
+            return err_json(
+                400,
+                "assets_dir_not_set",
+                "serve chua co --assets-dir (khong doan thu muc)",
+            );
+        };
+        let Some(id_t) = v
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json(400, "missing_target", "thieu target media");
+        };
+        let target = match assetsdir::parse_target(id_t) {
+            Ok(t) => t,
+            Err(e) => return err_json(400, "bad_target", &e),
+        };
+        if self.isos.is_empty() {
+            return err_json(
+                400,
+                "no_iso",
+                "serve chua co --iso (can it nhat mot .iso iPXE)",
+            );
+        }
+        let isos = self.isos.clone();
+        let nguon = move || -> Result<Vec<MediaFile>, String> {
+            let mut list: Vec<(String, Vec<u8>)> = Vec::new();
+            for p in &isos {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| format!("iso khong hop le: {}", p.display()))?;
+                let data = std::fs::read(p).map_err(|e| format!("doc iso {}: {e}", p.display()))?;
+                if data.is_empty() {
+                    return Err(format!("iso rong: {}", p.display()));
+                }
+                list.push((format!("/{name}"), data));
+            }
+            let adir = AssetDir::new(&dir);
+            let spec = MediaSpec::new(target, list);
+            let layout = media::layout(&spec, adir.reader()).map_err(|e| e.to_string())?;
+            Ok(layout.files)
+        };
+        match self.flow.bat_dau_cay(nguon, self.out_dir.clone()) {
+            Ok(_) => HttpResponse::json(200, &self.flow.json()),
+            Err(e) => err_json(409, "job_running", &e),
+        }
+    }
+
+    /// Job ghi đĩa thật — **chỉ** khi cổng an toàn đã đạt. U2 kiểm cổng và trả
+    /// `501`; U3 mới nối `create_media` (chưa có ở đơn vị này).
+    fn start_ghi_dia(&mut self, v: &Value) -> HttpResponse {
+        let Some(id) = self.selected.clone() else {
+            return err_json(409, "wrong_state", "chua chon thiet bi");
+        };
+        let devs = match self.devices.list() {
+            Ok(d) => d,
+            Err(e) => return err_json(500, "devices", &e),
+        };
+        let Some(dev) = devs.iter().find(|d| d.id == id) else {
+            return err_json(409, "device_gone", "thiet bi da chon khong con");
+        };
+        let a = assess::assess(dev);
+        let required: u8 = match &a.verdict {
+            Verdict::NonDestructive => 0,
+            Verdict::Destructive => 2,
+            Verdict::Impossible(_) => return err_json(409, "not_selectable", &a.headline),
+        };
+        let have = v
+            .get("confirmations")
+            .and_then(Value::as_u64)
+            .map(|n| n.min(u8::MAX as u64) as u8)
+            .unwrap_or(0);
+        if have < required {
+            return err_json(409, "insufficient_confirmations", "chua xac nhan du");
+        }
+        if let Some(r) = device::format_precondition(dev.system_disk, dev.removable) {
+            return err_json(409, r.kind(), &r.to_string());
+        }
+        err_json(501, "not_implemented", "ghi dia that mo o U3")
     }
 }
 
@@ -743,6 +878,12 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 <button id="mcheck" data-i18n="btn_media_check">Check assets</button>
 <p id="mmsg"></p>
 <ul id="mdetail"></ul>
+<h2 data-i18n="job_title">Progress</h2>
+<button id="jstart" data-i18n="btn_job_start">Build media tree</button>
+<button id="jcancel" data-i18n="btn_job_cancel">Cancel</button>
+<p id="jtext"></p>
+<progress id="jbar" max="100" value="0"></progress>
+<pre id="jlog"></pre>
 <button id="dev" data-i18n="btn_device">Sign in with device code</button>
 <button id="child" data-i18n="btn_child">Exchange child token</button>
 <button id="cfg" data-i18n="btn_config">Write sezoy-client.json</button>
@@ -812,6 +953,7 @@ function applyLang(){
   document.querySelectorAll('[data-i18n]').forEach(e=>{e.textContent=t(e.dataset.i18n);});
   show(lastS,lastV);
   renderDev();
+  renderJob();
 }
 const targetSel=document.getElementById('target'),devSum=document.getElementById('devsum'),devDetail=document.getElementById('devdetail');
 let devList=[];
@@ -873,9 +1015,38 @@ document.getElementById('mcheck').onclick=async()=>{
   (v.assets||[]).forEach(x=>{const li=document.createElement('li');
     li.textContent=x.kind+' '+x.file+' - '+x.state;mDetail.appendChild(li);});
 };
+const jbar=document.getElementById('jbar'),jtext=document.getElementById('jtext'),jlog=document.getElementById('jlog');
+let lastJob=null,jTimer=null;
+function jobPct(p){p=Number(p);return isFinite(p)?Math.max(0,Math.min(100,p)):0;}
+function renderJob(){
+  const job=lastJob;
+  if(!job){jtext.textContent=t('job_no_job');jbar.value=0;jlog.textContent='';return;}
+  const st=t('job_stage_'+job.stage),rs=t('job_state_'+job.state);
+  jtext.textContent=st+' - '+rs+' '+jobPct(job.progress).toFixed(1)+'%'+(job.detail?(' - '+job.detail):'');
+  jbar.value=jobPct(job.progress);
+  jlog.textContent=(job.log||[]).slice(-12).join('\n')+(job.error?('\n'+t('err_prefix')+': '+job.error):'');
+}
+function stopJobPoll(){if(jTimer){clearInterval(jTimer);jTimer=null;}}
+function startJobPoll(){stopJobPoll();jTimer=setInterval(pollJob,500);}
+async function pollJob(){
+  const [s,v]=await j('GET','/api/job');
+  if(s>=400){jtext.textContent=t('err_prefix')+' '+s;return;}
+  lastJob=v.job||null; renderJob();
+  if(!lastJob||lastJob.state!=='running'){stopJobPoll();}
+}
+document.getElementById('jstart').onclick=async()=>{
+  const [s,v]=await j('POST','/api/job/start',{mode:'cay-file',target:mTargetSel.value});
+  if(s>=400){jtext.textContent=t('err_prefix')+' '+s+' '+(v.message||v.error||'');return;}
+  lastJob=v.job||null; renderJob(); startJobPoll();
+};
+document.getElementById('jcancel').onclick=async()=>{
+  const [s,v]=await j('POST','/api/job/cancel');
+  if(s<400){lastJob=v.job||null;renderJob();}
+};
 fillLangs();
 loadDevices();
 loadMediaTargets();
+pollJob();
 refresh().then(v=>{if(v&&v.state==='awaiting_approval') startPoll();});
 </script></body></html>"#;
 
@@ -1582,5 +1753,176 @@ mod tests {
             h.contains("/api/media/assets?target="),
             "thieu loi goi assets"
         );
+    }
+
+    // ─────────────── Tiến trình job (OD-014, Module B) ───────────────
+
+    fn poll_until_done(v: &mut HttpView<Fake>) -> Value {
+        let bat = std::time::Instant::now();
+        loop {
+            let r = v.handle(&req("GET", "/api/job", ""));
+            assert_eq!(r.status, 200);
+            let j = body_json(&r);
+            let st = j["job"]["state"].as_str().unwrap_or("");
+            if st != "running" && st != "queued" {
+                return j;
+            }
+            assert!(
+                bat.elapsed() < std::time::Duration::from_secs(5),
+                "job khong ket thuc: {j}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn job_status_before_start_is_null_and_no_secret() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/job", ""));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["job"], Value::Null);
+        assert!(!r.body.windows(4).any(|w| w == b"ptid"));
+    }
+
+    #[test]
+    fn job_cancel_before_start_is_ok_null() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("POST", "/api/job/cancel", ""));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["job"], Value::Null);
+    }
+
+    #[test]
+    fn job_start_cay_without_assets_dir_is_400() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"cay-file","target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "assets_dir_not_set");
+    }
+
+    #[test]
+    fn job_start_cay_missing_or_bad_target_is_400() {
+        let mut v = view(Fake::default()).with_assets_dir(std::env::temp_dir());
+        let r = v.handle(&req("POST", "/api/job/start", r#"{"mode":"cay-file"}"#));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "missing_target");
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"cay-file","target":"x86_64-uefi"}"#,
+        ));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "bad_target");
+    }
+
+    #[test]
+    fn job_start_cay_without_iso_is_400() {
+        let mut v = view(Fake::default()).with_assets_dir(std::env::temp_dir());
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"cay-file","target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "no_iso");
+    }
+
+    /// Nguồn file lỗi (ISO không tồn tại) ⇒ job `error`; route still trả 200
+    /// ngay rồi GUI poll thấy lỗi. Chứng minh dây start→poll chạy thật.
+    #[test]
+    fn job_start_cay_bad_iso_ends_in_error_state() {
+        let mut v = view(Fake::default())
+            .with_assets_dir(std::env::temp_dir())
+            .with_media_isos(vec![std::env::temp_dir().join("khong-co-iso-nay.iso")]);
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"cay-file","target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        assert_eq!(j["job"]["stage"], "BuildMedia");
+        let j = poll_until_done(&mut v);
+        assert_eq!(j["job"]["state"], "error");
+        assert!(j["job"]["error"].as_str().unwrap_or("").contains("iso"));
+        assert_eq!(j["job"]["stage"], "BuildMedia");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_without_selection_is_409() {
+        let mut v = view_with(StaticSource(vec![]));
+        let r = v.handle(&req("POST", "/api/job/start", r#"{"mode":"ghi-dia"}"#));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "wrong_state");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_without_confirm_is_409() {
+        let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
+        let mut v = view_with(StaticSource(vec![dev]));
+        v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":1}"#,
+        ));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "insufficient_confirmations");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_ready_is_not_implemented_in_u2() {
+        // U2 chưa nối `create_media`; qua cổng an toàn thì trả 501 chứ KHÔNG
+        // ghi gì (fail-closed).
+        let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
+        let mut v = view_with(StaticSource(vec![dev]));
+        v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":2}"#,
+        ));
+        assert_eq!(r.status, 501);
+        assert_eq!(body_json(&r)["error"], "not_implemented");
+    }
+
+    #[test]
+    fn job_routes_enforce_csrf() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h(
+            "GET",
+            "/api/job",
+            "",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+        let r = v.handle(&req_h(
+            "POST",
+            "/api/job/start",
+            "{}",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+    }
+
+    #[test]
+    fn index_html_has_job_progress_card() {
+        let h = index_html();
+        assert!(h.contains("id=\"jstart\""), "thieu nut bat dau job");
+        assert!(h.contains("id=\"jcancel\""), "thieu nut huy job");
+        assert!(
+            h.contains("<progress id=\"jbar\""),
+            "thieu thanh tien trinh"
+        );
+        assert!(h.contains("id=\"jtext\""), "thieu text tien trinh");
+        assert!(h.contains("/api/job/start"), "thieu loi goi start");
+        assert!(h.contains("/api/job/cancel"), "thieu loi goi cancel");
+        assert!(h.contains("data-i18n=\"job_title\""), "thieu tieu de job");
     }
 }

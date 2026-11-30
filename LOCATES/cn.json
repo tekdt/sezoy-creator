@@ -37,6 +37,20 @@
     "btn_media_check": "检查资产",
     "media_ready": "已验证资产齐全",
     "media_not_ready": "资产不可用",
-    "media_no_dir": "serve 未提供 --assets-dir"
+    "media_no_dir": "serve 未提供 --assets-dir",
+    "job_title": "进度",
+    "btn_job_start": "构建启动介质",
+    "btn_job_cancel": "取消",
+    "job_no_job": "尚无任务",
+    "job_stage_SaasAuth": "SaaS 登录",
+    "job_stage_Fetch": "下载资源",
+    "job_stage_BuildMedia": "构建启动介质",
+    "job_stage_WriteDisk": "写入磁盘",
+    "job_stage_Xong": "完成",
+    "job_state_queued": "排队",
+    "job_state_running": "运行中",
+    "job_state_done": "已完成",
+    "job_state_cancelled": "已取消",
+    "job_state_error": "错误"
   }
 }

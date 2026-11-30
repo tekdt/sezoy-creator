@@ -37,6 +37,20 @@
     "btn_media_check": "Kiểm asset",
     "media_ready": "đủ asset đã kiểm hash",
     "media_not_ready": "asset chưa dùng được",
-    "media_no_dir": "serve chưa có --assets-dir"
+    "media_no_dir": "serve chưa có --assets-dir",
+    "job_title": "Tiến trình",
+    "btn_job_start": "Dựng cây media",
+    "btn_job_cancel": "Huỷ",
+    "job_no_job": "chưa có tiến trình",
+    "job_stage_SaasAuth": "Đăng nhập SaaS",
+    "job_stage_Fetch": "Tải asset",
+    "job_stage_BuildMedia": "Dựng media boot",
+    "job_stage_WriteDisk": "Ghi đĩa",
+    "job_stage_Xong": "Xong",
+    "job_state_queued": "chờ chạy",
+    "job_state_running": "đang chạy",
+    "job_state_done": "hoàn tất",
+    "job_state_cancelled": "đã huỷ",
+    "job_state_error": "lỗi"
   }
 }
