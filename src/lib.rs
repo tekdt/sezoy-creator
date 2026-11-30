@@ -22,6 +22,7 @@ pub mod datafs;
 pub mod device;
 pub mod devicebuf;
 pub mod devicesrc;
+pub mod diskprobe;
 pub mod drivemount;
 pub mod executor;
 pub mod exfat;

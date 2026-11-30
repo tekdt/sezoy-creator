@@ -11,12 +11,13 @@
 //!   lab/CI và để chạy thử GUI **không cần chạm đĩa thật**.
 //! * [`StaticSource`] — danh sách dựng sẵn trong bộ nhớ (test).
 //!
-//! ## Vì sao **chưa** gọi HĐH ở đây
+//! ## Nguồn HĐH thật ở đâu
 //!
-//! Owner chốt (`AGENTS.md` mục 19): **không** dùng máy DEV để tương tác phân
-//! vùng. Enumerator thật (`Win32_DiskDrive`/`/sys/block`) là **đơn vị riêng**,
-//! phải đo trên đúng môi trường và có drill riêng. Tách nguồn dữ liệu ra trait
-//! nghĩa là khi thêm enumerator, GUI/CLI **không phải sửa**.
+//! `EmptySource` chỉ là **mặc định rỗng** của [`crate::httpview::HttpView`] (để
+//! test/khởi tạo thư viện không chạm đĩa). Enumerator HĐH thật nằm ở
+//! [`crate::diskprobe::OsSource`] — `serve` cắm nó khi **không** có
+//! `--devices-json` (`CH-1085`). Trait tách nguồn dữ liệu ra khỏi logic đánh giá
+//! nghĩa là view HTTP/CLI **không phải** sửa khi thêm enumerator.
 
 use crate::assess::DeviceSnapshot;
 use std::path::PathBuf;

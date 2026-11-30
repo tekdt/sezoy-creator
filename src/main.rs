@@ -41,6 +41,7 @@ fn usage() {
     eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765] \\");
     eprintln!("              [--devices-json <snapshots.json>] [--assets-dir <dir>]");
     eprintln!("              (HTTP view noi bo, chi loopback, OD-014;");
+    eprintln!("               thiet bi: enumerator HDH that; --devices-json ghi de cho lab;");
     eprintln!("               tu dong resume sezoy-client.json trong --out-dir;");
     eprintln!("               --assets-dir mo /api/media/targets + /api/media/assets)");
     eprintln!();
@@ -515,9 +516,15 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     }
     let mut view = HttpView::new(eng, a.spec.clone(), out_dir);
     if let Some(p) = a.devices_json.as_ref() {
+        // Duong lab/CI: doc snapshot tu file, khong can quyen Admin, khong cham dia
+        // that. Ghi de enumerator HDH.
         view = view.with_device_source(Box::new(sezoy_creator::devicesrc::JsonFileSource {
             path: std::path::PathBuf::from(p),
         }));
+    } else {
+        // Mac dinh: enumerator HDH that (Windows IOCTL / Linux sysfs). `CH-1085`.
+        println!("[serve] thiet bi: enumerator HDH (Windows IOCTL / Linux sysfs)");
+        view = view.with_device_source(Box::new(sezoy_creator::diskprobe::OsSource));
     }
     // `CH-1067`: route media chỉ đọc trạng thái asset; không có thư mục thì
     // đường dẫn media trả `assets_dir_not_set`, không đoán thư mục mặc định.

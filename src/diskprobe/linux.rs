@@ -1,0 +1,242 @@
+//! Enumerator đĩa **Linux** (chỉ đọc) — nguồn thật cho [`super::OsSource`].
+//!
+//! Không shell-out (`lsblk`/`df`/`parted`), không parse text bản địa hoá: đọc
+//! thẳng `sysfs` + `/proc/mounts`, và **1024 byte đầu** của thiết bị để phân
+//! biệt GPT/MBR. Mọi thao tác chỉ đọc; mở `/dev/<disk>` cần quyền (Creator chạy
+//! Admin/sudo theo `D4`).
+//!
+//! Tương ứng bên Windows (`sezoy-win/.../drive.rs`) — ở đây `sysfs` là nguồn
+//! tương đương cho: dung lượng (`size` × 512), tháo rời (`removable`), bảng
+//! phân vùng (`<disk>N/{start,size}`), định danh (`wwid`/`serial`).
+//!
+//! `free_in_largest` để `0` (bảo thủ) — chưa có đường `statvfs` không kéo thêm
+//! dependency; hậu quả chỉ là **chặt hơn**: đĩa hệ thống Linux không được coi là
+//! ghi ké, không bao giờ nới lỏng quyết định.
+
+use std::fs;
+use std::io::Read;
+
+use super::{RawDisk, RawPartition, RawTable};
+
+/// Tiền tố thiết bị **ảo** không phải đích format.
+const VIRTUAL_PREFIXES: &[&str] = &["loop", "ram", "zram", "dm-", "md", "sr", "nbd", "fd"];
+
+/// Liệt kê mọi đĩa vật lý từ `/sys/block`. Chỉ đọc.
+pub fn enumerate() -> Result<Vec<RawDisk>, String> {
+    let system = system_disk_name();
+    let mut out = Vec::new();
+    let dir = fs::read_dir("/sys/block").map_err(|e| format!("doc /sys/block loi: {e}"))?;
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_virtual(&name) {
+            continue;
+        }
+        let base = format!("/sys/block/{name}");
+        // `/sys/block/<d>/size` luôn tính theo đơn vị 512 byte.
+        let size = read_num(&format!("{base}/size"))
+            .unwrap_or(0)
+            .saturating_mul(512);
+        let removable = read_trim(&format!("{base}/removable")).as_deref() == Some("1");
+        let (table, table_id, partitions) = read_layout(&name);
+        let serial = read_first(&[
+            format!("{base}/device/wwid"),
+            format!("{base}/device/serial"),
+            format!("{base}/serial"),
+        ]);
+        out.push(RawDisk {
+            path: format!("/dev/{name}"),
+            system: system.as_deref() == Some(name.as_str()),
+            size,
+            removable,
+            table,
+            partitions,
+            free_in_largest: 0,
+            table_id,
+            serial,
+            name,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Thiết bị ảo (loop/ram/dm/md/sr/nbd/...) — không phải đích ghi.
+fn is_virtual(name: &str) -> bool {
+    VIRTUAL_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Đọc bảng phân vùng: GPT/MBR từ 1024 byte đầu, phân vùng từ `sysfs`.
+fn read_layout(name: &str) -> (RawTable, Option<String>, Vec<RawPartition>) {
+    let partitions = read_partitions(name);
+    let mut table = RawTable::None;
+    let mut table_id = None;
+    if let Some(bytes) = read_head(name, 1024) {
+        if bytes.len() >= 520 && &bytes[512..520] == b"EFI PART" {
+            let entries = read_u32_le(&bytes, 592).unwrap_or(128);
+            table = RawTable::Gpt { entries };
+            // Disk GUID ở offset 512+56 (little-endian theo trường GUID).
+            if bytes.len() >= 584 {
+                table_id = Some(format_guid_le(&bytes[568..584]));
+            }
+        } else if bytes.len() >= 512 && bytes[510] == 0x55 && bytes[511] == 0xAA {
+            table = RawTable::Mbr;
+            if let Some(sig) = read_u32_le(&bytes, 440) {
+                table_id = Some(format!("{sig:08X}"));
+            }
+        }
+    }
+    (table, table_id, partitions)
+}
+
+/// Phân vùng của một đĩa, đọc `/sys/block/<d>/<d>N/{start,size}`.
+fn read_partitions(name: &str) -> Vec<RawPartition> {
+    let base = format!("/sys/block/{name}");
+    let mut parts = Vec::new();
+    let Ok(entries) = fs::read_dir(&base) else {
+        return parts;
+    };
+    for entry in entries.flatten() {
+        let pname = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = pname.strip_prefix(name) else {
+            continue;
+        };
+        // `sda1` → "1"; `nvme0n1p1` → "p1" → "1".
+        let digits = rest.strip_prefix('p').unwrap_or(rest);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(index) = digits.parse::<u32>() else {
+            continue;
+        };
+        let pbase = format!("{base}/{pname}");
+        let start = read_num(&format!("{pbase}/start")).unwrap_or(0);
+        let size = read_num(&format!("{pbase}/size")).unwrap_or(0);
+        parts.push(RawPartition {
+            offset: start.saturating_mul(512),
+            size: size.saturating_mul(512),
+            index: index.saturating_sub(1),
+        });
+    }
+    parts.sort_by_key(|p| p.offset);
+    parts
+}
+
+/// Tên đĩa chứa phân vùng gắn tại `/` (`None` nếu root là overlay/tmpfs/NBD).
+fn system_disk_name() -> Option<String> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let source = fields.next()?;
+        let mount = fields.next()?;
+        if mount == "/" {
+            return parent_disk(source);
+        }
+    }
+    None
+}
+
+/// `/dev/sda2` → `Some("sda")`; `/dev/nvme0n1p1` → `Some("nvme0n1")`.
+///
+/// `None` khi nguồn không phải thiết bị khối `/dev/...` (overlay, tmpfs, mapper).
+fn parent_disk(source: &str) -> Option<String> {
+    let base = source.strip_prefix("/dev/")?;
+    if base.is_empty() || base.contains('/') {
+        return None;
+    }
+    let without_digits = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    // `nvme0n1p` / `mmcblk0p` → bỏ `p` cuối.
+    let disk = without_digits.strip_suffix('p').unwrap_or(without_digits);
+    if disk.is_empty() {
+        None
+    } else {
+        Some(disk.to_string())
+    }
+}
+
+/// Đọc tối đa `len` byte đầu của `/dev/<name>` (chỉ đọc).
+fn read_head(name: &str, len: usize) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(format!("/dev/{name}")).ok()?;
+    let mut buffer = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    buffer.truncate(filled);
+    Some(buffer)
+}
+
+/// Nội dung file đã `trim`; `None` nếu không đọc được.
+fn read_trim(path: &str) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+/// Số `u64` đầu tiên trong file (dạng sysfs chỉ có một số).
+fn read_num(path: &str) -> Option<u64> {
+    read_trim(path)?.parse().ok()
+}
+
+/// Nội dung `trim` của file **đầu tiên** đọc được (bỏ qua file thiếu).
+fn read_first(paths: &[String]) -> Option<String> {
+    paths
+        .iter()
+        .filter_map(|p| read_trim(p))
+        .find(|s| !s.is_empty())
+}
+
+/// `u32` little-endian tại `offset`; `None` khi thiếu byte.
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// GUID 16 byte (little-endian theo trường) → chuỗi uppercase, **cùng dạng**
+/// `format_gpt_guid` của Windows để định danh khớp giữa hai nền.
+fn format_guid_le(bytes: &[u8]) -> String {
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    format!(
+        "{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_devices_are_skipped() {
+        for name in ["loop0", "ram0", "zram0", "dm-0", "md0", "sr0", "nbd0"] {
+            assert!(is_virtual(name), "{name} phai bi bo qua");
+        }
+        for name in ["sda", "nvme0n1", "vda", "mmcblk0", "hda"] {
+            assert!(!is_virtual(name), "{name} phai duoc giu");
+        }
+    }
+
+    #[test]
+    fn parent_disk_strips_partition_suffix() {
+        assert_eq!(parent_disk("/dev/sda").as_deref(), Some("sda"));
+        assert_eq!(parent_disk("/dev/sda2").as_deref(), Some("sda"));
+        assert_eq!(parent_disk("/dev/nvme0n1p1").as_deref(), Some("nvme0n1"));
+        assert_eq!(parent_disk("/dev/mmcblk0p3").as_deref(), Some("mmcblk0"));
+        assert_eq!(parent_disk("overlay"), None);
+        assert_eq!(parent_disk("/dev/mapper/vg-root"), None);
+    }
+
+    #[test]
+    fn guid_format_matches_windows_layout() {
+        // GUID "3547b724-89e6-407e-a537-b02ac9f20a3e" ở dạng byte on-disk.
+        let mut b = Vec::new();
+        b.extend_from_slice(&0x3547_b724u32.to_le_bytes());
+        b.extend_from_slice(&0x89e6u16.to_le_bytes());
+        b.extend_from_slice(&0x407eu16.to_le_bytes());
+        b.extend_from_slice(&[0xa5, 0x37, 0xb0, 0x2a, 0xc9, 0xf2, 0x0a, 0x3e]);
+        assert_eq!(format_guid_le(&b), "3547B724-89E6-407E-A537-B02AC9F20A3E");
+    }
+}
