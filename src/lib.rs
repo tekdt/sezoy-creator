@@ -35,6 +35,7 @@ pub mod hfsplus;
 pub mod httpview;
 pub mod i18n;
 pub mod ipxeauth;
+pub mod job;
 pub mod legacy;
 pub mod media;
 pub mod mediapipe;

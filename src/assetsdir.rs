@@ -248,6 +248,23 @@ pub fn total_bytes(files: &[MediaFile]) -> u64 {
 /// (media cũ + mới = cây sai, khó phát hiện). Ghi qua
 /// [`crate::fetch::write_atomic`] (`.part` + rename).
 pub fn write_tree(files: &[MediaFile], out_dir: &Path) -> Result<usize, String> {
+    write_tree_theo_doi(files, out_dir, |_, _| false)
+}
+
+/// Như [`write_tree`] nhưng **báo tiến độ** và **huỷ được** (job GUI nền).
+///
+/// `tien_do(da_ghi, tong_file)` được gọi một lần với `(0, tong)` trước khi ghi
+/// và sau **mỗi** file ghi xong. Trả `true` ⇒ dừng ngay và trả `Err("da huy")`;
+/// người gọi phân biệt huỷ với lỗi bằng cờ huỷ của chính mình. Chữ ký này giữ
+/// [`write_tree`] cũ nguyên hành vi (`|_, _| false`).
+pub fn write_tree_theo_doi<F>(
+    files: &[MediaFile],
+    out_dir: &Path,
+    mut tien_do: F,
+) -> Result<usize, String>
+where
+    F: FnMut(usize, usize) -> bool,
+{
     if out_dir.exists() {
         if !out_dir.is_dir() {
             return Err(format!("{} khong phai thu muc", out_dir.display()));
@@ -260,6 +277,10 @@ pub fn write_tree(files: &[MediaFile], out_dir: &Path) -> Result<usize, String> 
                 out_dir.display()
             ));
         }
+    }
+    let total = files.len();
+    if tien_do(0, total) {
+        return Err("da huy".to_string());
     }
     let mut n = 0usize;
     for f in files {
@@ -280,6 +301,9 @@ pub fn write_tree(files: &[MediaFile], out_dir: &Path) -> Result<usize, String> 
         crate::fetch::write_atomic(&dst, &f.data)
             .map_err(|e| format!("ghi {}: {e}", dst.display()))?;
         n += 1;
+        if tien_do(n, total) {
+            return Err("da huy".to_string());
+        }
     }
     Ok(n)
 }
@@ -483,6 +507,44 @@ mod tests {
         assert_eq!(write_tree(&clean, &d2).unwrap(), 1);
 
         std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
+    }
+
+    #[test]
+    fn write_tree_theo_doi_bao_tien_do_va_huy_duoc() {
+        let files = vec![
+            MediaFile::new("/a.txt", b"a".to_vec()),
+            MediaFile::new("/b.txt", b"b".to_vec()),
+            MediaFile::new("/c.txt", b"c".to_vec()),
+        ];
+
+        // Ghi đủ: callback nhận (0,3) rồi (1,3),(2,3),(3,3) theo thứ tự tăng.
+        let d = tmp("tree-td");
+        let mut moc: Vec<(usize, usize)> = Vec::new();
+        let n = write_tree_theo_doi(&files, &d, |da, tong| {
+            moc.push((da, tong));
+            false
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(moc, vec![(0, 3), (1, 3), (2, 3), (3, 3)]);
+        std::fs::remove_dir_all(&d).unwrap();
+
+        // Huỷ ở file thứ 2: dừng ngay, trả lỗi, file thứ 3 không được ghi.
+        let d2 = tmp("tree-huy");
+        let mut dem = 0usize;
+        let e = write_tree_theo_doi(&files, &d2, |_da, _tong| {
+            dem += 1;
+            // dem=1 la moc (0,3) -> tiep; dem=2 la sau file 1 -> huy.
+            dem >= 2
+        })
+        .unwrap_err();
+        assert_eq!(e, "da huy");
+        assert!(d2.join("a.txt").is_file());
+        assert!(
+            !d2.join("b.txt").exists(),
+            "file sau diem huy khong duoc ghi"
+        );
         std::fs::remove_dir_all(&d2).unwrap();
     }
 

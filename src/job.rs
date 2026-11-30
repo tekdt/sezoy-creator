@@ -1,0 +1,663 @@
+//! `job.rs` — **bộ chạy nền + trạng thái job** cho GUI (`OD-014`).
+//!
+//! # Vì sao module này tồn tại
+//!
+//! [`crate::workflow`] + [`crate::mediapipe`] đã có luồng ghi media **hoàn
+//! chỉnh** và báo tiến độ qua [`TheoDoi`]. Nhưng chúng chỉ được gọi từ test và
+//! `examples/`: **không** có chỗ nào chạy chúng ở nền cho một GUI đang phục vụ
+//! HTTP. Module này bọc luồng đó thành một **job chạy nền** có trạng thái đọc
+//! được từ ngoài (view HTTP) mà **không** chặn vòng lặp `serve`.
+//!
+//! # Nguyên tắc
+//!
+//! 1. **HTTP loop vẫn đơn luồng.** Chỉ job chạy trên `std::thread`; mọi truy
+//!    cập trạng thái đi qua [`JobStore`] (`Arc<Mutex<Job>>`).
+//! 2. **Huỷ hợp tác.** [`JobStore::huy`] bật một cờ; [`JobTheoDoi::cancelled`]
+//!    trả `true` ⇒ [`Chay`](crate::workflow::Chay) dừng ở giai đoạn kế tiếp.
+//! 3. **Không rò secret.** `Job` **chỉ** chứa trạng thái/tiến độ/kết quả; không
+//!    token, không đường dẫn bí mật.
+//! 4. **Hai chế độ rõ ràng** ([`CheDo`]): dựng **cây file** (an toàn, `OD-133`)
+//!    hoặc **ghi đĩa thật** (`create_media`). Cổng an toàn (`plan_write` +
+//!    `final_gate`) nằm ở tầng gọi **trước khi** tạo job — xem
+//!    `crate::mediapipe` (`create_media` không tự chọn thiết bị).
+
+use std::io::{Read, Seek, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::datafs::DataFs;
+use crate::mediapipe::{self, KetQuaMedia, YeuCauMedia};
+use crate::mkmedia::MediaFile;
+use crate::table::TableKind;
+use crate::workflow::{GiaiDoan, TheoDoi, TienDo, WorkflowError};
+
+/// Trần số dòng log giữ trong một job (GUI không cần hơn; tránh phình bộ nhớ
+/// khi job dài). Dòng cũ nhất bị bỏ.
+pub const MAX_LOG: usize = 200;
+
+/// Trạng thái vòng đời của một job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrangThaiJob {
+    /// Đã tạo, chưa bắt đầu chạy.
+    ChoChay,
+    /// Đang chạy trên luồng nền.
+    DangChay,
+    /// Kết thúc **thành công**.
+    HoanTat,
+    /// Người dùng huỷ (hoặc luồng tự dừng vì cờ huỷ).
+    HuyBo,
+    /// Kết thúc vì lỗi.
+    Loi,
+}
+
+impl TrangThaiJob {
+    /// Mã ổn định để đưa vào JSON (`GET /api/job`).
+    pub fn ma(&self) -> &'static str {
+        match self {
+            TrangThaiJob::ChoChay => "queued",
+            TrangThaiJob::DangChay => "running",
+            TrangThaiJob::HoanTat => "done",
+            TrangThaiJob::HuyBo => "cancelled",
+            TrangThaiJob::Loi => "error",
+        }
+    }
+
+    /// Còn chạy (GUI có nên tiếp tục poll không).
+    pub fn dang_chay(&self) -> bool {
+        matches!(self, TrangThaiJob::DangChay)
+    }
+
+    /// Đã ở trạng thái cuối (không còn đổi nữa).
+    pub fn ket_thuc(&self) -> bool {
+        matches!(
+            self,
+            TrangThaiJob::HoanTat | TrangThaiJob::HuyBo | TrangThaiJob::Loi
+        )
+    }
+}
+
+/// Chế độ của job (khớp quyết định owner: cả hai chế độ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheDo {
+    /// Dựng **cây file** ra thư mục (`OD-133`, không phá đĩa).
+    CayFile,
+    /// **Ghi đĩa vật lý** — bảng phân vùng + ESP + DATA (`create_media`).
+    GhiDia,
+}
+
+impl CheDo {
+    /// Mã ổn định để đưa vào JSON.
+    pub fn ma(&self) -> &'static str {
+        match self {
+            CheDo::CayFile => "cay-file",
+            CheDo::GhiDia => "ghi-dia",
+        }
+    }
+}
+
+/// Trạng thái đầy đủ của một job — snapshot GUI đọc.
+///
+/// Không chứa secret: chỉ tiến độ, log ngắn, kết quả không bí mật.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: u64,
+    pub che_do: CheDo,
+    pub trang_thai: TrangThaiJob,
+    /// Giai đoạn gần nhất của luồng ghi đĩa (`CheDo::GhiDia`).
+    pub giai_doan: GiaiDoan,
+    /// `0.0..=100.0` — tỉ lệ toàn job.
+    pub part_tram: f32,
+    /// `(da_lam, tong)` theo byte **trong giai đoạn hiện tại** (nếu có).
+    pub byte: Option<(u64, u64)>,
+    /// Log ngắn, giới hạn [`MAX_LOG`] dòng.
+    pub log: Vec<String>,
+    /// Kết quả ghi đĩa (chỉ `CheDo::GhiDia`).
+    pub ket_qua: Option<KetQuaMedia>,
+    /// Số file đã ghi (chỉ `CheDo::CayFile`).
+    pub so_file: Option<usize>,
+    /// Lý do lỗi (chỉ `TrangThaiJob::Loi`).
+    pub loi: Option<String>,
+}
+
+impl Job {
+    /// Job mới ở trạng thái [`TrangThaiJob::ChoChay`], tiến độ 0.
+    pub fn moi(id: u64, che_do: CheDo) -> Self {
+        Job {
+            id,
+            che_do,
+            trang_thai: TrangThaiJob::ChoChay,
+            giai_doan: GiaiDoan::KiemTraThietBi,
+            part_tram: 0.0,
+            byte: None,
+            log: Vec::new(),
+            ket_qua: None,
+            so_file: None,
+            loi: None,
+        }
+    }
+
+    /// Thêm một dòng log, cắt bớt dòng cũ nếu vượt [`MAX_LOG`].
+    fn push_log(&mut self, s: String) {
+        self.log.push(s);
+        if self.log.len() > MAX_LOG {
+            let du = self.log.len() - MAX_LOG;
+            self.log.drain(0..du);
+        }
+    }
+}
+
+/// Kho trạng thái chia sẻ giữa luồng chạy job và view HTTP.
+///
+/// `Clone` chỉ nhân bản **con trỏ** (`Arc`) — mọi bản sao thấy **cùng** một job.
+#[derive(Clone)]
+pub struct JobStore {
+    inner: Arc<Mutex<Job>>,
+    /// Cờ huỷ hợp tác; `TheoDoi::cancelled` đọc nó.
+    huy: Arc<AtomicBool>,
+}
+
+impl JobStore {
+    /// Tạo store cho một job mới (id tăng dần, không tái dùng).
+    pub fn moi(che_do: CheDo) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        JobStore {
+            inner: Arc::new(Mutex::new(Job::moi(id, che_do))),
+            huy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Job> {
+        // Không panic khi một luồng khác đã panic giữ lock: trạng thái job vẫn
+        // còn nguyên giá trị cuối; GUI đọc được thay vì sập cả server.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Id của job.
+    pub fn id(&self) -> u64 {
+        self.lock().id
+    }
+
+    /// Ảnh chụp trạng thái hiện tại (không giữ lock sau khi trả).
+    pub fn snapshot(&self) -> Job {
+        self.lock().clone()
+    }
+
+    /// Trạng thái hiện tại.
+    pub fn trang_thai(&self) -> TrangThaiJob {
+        self.lock().trang_thai
+    }
+
+    /// Còn chạy.
+    pub fn dang_chay(&self) -> bool {
+        self.lock().trang_thai.dang_chay()
+    }
+
+    /// Đã có ai yêu cầu huỷ chưa.
+    pub fn bi_huy(&self) -> bool {
+        self.huy.load(Ordering::Relaxed)
+    }
+
+    /// Yêu cầu huỷ (hợp tác). Idempotent, an toàn gọi nhiều lần.
+    pub fn huy(&self) {
+        self.huy.store(true, Ordering::Relaxed);
+    }
+
+    // ---------- cập nhật nội bộ (dùng bởi luồng chạy / bridge) ----------
+
+    fn dat_dang_chay(&self) {
+        let mut j = self.lock();
+        if j.trang_thai == TrangThaiJob::ChoChay {
+            j.trang_thai = TrangThaiJob::DangChay;
+        }
+    }
+
+    fn cap_nhat_tien_do(&self, t: &TienDo) {
+        let mut j = self.lock();
+        j.giai_doan = t.phase;
+        j.part_tram = t.part_tram.clamp(0.0, 100.0);
+        j.byte = t.byte;
+        j.push_log(t.thong_diep.clone());
+    }
+
+    fn dat_tien_do_cay(&self, da: usize, tong: usize) {
+        let tram = if tong == 0 {
+            100.0
+        } else {
+            (da as f32 / tong as f32) * 100.0
+        };
+        let mut j = self.lock();
+        j.part_tram = tram.clamp(0.0, 100.0);
+        j.byte = None;
+        j.push_log(format!("tree: {da}/{tong} files"));
+    }
+
+    fn dat_hoan_tat_dia(&self, kq: KetQuaMedia) {
+        let mut j = self.lock();
+        j.trang_thai = TrangThaiJob::HoanTat;
+        j.giai_doan = GiaiDoan::HoanTat;
+        j.part_tram = 100.0;
+        j.ket_qua = Some(kq);
+        j.push_log("done".to_string());
+    }
+
+    fn dat_hoan_tat_cay(&self, so_file: usize) {
+        let mut j = self.lock();
+        j.trang_thai = TrangThaiJob::HoanTat;
+        j.part_tram = 100.0;
+        j.so_file = Some(so_file);
+        j.push_log(format!("done: {so_file} files"));
+    }
+
+    fn dat_huy(&self) {
+        let mut j = self.lock();
+        j.trang_thai = TrangThaiJob::HuyBo;
+        j.push_log("cancelled".to_string());
+    }
+
+    fn dat_loi(&self, loi: &str) {
+        let mut j = self.lock();
+        j.trang_thai = TrangThaiJob::Loi;
+        j.loi = Some(loi.to_string());
+        j.push_log(format!("error: {loi}"));
+    }
+}
+
+/// Bridge [`TheoDoi`] → [`JobStore`]: tiến độ vào store, huỷ đọc từ store.
+pub struct JobTheoDoi<'a> {
+    store: &'a JobStore,
+}
+
+impl<'a> JobTheoDoi<'a> {
+    pub fn moi(store: &'a JobStore) -> Self {
+        JobTheoDoi { store }
+    }
+}
+
+impl TheoDoi for JobTheoDoi<'_> {
+    fn report(&mut self, t: &TienDo) {
+        self.store.cap_nhat_tien_do(t);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.store.bi_huy()
+    }
+}
+
+/// Yêu cầu ghi media ở dạng **sở hữu** (owned) để đưa sang luồng nền.
+///
+/// [`YeuCauMedia`] mượn `&str`/`&[...]` không qua được `thread::spawn`; đây là
+/// bản owned có [`Self::as_borrowed`] dựng lại view mượn ngay trước khi gọi
+/// `create_media`.
+#[derive(Debug, Clone)]
+pub struct YeuCauOwned {
+    pub device: String,
+    pub total_byte: u64,
+    pub table: TableKind,
+    pub determine_form_data: DataFs,
+    pub label_data: String,
+    pub file_boot: Vec<(String, Vec<u8>)>,
+    pub need_ky_tu: bool,
+    pub device_bi_de_assign_ky_tu: Option<String>,
+}
+
+impl YeuCauOwned {
+    /// View mượn để truyền cho [`mediapipe::create_media`].
+    pub fn as_borrowed(&self) -> YeuCauMedia<'_> {
+        YeuCauMedia {
+            device: &self.device,
+            total_byte: self.total_byte,
+            table: self.table,
+            determine_form_data: self.determine_form_data,
+            label_data: &self.label_data,
+            file_boot: &self.file_boot,
+            need_ky_tu: self.need_ky_tu,
+            device_bi_de_assign_ky_tu: self.device_bi_de_assign_ky_tu.as_deref(),
+        }
+    }
+}
+
+/// **Chạy một job ghi đĩa trên thiết bị đã mở** — gọi `create_media`, ghi mọi
+/// tiến độ vào `store`, và đặt trạng thái cuối (`HoanTat`/`HuyBo`/`Loi`).
+///
+/// Tách khỏi việc **mở** thiết bị để test được bằng thiết bị giả trong bộ nhớ.
+pub fn chay_ghi_dia<D>(
+    store: &JobStore,
+    device: &mut D,
+    yc: &YeuCauOwned,
+) -> Result<KetQuaMedia, WorkflowError>
+where
+    D: Read + Write + Seek,
+{
+    store.dat_dang_chay();
+    let mut theo_doi = JobTheoDoi::moi(store);
+    let kq = mediapipe::create_media(device, &yc.as_borrowed(), &mut theo_doi);
+    match &kq {
+        Ok(r) => store.dat_hoan_tat_dia(r.clone()),
+        Err(WorkflowError::BiHuy(_)) => store.dat_huy(),
+        Err(e) => store.dat_loi(&e.to_string()),
+    }
+    kq
+}
+
+/// Mở thiết bị và chạy job ghi đĩa trên một luồng nền.
+///
+/// ⚠️ **Phá huỷ dữ liệu.** Cổng an toàn (`crate::device::plan_write` +
+/// `crate::writer::final_gate` + xác nhận người dùng) **phải** đã đạt ở tầng gọi
+/// trước khi hàm này được gọi — hàm không tự kiểm lại.
+pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&yc.device)
+        {
+            Ok(mut f) => {
+                // `chay_ghi_dia` đã tự đặt trạng thái cuối.
+                let _ = chay_ghi_dia(&store, &mut f, &yc);
+            }
+            Err(e) => {
+                store.dat_dang_chay();
+                store.dat_loi(&format!("mo {}: {e}", yc.device));
+            }
+        }
+    })
+}
+
+/// Dựng **cây file** media ra thư mục (`OD-133`) trên một luồng nền, có tiến độ
+/// theo số file và huỷ được.
+pub fn start_tree_job(
+    store: JobStore,
+    files: Vec<MediaFile>,
+    out_dir: PathBuf,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        store.dat_dang_chay();
+        let kq = crate::assetsdir::write_tree_theo_doi(&files, &out_dir, |da, tong| {
+            store.dat_tien_do_cay(da, tong);
+            store.bi_huy()
+        });
+        match kq {
+            Ok(n) => store.dat_hoan_tat_cay(n),
+            Err(e) => {
+                if store.bi_huy() {
+                    store.dat_huy();
+                } else {
+                    store.dat_loi(&e);
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    /// Đĩa giả `Read + Write + Seek` trong bộ nhớ (dùng cho test không cần USB).
+    struct DiaGia {
+        b: Vec<u8>,
+        pos: u64,
+    }
+
+    impl DiaGia {
+        fn moi(bytes: u64) -> Self {
+            DiaGia {
+                b: vec![0u8; bytes as usize],
+                pos: 0,
+            }
+        }
+    }
+
+    impl Read for DiaGia {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let p = self.pos as usize;
+            let n = buf.len().min(self.b.len().saturating_sub(p));
+            buf[..n].copy_from_slice(&self.b[p..p + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Write for DiaGia {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let p = self.pos as usize;
+            if p + buf.len() > self.b.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write past fake disk",
+                ));
+            }
+            self.b[p..p + buf.len()].copy_from_slice(buf);
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for DiaGia {
+        fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+            let n = match from {
+                SeekFrom::Start(n) => n as i64,
+                SeekFrom::Current(d) => self.pos as i64 + d,
+                SeekFrom::End(d) => self.b.len() as i64 + d,
+            };
+            if n < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek truoc dau dia",
+                ));
+            }
+            self.pos = n as u64;
+            Ok(self.pos)
+        }
+    }
+
+    fn yeu_cau(device: &str, total_byte: u64) -> YeuCauOwned {
+        YeuCauOwned {
+            device: device.to_string(),
+            total_byte,
+            table: TableKind::Mbr,
+            determine_form_data: DataFs::Fat32,
+            label_data: "SEZOY_DATA".to_string(),
+            file_boot: vec![(
+                "boot/grub/grub.cfg".to_string(),
+                b"set default=0\n".to_vec(),
+            )],
+            need_ky_tu: false,
+            device_bi_de_assign_ky_tu: None,
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("sezoy-job-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn store_moi_o_trang_thai_cho_chay() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        let j = s.snapshot();
+        assert!(j.id >= 1);
+        assert_eq!(j.trang_thai, TrangThaiJob::ChoChay);
+        assert_eq!(j.che_do, CheDo::GhiDia);
+        assert_eq!(j.part_tram, 0.0);
+        assert!(j.ket_qua.is_none());
+        assert!(j.loi.is_none());
+        assert!(!s.bi_huy());
+        assert!(!s.dang_chay());
+    }
+
+    #[test]
+    fn id_khong_tai_dung() {
+        let a = JobStore::moi(CheDo::CayFile).id();
+        let b = JobStore::moi(CheDo::CayFile).id();
+        assert!(b > a, "{b} phai > {a}");
+    }
+
+    #[test]
+    fn theo_doi_cap_nhat_snapshot() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        let mut td = JobTheoDoi::moi(&s);
+        td.report(&TienDo {
+            phase: GiaiDoan::GhiNoiDungBoot,
+            part_tram: 42.5,
+            byte: Some((123, 456)),
+            thong_diep: "dang ghi".to_string(),
+        });
+        let j = s.snapshot();
+        assert_eq!(j.giai_doan, GiaiDoan::GhiNoiDungBoot);
+        assert!((j.part_tram - 42.5).abs() < 0.001);
+        assert_eq!(j.byte, Some((123, 456)));
+        assert!(j.log.iter().any(|l| l == "dang ghi"));
+        assert!(!td.cancelled());
+        s.huy();
+        assert!(td.cancelled());
+    }
+
+    #[test]
+    fn part_tram_bi_clamp() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        let mut td = JobTheoDoi::moi(&s);
+        td.report(&TienDo {
+            phase: GiaiDoan::KiemTraThietBi,
+            part_tram: 250.0,
+            byte: None,
+            thong_diep: String::new(),
+        });
+        assert!((s.snapshot().part_tram - 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn log_bi_cat_o_max_log() {
+        let s = JobStore::moi(CheDo::CayFile);
+        let mut td = JobTheoDoi::moi(&s);
+        for i in 0..(MAX_LOG + 50) {
+            td.report(&TienDo {
+                phase: GiaiDoan::DonSach,
+                part_tram: 1.0,
+                byte: None,
+                thong_diep: format!("dong {i}"),
+            });
+        }
+        let j = s.snapshot();
+        assert_eq!(j.log.len(), MAX_LOG);
+        // Dòng cũ nhất phải đã bị bỏ, dòng mới nhất phải còn.
+        assert!(j.log.iter().any(|l| l == &format!("dong {}", MAX_LOG + 49)));
+        assert!(!j.log.iter().any(|l| l == "dong 0"));
+    }
+
+    #[test]
+    fn huy_idempotent() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        s.huy();
+        s.huy();
+        assert!(s.bi_huy());
+    }
+
+    #[test]
+    fn chay_ghi_dia_thanh_cong_dat_hoan_tat() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        let mut disk = DiaGia::moi(256 * 1024 * 1024);
+        let kq = chay_ghi_dia(
+            &s,
+            &mut disk,
+            &yeu_cau("\\\\.\\PhysicalDrive9", 256 * 1024 * 1024),
+        );
+        assert!(kq.is_ok(), "{kq:?}");
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::HoanTat);
+        assert_eq!(j.giai_doan, GiaiDoan::HoanTat);
+        assert!((j.part_tram - 100.0).abs() < 0.001);
+        assert_eq!(j.ket_qua.as_ref().unwrap().so_file, 1);
+        assert!(j.loi.is_none());
+        // MBR signature — chứng minh `create_media` thật sự chạy.
+        assert_eq!([disk.b[510], disk.b[511]], [0x55, 0xAA]);
+    }
+
+    #[test]
+    fn chay_ghi_dia_huy_giua_chung_dat_huy_bo() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        s.huy();
+        let mut disk = DiaGia::moi(1024 * 1024);
+        let kq = chay_ghi_dia(&s, &mut disk, &yeu_cau("dev", 1024 * 1024));
+        assert!(matches!(kq, Err(WorkflowError::BiHuy(_))), "{kq:?}");
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::HuyBo);
+        assert_eq!(&disk.b[..512], vec![0u8; 512], "khong duoc ghi byte nao");
+    }
+
+    #[test]
+    fn start_write_job_mo_loi_dat_loi() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        let duong_dan = tmp_dir("bad-device").join("khong-ton-tai");
+        let yc = yeu_cau(&duong_dan.to_string_lossy(), 256 * 1024 * 1024);
+        let h = start_write_job(s.clone(), yc);
+        h.join().unwrap();
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::Loi);
+        assert!(j.loi.is_some());
+    }
+
+    #[test]
+    fn start_tree_job_ghi_cay_hoan_tat() {
+        let s = JobStore::moi(CheDo::CayFile);
+        let out = tmp_dir("tree-ok");
+        let files = vec![
+            MediaFile::new("/EFI/BOOT/BOOTX64.EFI", b"A".to_vec()),
+            MediaFile::new("/boot/grub/grub.cfg", b"B".to_vec()),
+        ];
+        let h = start_tree_job(s.clone(), files, out.clone());
+        h.join().unwrap();
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::HoanTat);
+        assert_eq!(j.so_file, Some(2));
+        assert!((j.part_tram - 100.0).abs() < 0.001);
+        assert!(out.join("EFI/BOOT/BOOTX64.EFI").is_file());
+        assert!(out.join("boot/grub/grub.cfg").is_file());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn start_tree_job_huy_dat_huy_bo() {
+        let s = JobStore::moi(CheDo::CayFile);
+        s.huy();
+        let out = tmp_dir("tree-huy");
+        let files = vec![MediaFile::new("/a.txt", b"x".to_vec())];
+        let h = start_tree_job(s.clone(), files, out.clone());
+        h.join().unwrap();
+        let j = s.snapshot();
+        assert_eq!(j.trang_thai, TrangThaiJob::HuyBo);
+        assert_eq!(j.so_file, None);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn yeu_cau_owned_borrow_dung_truong() {
+        let yc = yeu_cau("dev0", 4096);
+        let b = yc.as_borrowed();
+        assert_eq!(b.device, "dev0");
+        assert_eq!(b.total_byte, 4096);
+        assert_eq!(b.label_data, "SEZOY_DATA");
+        assert_eq!(b.file_boot.len(), 1);
+        assert_eq!(b.device_bi_de_assign_ky_tu, None);
+    }
+
+    #[test]
+    fn ma_trang_thai_on_dinh() {
+        assert_eq!(TrangThaiJob::ChoChay.ma(), "queued");
+        assert_eq!(TrangThaiJob::DangChay.ma(), "running");
+        assert_eq!(TrangThaiJob::HoanTat.ma(), "done");
+        assert_eq!(TrangThaiJob::HuyBo.ma(), "cancelled");
+        assert_eq!(TrangThaiJob::Loi.ma(), "error");
+        assert!(TrangThaiJob::Loi.ket_thuc());
+        assert!(!TrangThaiJob::DangChay.ket_thuc());
+        assert_eq!(CheDo::GhiDia.ma(), "ghi-dia");
+        assert_eq!(CheDo::CayFile.ma(), "cay-file");
+    }
+}
