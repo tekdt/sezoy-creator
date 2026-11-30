@@ -36,9 +36,10 @@ fn usage() {
     eprintln!();
     eprintln!("  serve       --base-url <url> --label <ten> --out-dir <dir> \\");
     eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765] \\");
-    eprintln!("              [--devices-json <snapshots.json>]");
+    eprintln!("              [--devices-json <snapshots.json>] [--assets-dir <dir>]");
     eprintln!("              (HTTP view noi bo, chi loopback, OD-014;");
-    eprintln!("               tu dong resume sezoy-client.json trong --out-dir)");
+    eprintln!("               tu dong resume sezoy-client.json trong --out-dir;");
+    eprintln!("               --assets-dir mo /api/media/targets + /api/media/assets)");
     eprintln!();
     eprintln!("  build-media --target <arch>-<bios|uefi[-sb|-nosb]> \\");
     eprintln!("              --assets-dir <dir> --iso <file.ipxe.iso> [--iso ...] \\");
@@ -219,6 +220,9 @@ struct AuthArgs {
     /// File JSON `Vec<DeviceSnapshot>` cho `serve` (`OD-133`). Chỉ dùng để chạy
     /// thử/lab: nguồn thiết bị thật là đơn vị riêng. Thiếu ⇒ danh sách rỗng.
     devices_json: Option<String>,
+    /// Thư mục asset ghim hash cho các route media của `serve` (`CH-1067`).
+    /// Thiếu ⇒ `/api/media/assets` trả `assets_dir_not_set` (không đoán).
+    assets_dir: Option<String>,
     spec: ClientSpec,
 }
 
@@ -237,6 +241,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
     let mut password_stdin = false;
     let mut bind = None;
     let mut devices_json = None;
+    let mut assets_dir = None;
     let mut spec = ClientSpec::default();
     let mut i = 0;
     while i < args.len() {
@@ -272,6 +277,10 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             }
             "--devices-json" => {
                 devices_json = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--assets-dir" => {
+                assets_dir = Some(next_val(args, i, key)?.to_string());
                 i += 2;
             }
             "--ticket-path" => {
@@ -324,6 +333,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         password_stdin,
         bind,
         devices_json,
+        assets_dir,
         spec,
     })
 }
@@ -501,6 +511,12 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         view = view.with_device_source(Box::new(sezoy_creator::devicesrc::JsonFileSource {
             path: std::path::PathBuf::from(p),
         }));
+    }
+    // `CH-1067`: route media chỉ đọc trạng thái asset; không có thư mục thì
+    // đường dẫn media trả `assets_dir_not_set`, không đoán thư mục mặc định.
+    if let Some(p) = a.assets_dir.as_ref() {
+        view = view.with_assets_dir(p);
+        println!("[serve] assets-dir {p}");
     }
     // Kiểm loopback TRƯỚC khi in URL để không in địa chỉ sẽ bị từ chối.
     match bind.parse::<std::net::SocketAddr>() {

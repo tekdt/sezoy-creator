@@ -31,6 +31,12 @@
     "confirm_blocked": "refused",
     "verdict_non_destructive": "add partition only",
     "verdict_destructive": "will erase partitions",
-    "verdict_impossible": "cannot use"
+    "verdict_impossible": "cannot use",
+    "media_title": "Boot media",
+    "media_target": "Media target",
+    "btn_media_check": "Check assets",
+    "media_ready": "enough verified assets",
+    "media_not_ready": "assets not usable",
+    "media_no_dir": "serve was started without --assets-dir"
   }
 }

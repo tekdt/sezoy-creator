@@ -42,6 +42,21 @@ use crate::TargetArch;
 /// CLI trước khi chạm đĩa.
 pub const GRUB_MODULE_DIRS: &[&str] = &["i386-pc", "i386-efi", "x86_64-efi", "arm64-efi"];
 
+/// Mọi tổ hợp `arch × firmware × Secure Boot` mà `bootplan` chấp nhận.
+///
+/// Dùng cho GUI/HTTP (`/api/media/targets`) và test "không bỏ sót tổ hợp":
+/// danh sách này phải khớp **chính xác** kết quả `bootplan::plan`, không tự thêm
+/// tổ hợp mà `plan` từ chối (`D1`: i386+UEFI+SB; BIOS+SB; arm64+BIOS).
+pub const TARGETS: &[&str] = &[
+    "x86_64-bios",
+    "x86_64-uefi-sb",
+    "x86_64-uefi-nosb",
+    "i386-bios",
+    "i386-uefi-nosb",
+    "aarch64-uefi-sb",
+    "aarch64-uefi-nosb",
+];
+
 /// Phân giải `--target` của CLI thành [`Target`].
 ///
 /// Dạng nhận: `<arch>-<bios|uefi>` với UEFI **bắt buộc** nêu rõ Secure Boot:
@@ -279,6 +294,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn targets_const_matches_every_combination_plan_accepts() {
+        fn arch_name(a: TargetArch) -> &'static str {
+            match a {
+                TargetArch::X86_64 => "x86_64",
+                TargetArch::I386 => "i386",
+                TargetArch::Aarch64 => "aarch64",
+            }
+        }
+        // Moi ten trong TARGETS phai parse + plan duoc.
+        for t in TARGETS {
+            let target = parse_target(t).unwrap();
+            assert!(plan(&target).is_ok(), "TARGETS co cap plan tu choi: {t}");
+        }
+        // Chieu nguoc: moi to hop `plan` chap nhan ma CLI dien ta duoc
+        // (`bios` hoac `uefi-sb|nosb`) phai co trong TARGETS. To hop
+        // `Uefi + NotApplicable` co y KHONG dien ta duoc — `parse_target` tu
+        // choi thay vi doan Secure Boot.
+        let mut accepted = Vec::new();
+        for arch in [TargetArch::X86_64, TargetArch::I386, TargetArch::Aarch64] {
+            for fw in [Firmware::Bios, Firmware::Uefi] {
+                for sb in [SecureBoot::NotApplicable, SecureBoot::Off, SecureBoot::On] {
+                    if plan(&Target::new(arch, fw, sb)).is_err() {
+                        continue;
+                    }
+                    let id = match (fw, sb) {
+                        (Firmware::Bios, SecureBoot::NotApplicable) => {
+                            format!("{}-bios", arch_name(arch))
+                        }
+                        (Firmware::Uefi, SecureBoot::On) => {
+                            format!("{}-uefi-sb", arch_name(arch))
+                        }
+                        (Firmware::Uefi, SecureBoot::Off) => {
+                            format!("{}-uefi-nosb", arch_name(arch))
+                        }
+                        (Firmware::Uefi, SecureBoot::NotApplicable) => {
+                            let ambiguous = format!("{}-uefi", arch_name(arch));
+                            assert!(
+                                parse_target(&ambiguous).is_err(),
+                                "phai tu choi `{ambiguous}`"
+                            );
+                            continue;
+                        }
+                        (Firmware::Bios, _) => panic!("plan nhan BIOS co Secure Boot"),
+                    };
+                    assert!(TARGETS.contains(&id.as_str()), "thieu to hop {id}");
+                    accepted.push(id);
+                }
+            }
+        }
+        assert_eq!(
+            accepted.len(),
+            TARGETS.len(),
+            "so to hop lech: {accepted:?}"
+        );
     }
 
     #[test]

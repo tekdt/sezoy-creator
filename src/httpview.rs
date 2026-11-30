@@ -23,7 +23,9 @@
 //! JavaScript; nhưng vẫn chịu kiểm `Host`.
 
 use crate::assess::{self, DeviceSnapshot, Verdict};
+use crate::assetsdir::{self, AssetDir};
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
+use crate::bootplan;
 use crate::device;
 use crate::devicesrc::{DeviceSource, EmptySource};
 use crate::i18n;
@@ -127,6 +129,10 @@ pub struct HttpView<B: AuthBackend> {
     devices: Box<dyn DeviceSource>,
     /// Định danh thiết bị người dùng đã chọn (chưa ghi gì ra đĩa).
     selected: Option<String>,
+    /// Thư mục asset ghim hash (`CH-1067`) — `None` khi `serve` không truyền
+    /// `--assets-dir`; route `/api/media/assets` trả `assets_dir_not_set`
+    /// thay vì đoán thư mục.
+    assets_dir: Option<PathBuf>,
 }
 
 impl<B: AuthBackend> HttpView<B> {
@@ -137,7 +143,14 @@ impl<B: AuthBackend> HttpView<B> {
             out_dir,
             devices: Box::new(EmptySource),
             selected: None,
+            assets_dir: None,
         }
+    }
+
+    /// Gắn thư mục asset cho view media (`serve --assets-dir`).
+    pub fn with_assets_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.assets_dir = Some(dir.into());
+        self
     }
 
     /// Đổi nguồn thiết bị (builder) — dùng cho `serve --devices-json` và test.
@@ -187,6 +200,8 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/devices"
                 | "/api/device/select"
                 | "/api/device/confirm"
+                | "/api/media/targets"
+                | "/api/media/assets"
         );
         match (req.method.as_str(), path) {
             ("GET", "/") => HttpResponse::html(200, index_html()),
@@ -200,6 +215,8 @@ impl<B: AuthBackend> HttpView<B> {
             ("GET", "/api/devices") => self.list_devices(),
             ("POST", "/api/device/select") => self.select_device(&req.body),
             ("POST", "/api/device/confirm") => self.confirm_device(&req.body),
+            ("GET", "/api/media/targets") => HttpResponse::json(200, &self.media_targets()),
+            ("GET", "/api/media/assets") => self.media_assets(&req.path),
             _ if known => err_json(405, "method_not_allowed", "sai method"),
             _ => err_json(404, "not_found", "khong co route"),
         }
@@ -320,6 +337,75 @@ impl<B: AuthBackend> HttpView<B> {
         }
     }
 
+    /// `GET /api/media/targets` — mọi tổ hợp arch/firmware/SB mà `bootplan`
+    /// chấp nhận, để GUI đổ vào combobox thay vì bắt người dùng gõ tay.
+    fn media_targets(&self) -> Value {
+        let mut arr = Vec::new();
+        for id in assetsdir::TARGETS {
+            let Ok(t) = assetsdir::parse_target(id) else {
+                continue; // `TARGETS` co test ghim; bo qua thay vi panic giua server
+            };
+            arr.push(json!({
+                "id": id,
+                "arch": format!("{:?}", t.arch),
+                "firmware": format!("{:?}", t.firmware),
+                "secure_boot": format!("{:?}", t.secure_boot),
+            }));
+        }
+        json!({
+            "targets": arr,
+            "assets_dir": self.assets_dir.as_ref().map(|d| d.display().to_string()),
+        })
+    }
+
+    /// `GET /api/media/assets?target=<id>` — **đọc và kiểm hash thật** từng asset
+    /// bắt buộc của phương án (`CH-1067`).
+    ///
+    /// Chỉ đọc: không tạo/ghi file media. `ready=false` khi bất kỳ asset nào
+    /// không `Good` (kể cả `not_pinned` — CLI mới là nơi được phép opt-in).
+    fn media_assets(&self, path: &str) -> HttpResponse {
+        let Some(dir) = &self.assets_dir else {
+            return err_json(400, "assets_dir_not_set", "serve chua co --assets-dir");
+        };
+        let Some(id) = query_param(path, "target") else {
+            return err_json(400, "missing_target", "thieu ?target=");
+        };
+        let target = match assetsdir::parse_target(id) {
+            Ok(t) => t,
+            Err(e) => return err_json(400, "bad_target", &e),
+        };
+        let plan = match bootplan::plan(&target) {
+            Ok(p) => p,
+            Err(e) => return err_json(400, "bad_target", &e.to_string()),
+        };
+        let st = AssetDir::new(dir).status(&plan, target.arch);
+        let assets: Vec<Value> = st
+            .iter()
+            .map(|s| {
+                json!({
+                    "kind": format!("{:?}", s.kind),
+                    "file": s.file_name,
+                    "state": presence_state(&s.presence),
+                })
+            })
+            .collect();
+        let missing = st.iter().filter(|s| !s.usable()).count();
+        HttpResponse::json(
+            200,
+            &json!({
+                "target": id,
+                "assets_dir": dir.display().to_string(),
+                "ready": missing == 0,
+                "missing": missing,
+                "assets": assets,
+                "plan": {
+                    "grub": format!("{:?}", plan.grub),
+                    "ipxe": format!("{:?}", plan.ipxe),
+                },
+            }),
+        )
+    }
+
     /// `POST /api/device/select {"id": "..."}` — chọn thiết bị đích.
     ///
     /// Từ chối (`409`) thiết bị mà `assess` kết luận `Impossible` — không cho
@@ -397,6 +483,17 @@ impl<B: AuthBackend> HttpView<B> {
 }
 
 /// Dựng JSON một thiết bị cho GUI: dữ liệu thô + kết luận đánh giá thuần.
+/// Trạng thái asset sang chuỗi ổn định cho JSON (`CH-1067`).
+fn presence_state(p: &crate::assets::Presence) -> &'static str {
+    use crate::assets::Presence;
+    match p {
+        Presence::Good => "good",
+        Presence::Missing => "missing",
+        Presence::Corrupt { .. } => "corrupt",
+        Presence::NotPinned => "not_pinned",
+    }
+}
+
 fn device_view(d: &DeviceSnapshot) -> Value {
     let a = assess::assess(d);
     let refusal = device::format_precondition(d.system_disk, d.removable);
@@ -640,6 +737,12 @@ button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:
 <label><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
 <button id="cfm" data-i18n="btn_confirm">Confirm before format</button>
 <p id="cfmsg"></p>
+<h2 data-i18n="media_title">Boot media</h2>
+<label for="mtarget" data-i18n="media_target">Media target</label>
+<select id="mtarget"></select>
+<button id="mcheck" data-i18n="btn_media_check">Check assets</button>
+<p id="mmsg"></p>
+<ul id="mdetail"></ul>
 <button id="dev" data-i18n="btn_device">Sign in with device code</button>
 <button id="child" data-i18n="btn_child">Exchange child token</button>
 <button id="cfg" data-i18n="btn_config">Write sezoy-client.json</button>
@@ -753,8 +856,26 @@ document.getElementById('cfg').onclick=async()=>{
 document.getElementById('login').onsubmit=async(ev)=>{ev.preventDefault();
   const [s,v]=await j('POST','/api/auth/login',{account:acc.value,password:pw.value});
   pw.value=''; show(s,v);};
+const mTargetSel=document.getElementById('mtarget'),mMsg=document.getElementById('mmsg'),mDetail=document.getElementById('mdetail');
+async function loadMediaTargets(){
+  const [s,v]=await j('GET','/api/media/targets');
+  mTargetSel.innerHTML='';
+  if(s>=400){mMsg.textContent=t('err_prefix')+' '+s;return;}
+  (v.targets||[]).forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=x.id;mTargetSel.appendChild(o);});
+  if(!v.assets_dir) mMsg.textContent=t('media_no_dir');
+}
+document.getElementById('mcheck').onclick=async()=>{
+  mDetail.innerHTML='';
+  const [s,v]=await j('GET','/api/media/assets?target='+encodeURIComponent(mTargetSel.value));
+  if(s>=400){mMsg.textContent=(v.error==='assets_dir_not_set')?t('media_no_dir'):
+    t('err_prefix')+' '+s+' '+(v.message||v.error||'');return;}
+  mMsg.textContent=(v.ready?t('media_ready'):t('media_not_ready')+' ('+v.missing+')')+' - '+v.assets_dir;
+  (v.assets||[]).forEach(x=>{const li=document.createElement('li');
+    li.textContent=x.kind+' '+x.file+' - '+x.state;mDetail.appendChild(li);});
+};
 fillLangs();
 loadDevices();
+loadMediaTargets();
 refresh().then(v=>{if(v&&v.state==='awaiting_approval') startPoll();});
 </script></body></html>"#;
 
@@ -1376,5 +1497,90 @@ mod tests {
         assert!(h.contains("id=\"target\""), "thieu select thiet bi");
         assert!(h.contains("/api/devices"), "thieu loi goi /api/devices");
         assert!(h.contains("id=\"cfm\""), "thieu nut xac nhan");
+    }
+
+    #[test]
+    fn media_targets_route_lists_every_plan_combination() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/media/targets", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        // Khong co `--assets-dir` thi phai la `null`, khong doan thu muc.
+        assert!(
+            j["assets_dir"].is_null(),
+            "assets_dir phai null khi chua set"
+        );
+        let arr = j["targets"].as_array().unwrap();
+        assert_eq!(arr.len(), crate::assetsdir::TARGETS.len());
+        for t in crate::assetsdir::TARGETS {
+            assert!(arr.iter().any(|x| x["id"] == *t), "thieu to hop {t}");
+        }
+    }
+
+    #[test]
+    fn media_assets_without_dir_is_400_not_guess() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/media/assets?target=x86_64-bios", ""));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "assets_dir_not_set");
+    }
+
+    #[test]
+    fn media_assets_rejects_bad_or_missing_target() {
+        let mut v = view(Fake::default()).with_assets_dir(std::env::temp_dir());
+        let r = v.handle(&req("GET", "/api/media/assets", ""));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "missing_target");
+        // UEFI thieu `-sb`/`-nosb` => `parse_target` tu choi (fail closed).
+        let r = v.handle(&req("GET", "/api/media/assets?target=x86_64-uefi", ""));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "bad_target");
+    }
+
+    #[test]
+    fn media_assets_reads_status_without_writing() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("sezoy-assets-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut v = view(Fake::default()).with_assets_dir(&d);
+        let r = v.handle(&req("GET", "/api/media/assets?target=x86_64-uefi-sb", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        // Thu muc rong: 4 asset bat buoc (ipxe shim/binary + grub shim/core)
+        // deu khong dung duoc, `ready` phai la false.
+        assert_eq!(j["ready"], false);
+        assert_eq!(j["missing"].as_u64(), Some(4));
+        let assets = j["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 4);
+        for a in assets {
+            let state = a["state"].as_str().unwrap();
+            assert!(
+                state == "missing" || state == "not_pinned",
+                "trang thai la: {state}"
+            );
+        }
+        // Route chi doc: khong sinh file nao trong thu muc asset.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn index_html_has_media_card() {
+        let h = index_html();
+        assert!(h.contains("id=\"mtarget\""), "thieu select dich media");
+        assert!(h.contains("id=\"mcheck\""), "thieu nut kiem asset");
+        assert!(
+            h.contains("data-i18n=\"media_title\""),
+            "thieu tieu de media"
+        );
+        assert!(h.contains("/api/media/targets"), "thieu loi goi targets");
+        assert!(
+            h.contains("/api/media/assets?target="),
+            "thieu loi goi assets"
+        );
     }
 }

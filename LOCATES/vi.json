@@ -31,6 +31,12 @@
     "confirm_blocked": "bị từ chối",
     "verdict_non_destructive": "chỉ thêm phân vùng",
     "verdict_destructive": "sẽ xoá phân vùng",
-    "verdict_impossible": "không dùng được"
+    "verdict_impossible": "không dùng được",
+    "media_title": "Media khởi động",
+    "media_target": "Đích media",
+    "btn_media_check": "Kiểm asset",
+    "media_ready": "đủ asset đã kiểm hash",
+    "media_not_ready": "asset chưa dùng được",
+    "media_no_dir": "serve chưa có --assets-dir"
   }
 }

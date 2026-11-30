@@ -31,6 +31,12 @@
     "confirm_blocked": "已拒绝",
     "verdict_non_destructive": "仅新增分区",
     "verdict_destructive": "将删除分区",
-    "verdict_impossible": "无法使用"
+    "verdict_impossible": "无法使用",
+    "media_title": "启动介质",
+    "media_target": "介质目标",
+    "btn_media_check": "检查资产",
+    "media_ready": "已验证资产齐全",
+    "media_not_ready": "资产不可用",
+    "media_no_dir": "serve 未提供 --assets-dir"
   }
 }
