@@ -235,6 +235,10 @@ Không thêm kênh mạng mới ngoài `saas.rs`; không lưu secret trong job.
 - Thêm thẻ "Tiến trình": `<progress id="jbar" max="100">` + `#jtext` + `#jlog`.
 - Nút "Bắt đầu" (chọn chế độ an toàn/ghi thật) + "Huỷ".
 - Polling: JS gọi `GET /api/job` ~500 ms khi `state=running`; SSE thay thế sau.
+- **U4 (đã chốt 2026-12-18):** `GET /api/job/stream` là SSE **một phát** — mỗi
+  kết nối phát một `data:` + `retry: 500` rồi đóng, JS `fetch` lại. Lý do: HTTP
+  loop đơn luồng (§3 "không chặn loop") và native `EventSource` không gửi được
+  header CSRF `x-sezoy-request`; stream giữ mở phải đổi kiến trúc loop.
 - Chuỗi hiển thị **chỉ** qua `LOCATES/{en,cn,vi}.json` + `data-i18n` sẵn có;
   **không** tạo module i18n mới, **không** sửa `i18n.rs` (owner đã chốt).
 
@@ -255,7 +259,7 @@ Không thêm kênh mạng mới ngoài `saas.rs`; không lưu secret trong job.
 | **U1 — Module A** | `job.rs` + `YeuCauOwned` + `start_write_job` + `JobTheoDoi`; chưa nối HTTP | tiến độ vào store tăng đơn điệu; cờ huỷ; map lỗi | `git revert` |
 | **U2 — webflow + polling** | `webflow.rs` + `POST /api/job/start`, `GET /api/job`, `POST /api/job/cancel`; chế độ `CayFile`; thanh tiến trình GUI | snapshot đúng schema; 403 thiếu CSRF; 409 thiếu xác nhận | `git revert` |
 | **U3 — ghi thật** | nối `GhiDia` qua `plan_write`+`final_gate`+confirm; tiến độ hạt mịn theo phân vùng | từ chối đĩa hệ thống; ghi vào file ảnh (test được bằng `D: Read+Write+Seek`) | `git revert` |
-| **U4 — SSE** | `GET /api/job/stream` `text/event-stream` + thay polling bằng `EventSource` | stream phát đúng thứ tự, đóng khi xong/huỷ | `git revert` |
+| **U4 — SSE** | `GET /api/job/stream` `text/event-stream` (giữ CSRF) + JS `fetch` đọc `data:`/`retry` thay `setInterval` | one-shot: mỗi kết nối một snapshot đúng schema + `retry`; CSRF vẫn 403 khi thiếu header | `git revert` |
 
 Thứ tự làm: U1 → U2 → U3 → U4. Mỗi đơn vị phải xanh `cargo test --lib`, `clippy`, và
 (khi chạm HTTP) test route mới; cập nhật sổ theo `AGENTS.md`.

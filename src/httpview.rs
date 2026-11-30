@@ -122,6 +122,15 @@ impl HttpResponse {
             body: s.as_bytes().to_vec(),
         }
     }
+
+    /// SSE **một phát** (`text/event-stream`) — xem [`HttpView::job_stream`].
+    fn sse(status: u16, body: String) -> Self {
+        HttpResponse {
+            status,
+            content_type: "text/event-stream; charset=utf-8",
+            body: body.into_bytes(),
+        }
+    }
 }
 
 /// Lớp view: bọc [`AuthEngine`] + tham số cấu hình đích.
@@ -223,6 +232,7 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/media/assets"
                 | "/api/job/start"
                 | "/api/job"
+                | "/api/job/stream"
                 | "/api/job/cancel"
         );
         match (req.method.as_str(), path) {
@@ -241,6 +251,7 @@ impl<B: AuthBackend> HttpView<B> {
             ("GET", "/api/media/assets") => self.media_assets(&req.path),
             ("POST", "/api/job/start") => self.start_job(&req.body),
             ("GET", "/api/job") => HttpResponse::json(200, &self.flow.json()),
+            ("GET", "/api/job/stream") => self.job_stream(),
             ("POST", "/api/job/cancel") => {
                 self.flow.huy();
                 HttpResponse::json(200, &self.flow.json())
@@ -507,6 +518,21 @@ impl<B: AuthBackend> HttpView<B> {
                 "warnings": a.detail,
             }),
         )
+    }
+
+    /// `GET /api/job/stream` — kênh tiến độ SSE **một phát** (owner chốt:
+    /// one-shot, giữ CSRF).
+    ///
+    /// HTTP loop đơn luồng (design §3: route "không chặn loop") và native
+    /// `EventSource` **không gửi được** header chống CSRF [`REQ_HEADER`]. Vì
+    /// vậy mỗi kết nối phát **đúng một** sự kiện `data:` chứa snapshot hiện tại
+    /// ([`WebFlow::json`]) rồi đóng; JS tự `fetch` lại sau `retry` ms. Giữ
+    /// nguyên bất biến CSRF/Host/Origin của mọi `/api/*`. Muốn stream giữ mở
+    /// tới khi xong/huỷ thì phải đổi kiến trúc loop (chưa làm).
+    fn job_stream(&self) -> HttpResponse {
+        let data = serde_json::to_string(&self.flow.json()).unwrap_or_else(|_| "{}".to_string());
+        // `retry: 500` khớp nhịp polling 500 ms cũ (`WORKFLOW_DESIGN.md:237`).
+        HttpResponse::sse(200, format!("retry: 500\n\ndata: {data}\n\n"))
     }
 
     /// `POST /api/job/start {"mode":"cay-file","target":"x86_64-...","confirmations":N}`
@@ -1166,13 +1192,20 @@ function renderJob(){
   jbar.value=jobPct(job.progress);
   jlog.textContent=(job.log||[]).slice(-12).join('\n')+(job.error?('\n'+t('err_prefix')+': '+job.error):'');
 }
-function stopJobPoll(){if(jTimer){clearInterval(jTimer);jTimer=null;}}
-function startJobPoll(){stopJobPoll();jTimer=setInterval(pollJob,500);}
+function stopJobPoll(){if(jTimer){clearTimeout(jTimer);jTimer=null;}}
+function startJobPoll(){stopJobPoll();pollJob();}
 async function pollJob(){
-  const [s,v]=await j('GET','/api/job');
+  let s=0,txt='';
+  try{
+    const r=await fetch('/api/job/stream',{headers:H,cache:'no-store'});
+    s=r.status; txt=await r.text();
+  }catch(e){return;}
   if(s>=400){jtext.textContent=t('err_prefix')+' '+s;return;}
-  lastJob=v.job||null; renderJob();
-  if(!lastJob||lastJob.state!=='running'){stopJobPoll();}
+  let v=null;
+  txt.split('\n').forEach(l=>{if(l.indexOf('data:')===0){try{v=JSON.parse(l.slice(5).trim());}catch(e){}}});
+  if(v){lastJob=v.job||null;renderJob();}
+  if(!lastJob||lastJob.state!=='running'){stopJobPoll();return;}
+  jTimer=setTimeout(pollJob,500);
 }
 document.getElementById('jstart').onclick=async()=>{
   const [s,v]=await j('POST','/api/job/start',{mode:'cay-file',target:mTargetSel.value});
@@ -2093,6 +2126,32 @@ mod tests {
         ));
         assert_eq!(r.status, 403);
         assert_eq!(body_json(&r)["error"], "csrf");
+        let r = v.handle(&req_h(
+            "GET",
+            "/api/job/stream",
+            "",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+    }
+
+    #[test]
+    fn job_stream_is_one_shot_sse_snapshot() {
+        // U4: `GET /api/job/stream` phát MỘT sự kiện `data:` + `retry` rồi
+        // đóng (owner chốt one-shot, giữ CSRF).
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/job/stream", ""));
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "text/event-stream; charset=utf-8");
+        let body = String::from_utf8(r.body).unwrap();
+        assert!(body.starts_with("retry: 500\n\n"), "thieu retry: {body}");
+        let data = body
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("thieu su kien data:");
+        let j: Value = serde_json::from_str(data).unwrap();
+        assert!(j.get("job").is_some(), "snapshot phai co khoa job");
     }
 
     #[test]
@@ -2107,6 +2166,11 @@ mod tests {
         assert!(h.contains("id=\"jtext\""), "thieu text tien trinh");
         assert!(h.contains("/api/job/start"), "thieu loi goi start");
         assert!(h.contains("/api/job/cancel"), "thieu loi goi cancel");
+        assert!(h.contains("/api/job/stream"), "thieu loi goi stream SSE");
+        assert!(
+            !h.contains("setInterval(pollJob"),
+            "van con polling setInterval cu"
+        );
         assert!(h.contains("data-i18n=\"job_title\""), "thieu tieu de job");
     }
 }
