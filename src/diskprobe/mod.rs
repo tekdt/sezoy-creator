@@ -161,6 +161,14 @@ impl DeviceSource for OsSource {
     }
 }
 
+/// Liệt kê đĩa qua enumerator HĐH — API công khai cho tầng ghi/CLI.
+///
+/// `DeviceSource` là trait nội bộ (dùng bởi `serve`), nên tầng ngoài gọi hàm
+/// này. Chạy cả Windows (`win.rs`) lẫn Linux (`linux.rs`).
+pub fn list_snapshots() -> Result<Vec<DeviceSnapshot>, String> {
+    OsSource.list()
+}
+
 #[cfg(windows)]
 #[path = "win.rs"]
 mod platform;

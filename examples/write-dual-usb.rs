@@ -1,137 +1,124 @@
-//! `write-dual-usb` — ghi ảnh **hai nhánh (BIOS + UEFI)** lên USB thật, có cổng
-//! an toàn chặt. Đây là bước cuối để chứng minh trên **phần cứng thật**, không
-//! chỉ QEMU.
+//! `write-dual-usb` — ghi ảnh media lên **USB thật**, đa nền (Windows/Linux).
 //!
 //! # Cổng an toàn (dừng TRƯỚC khi mở handle ghi)
 //!
-//! 1. `InterfaceType` phải là `USB`.
-//! 2. **Model + Serial + dung lượng phải khớp CHÍNH XÁC** USB đã nhận diện —
-//!    chặn mọi thiết bị khác, kể cả ổ trong.
-//! 3. Đĩa 0 (NVMe trong) bị từ chối tường minh, không dựa vào Model.
+//! 1. Thiết bị phải **tháo rời được** (USB/thẻ nhớ).
+//! 2. **Không** phải đĩa đang mang HĐH.
+//! 3. Serial (hoặc tên nếu không có serial) phải khớp `SEZOY_USB_SERIAL` khi
+//!    biến đó được đặt — chặn ghi nhầm USB khác.
+//! 4. Dung lượng ảnh phải ≤ dung lượng đĩa.
 //!
-//! # An toàn dữ liệu
+//! # Vì sao dùng `diskprobe` thay vì gọi lệnh ngoài
 //!
-//! Mỗi lần ghi **xoá sạch** USB này. Owner đã cho phép với đúng USB này.
-//! Không có nhánh nào chạm ổ trong.
+//! `diskprobe` là tầng trừu tượng ĐÃ CÓ: Windows đọc WMI/`Win32_DiskDrive`,
+//! Linux đọc `/sys/block`. Nhờ vậy cùng một logic an toàn chạy cả hai nền.
 //!
-//! Chạy: `cargo run --release --example write-dual-usb`
+//! Chạy:
+//!   `SEZOY_WRITE_IMG=out.img SEZOY_USB_SERIAL=XXXX ./write-dual-usb`
+//! (để trống `SEZOY_USB_SERIAL` ⇒ chỉ cần thoả 1–2, hữu ích khi thử lần đầu).
 
 use std::io::{Seek, SeekFrom, Write};
-
-const IMG: &str = r"D:\sezoy-lab\partres\out\dual-sb.img";
-/// USB Kingston đã đo: serial, model, dung lượng (byte).
-const USB_SERIAL: &str = "5D74EAC3";
-const USB_MODEL: &str = "Kingston DataTraveler 2.0";
-const USB_BYTES: u64 = 2_006_968_320;
 
 fn die(m: &str) -> ! {
     eprintln!("DUNG: {m}");
     std::process::exit(2);
 }
 
-/// Đọc `(Index, Model, InterfaceType, Size, SerialNumber)` của mọi đĩa vật lý.
-fn disks() -> Vec<(u32, String, String, u64, String)> {
-    let ps = "Get-CimInstance Win32_DiskDrive | ForEach-Object { \
-        '{0}|{1}|{2}|{3}|{4}' -f $_.Index,$_.Model,$_.InterfaceType,$_.Size,$_.SerialNumber }";
-    let o = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .output()
-        .expect("powershell");
-    String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .filter_map(|l| {
-            let p: Vec<&str> = l.trim().split('|').collect();
-            if p.len() < 5 {
-                return None;
-            }
-            Some((
-                p[0].parse().ok()?,
-                p[1].to_string(),
-                p[2].to_string(),
-                p[3].parse().ok()?,
-                p[4].to_string(),
-            ))
-        })
-        .collect()
-}
-
 fn main() {
-    // Cho phép chọn ảnh qua env `SEZOY_WRITE_IMG` (harness ma trận ghi nhiều ảnh).
-    let path = std::env::var("SEZOY_WRITE_IMG").unwrap_or_else(|_| IMG.to_string());
-    let img = std::fs::read(&path).unwrap_or_else(|e| die(&format!("doc {path}: {e}")));
-    println!("anh: {path} ({} B)", img.len());
+    let img_path = std::env::var("SEZOY_WRITE_IMG").unwrap_or_else(|_| {
+        die("thieu SEZOY_WRITE_IMG — dat duong dan anh can ghi")
+    });
+    let img = std::fs::read(&img_path).unwrap_or_else(|e| die(&format!("doc {img_path}: {e}")));
+    println!("anh: {img_path} ({} B)", img.len());
 
-    let ds = disks();
-    println!("## Dia vat ly:");
-    for (i, m, t, s, sn) in &ds {
-        println!("   {i}: {m} | {t} | {s} B | SN={sn}");
+    let want_serial = std::env::var("SEZOY_USB_SERIAL").ok().map(|s| s.to_uppercase());
+
+    // --- Liệt kê đĩa qua tầng trừu tượng (cả hai nền) ---
+    let raw = sezoy_creator::diskprobe::list_snapshots()
+        .unwrap_or_else(|e| die(&format!("liet ke dia: {e}")));
+    println!("## Dia:");
+    for d in &raw {
+        println!(
+            "   {} | {} | {} B | removable={} system={}",
+            d.id, d.path, d.size, d.removable, d.system_disk
+        );
     }
 
-    // --- Cong an toan: tim DUNG USB da nhan dien ---
-    let mut ung_vien = Vec::new();
-    for (i, m, t, s, sn) in &ds {
-        let la_usb = t.eq_ignore_ascii_case("USB");
-        let khop_serial = sn.eq_ignore_ascii_case(USB_SERIAL);
-        let khop_model = m.contains(USB_MODEL);
-        let khop_size = (*s as i64 - USB_BYTES as i64).unsigned_abs() < 16 * 1024 * 1024;
-        if la_usb && khop_serial && khop_model && khop_size {
-            ung_vien.push(*i);
-        }
+    // --- Cổng an toàn ---
+    let mut ung_vien: Vec<&sezoy_creator::assess::DeviceSnapshot> = raw
+        .iter()
+        .filter(|d| d.removable && !d.system_disk && d.size >= img.len() as u64)
+        .filter(|d| match &want_serial {
+            Some(w) => {
+                let have = d.id.to_uppercase();
+                let have_path = d.path.to_uppercase();
+                have.contains(w.as_str()) || have_path.contains(w.as_str())
+            }
+            None => true,
+        })
+        .collect();
+
+    if ung_vien.is_empty() {
+        die("khong co USB nao thoa (removable, khong phai dia he thong, du cho, dung serial neu dat)");
     }
-    if ung_vien.len() != 1 {
+    if ung_vien.len() > 1 {
+        let names: Vec<&str> = ung_vien.iter().map(|d| d.path.as_str()).collect();
         die(&format!(
-            "phai khop DUNG MOT USB ({USB_MODEL}/{USB_SERIAL}/{USB_BYTES}B), thay {ung_vien:?}"
+            "khop NHIEU dia {names:?} — dat SEZOY_USB_SERIAL de chon dung mot cai"
         ));
     }
-    let disk = ung_vien[0];
-    if disk == 0 {
-        die("dia 0 la NVMe trong — tu choi tuyet doi");
-    }
-    println!("## Cổng an toàn: QUA — USB = đĩa {disk}");
+    let disk = ung_vien.remove(0).clone();
+    println!("\n## Cổng an toàn: QUA — ghi vào {}", disk.path);
 
-    // --- Khoá + dismount volume TRƯỚC khi mở handle (OD-151) ---
-    let vols = sezoy_creator::volumelock::volumes_on_disk(disk).unwrap_or_default();
-    let mut giu = Vec::new();
-    for v in &vols {
-        match sezoy_creator::volumelock::lock_and_dismount(v) {
-            Ok(h) => {
-                println!("   khoá+dismount {v}");
-                giu.push(h);
+    // --- Windows: khoá + dismount volume TRƯỚC khi mở handle (OD-151) ---
+    // Windows giữ volume của đĩa vừa plug => ghi thẳng bị `Access is denied
+    // (os error 5)`. Khoá+dismount giải phóng. Linux không cần (mở /dev/sdX
+    // thô là đủ khi không mount).
+    #[cfg(windows)]
+    {
+        // Lấy số đĩa từ tên `PhysicalDriveN`.
+        if let Some(n) = disk.path.rsplit("PhysicalDrive").next().and_then(|s| s.parse::<u32>().ok()) {
+            if let Ok(vols) = sezoy_creator::volumelock::volumes_on_disk(n) {
+                let mut giu = Vec::new();
+                for v in &vols {
+                    if let Ok(h) = sezoy_creator::volumelock::lock_and_dismount(v) {
+                        println!("   khoá+dismount {v}");
+                        giu.push(h);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                // giữ handle tới hết hàm
+                std::mem::forget(giu);
             }
-            Err(e) => println!("   bo qua {v}: {e}"),
         }
     }
-    std::thread::sleep(std::time::Duration::from_millis(600));
 
-    let path = format!(r"\\.\PhysicalDrive{disk}");
+    // --- Ghi: xoá sạch rồi ghi ảnh, căn sector ---
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&path)
-        .unwrap_or_else(|e| die(&format!("mo {path} (can Admin?): {e}")));
+        .open(&disk.path)
+        .unwrap_or_else(|e| {
+            die(&format!(
+                "mo {} that bai (Linux can root / Windows can Admin): {e}",
+                disk.path
+            ))
+        });
 
-    // --- Ghi tuan tu, theo boi so 512 ---
-    if img.len() as u64 > USB_BYTES {
-        die("anh lon hon USB");
-    }
-    // Xoa phan con lai cua USB (de khong con dau vet phan vung cu).
     let zero = vec![0u8; 1024 * 1024];
     let mut off = 0u64;
-    while off < USB_BYTES {
-        let n = ((USB_BYTES - off) as usize).min(zero.len());
+    while off < disk.size {
+        let n = ((disk.size - off) as usize).min(zero.len());
         f.seek(SeekFrom::Start(off)).unwrap_or_else(|e| die(&format!("seek: {e}")));
         f.write_all(&zero[..n]).unwrap_or_else(|e| die(&format!("zero: {e}")));
         off += n as u64;
     }
-    println!("   đã xoá sạch {USB_BYTES} B");
-    // Ghi anh.
+    println!("   đã xoá sạch {} B", disk.size);
+
     f.seek(SeekFrom::Start(0)).unwrap_or_else(|e| die(&format!("seek: {e}")));
     f.write_all(&img).unwrap_or_else(|e| die(&format!("ghi anh: {e}")));
     f.sync_all().unwrap_or_else(|e| die(&format!("sync: {e}")));
     println!("   đã ghi {} B", img.len());
 
-    drop(giu);
-    drop(f);
-    println!("\nPASS — ghi hai nhánh lên {path}");
-    println!("Boot thử: cắm USB vào máy, chọn Legacy hoặc UEFI trong BIOS/firmware.");
+    println!("\nPASS — đã ghi {}", disk.path);
 }
