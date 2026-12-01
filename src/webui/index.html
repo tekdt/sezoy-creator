@@ -52,13 +52,14 @@
       <p id="devdetail" class="muted small"></p>
     </div>
 
-    <!-- Buoc 2: chon cau truc o dia -->
+    <!-- Buoc 2: cau truc o dia + media DA ARCH (media da năng: Legacy+UEFI, SB On/Off,
+         nhiều arch nằm chung một ESP; grub.cfg tự rẽ nhánh lúc chạy) -->
     <div class="pane" id="s2" role="group" hidden>
       <div class="grid-form">
         <fieldset class="field seg">
           <legend data-i18n="table_title">Partition table</legend>
-          <label class="seg-item"><input type="radio" name="table" value="mbr" checked> MBR <span class="muted">(Legacy)</span></label>
-          <label class="seg-item"><input type="radio" name="table" value="gpt"> GPT <span class="muted">(UEFI)</span></label>
+          <label class="seg-item"><input type="radio" name="table" value="mbr" checked> MBR <span class="muted">(Legacy + UEFI)</span></label>
+          <label class="seg-item"><input type="radio" name="table" value="gpt"> GPT <span class="muted">(Legacy + UEFI)</span></label>
         </fieldset>
         <label class="field"><span data-i18n="fs_title">DATA filesystem</span>
           <select id="datafs">
@@ -67,17 +68,19 @@
             <option value="ntfs">NTFS</option>
             <option value="ext4">ext4</option>
           </select></label>
-        <label class="field"><span data-i18n="media_target">Media target</span>
-          <select id="mtarget"></select></label>
+        <label class="field"><span data-i18n="media_arch">Architecture</span>
+          <select id="march">
+            <option value="x86_64" data-i18n="arch_x86_64">x86_64 — BIOS + UEFI + Secure Boot</option>
+            <option value="aarch64" data-i18n="arch_aarch64">aarch64 — UEFI + Secure Boot</option>
+          </select></label>
         <label class="field"><span data-i18n="label_title">Data label</span>
           <input id="label" value="SEZOY_DATA" maxlength="11"></label>
       </div>
       <div class="actions">
-        <button id="mcheck" class="btn" data-i18n="btn_media_check">Check assets</button>
+        <button id="mcheck" class="btn btn-primary" data-i18n="btn_media_check">Check assets</button>
       </div>
       <p id="mmsg" class="msg"></p>
       <ul id="mdetail" class="assets"></ul>
-      <p class="hint muted small" data-i18n="media_hint"></p>
     </div>
 
     <!-- Buoc 3: xac nhan -->

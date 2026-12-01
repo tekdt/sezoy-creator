@@ -77,11 +77,16 @@ if "%SEZOY_LABEL%"=="" set "SEZOY_LABEL=local"
 if "%SEZOY_OUT%"=="" set "SEZOY_OUT=%REPO%\.run-out"
 if "%SEZOY_RES%"=="" set "SEZOY_RES=local-resource"
 if "%SEZOY_BIND%"=="" set "SEZOY_BIND=127.0.0.1:8765"
+REM assets mac dinh <repo>\assets: thieu thi buoc 2 cua wizard khong bao gio ready.
+if "%SEZOY_ASSETS%"=="" set "SEZOY_ASSETS=%REPO%\assets"
 if not exist "%SEZOY_OUT%" mkdir "%SEZOY_OUT%"
+if not exist "%SEZOY_ASSETS%" mkdir "%SEZOY_ASSETS%"
 echo [run] GUI: http://%SEZOY_BIND%  - Ctrl+C de dung
 echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZOY_RES%
-set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND%"
-if not "%SEZOY_ASSETS%"=="" set "A=%A% --assets-dir %SEZOY_ASSETS%"
+echo [run]   assets=%SEZOY_ASSETS%
+dir /b "%SEZOY_ASSETS%" >nul 2>&1
+if errorlevel 1 echo [run]   CANH BAO: %SEZOY_ASSETS% rong - buoc 2 se bao thieu asset.
+set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%"
 cargo run %PROFILE% -- %A%
 set "RC=%ERRORLEVEL%"
 popd & exit /b %RC%

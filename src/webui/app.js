@@ -8,10 +8,10 @@ const $ = id => document.getElementById(id);
 
 /* ---------- i18n ---------- */
 function lang() { try { return localStorage.getItem('sezoy-lang') || 'en'; } catch (e) { return 'en'; } }
-function t(k) {
+function t(k, fallback) {
   const f = (I18N[lang()] && I18N[lang()].translations) || {};
   const b = (I18N.en && I18N.en.translations) || {};
-  return f[k] || b[k] || k;
+  return f[k] || b[k] || (fallback !== undefined ? fallback : k);
 }
 function applyI18n(root) {
   (root || document).querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.getAttribute('data-i18n')); });
@@ -37,11 +37,22 @@ const S = {
   selected: null,          // snapshot dia da chon
   confirmed: false,
   mediaOk: false,
-  target: null,
+  arch: 'x86_64',          // media DA ARCH: arch -> target đa năng (UEFI+SB; grub.cfg tự rẽ nhánh)
+  targets: [],             // [{id, arch, firmware, secure_boot}] từ /api/media/targets
+  assetsDir: null,         // null khi serve không có --assets-dir
   table: 'mbr',
   datafs: 'exfat',
   label: 'SEZOY_DATA',
 };
+
+// Chọn target đa năng theo arch: UEFI + Secure Boot On, để ESP có shim cho cả
+// hai trạng thái SB (grub.cfg rẽ nhánh lúc chạy theo $shim_lock) và nhánh BIOS
+// (linux16 ipxe.lkrn). Đây là MỘT media cho mọi firmware, không phải bắt chọn.
+function targetFor(arch) {
+  const pat = arch === 'aarch64' ? /^aarch64-uefi-sb$/ : /^x86_64-uefi-sb$/;
+  const hit = S.targets.find(x => pat.test(x.id));
+  return hit ? hit.id : null;
+}
 
 // Buoc xong khi co du dieu kien; buoc 4 khong "done" ma la "active" khi chua chay.
 function stepDone(n) {
@@ -78,8 +89,11 @@ function renderSteps() {
     const p = $('s' + n); if (p) p.hidden = n !== S.step;
   }
   // ghi chu tung buoc
-  $('n1').textContent = S.selected ? (S.selected.headline || '').slice(0, 40) : '';
-  $('n2').textContent = S.mediaOk ? (S.target || '') + ' · ' + S.table.toUpperCase() : '';
+  // Ghi chu buoc 1/3 KHONG dung `headline` (chuoi do la TIENG VIET tu assess):
+  // o i18n chi nhan ten/so luong, khong lai ngon ngu (owner: "mac dinh tieng Anh
+  // nhung lai hien tieng Viet lan lon").
+  $('n1').textContent = S.selected ? (S.selected.name || S.selected.path || '') : '';
+  $('n2').textContent = S.mediaOk ? S.arch + ' · ' + S.table.toUpperCase() + ' · ' + S.datafs : '';
   $('n3').textContent = S.confirmed ? t('done_ok') : '';
   $('n4').textContent = '';
   // footer
@@ -108,12 +122,21 @@ function renderSteps() {
 function renderSummary() {
   const el = $('csum'); if (!el) return;
   const d = S.selected || {};
+  // Ten dia lay tu `model`/`path` (ngon ngu trung tinh), KHONG dung `headline`
+  // cua assess (chuoi tieng Viet) => giu giao dien mot ngon ngu.
   el.innerHTML =
-    '<b>' + t('summary_drive') + ':</b> ' + (d.headline || S.selectedId || '—') + '<br>' +
+    '<b>' + t('summary_drive') + ':</b> ' + esc(d.model || d.path || S.selectedId || '—') + '<br>' +
     '<b>' + t('summary_table') + ':</b> ' + S.table.toUpperCase() + ' · ' +
-    '<b>' + t('summary_fs') + ':</b> ' + S.datafs + ' · ' +
-    '<b>' + t('summary_label') + ':</b> ' + S.label + '<br>' +
-    '<b>' + t('summary_target') + ':</b> ' + (S.target || '—');
+    '<b>' + t('summary_arch') + ':</b> ' + esc(S.arch) + ' · ' +
+    '<b>' + t('summary_fs') + ':</b> ' + esc(S.datafs) + ' · ' +
+    '<b>' + t('summary_label') + ':</b> ' + esc(S.label);
+}
+
+// Escape HTML: gia tri den tu API/may khac khong duoc chen thang vao innerHTML.
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
 }
 
 function goStep(n) {
@@ -124,6 +147,23 @@ function goStep(n) {
 }
 
 /* ---------- buoc 1: dia ---------- */
+// Nhan trang thai assess theo I18N (`verdict_*`), khong hien `headline` tieng
+// Viet cua tang Rust tren giao dien tieng Anh.
+function verdictLabel(d) {
+  const v = d.verdict || (d.formattable === false ? 'impossible' : '');
+  if (v === 'impossible' || d.formattable === false) return t('verdict_impossible');
+  if (v === 'non_destructive') return t('verdict_safe');
+  if (v === 'destructive') return t('verdict_destructive');
+  return t('verdict_unknown');
+}
+// Trang thai assess cua mot dia: nhan i18n + so lieu (MB / slot), bo cau van
+// tieng Viet cua Rust. Cac cau nay do backend sinh; o day chi lay con so.
+function deviceMeta(d) {
+  const size = Number(d.size || 0) / 1073741824;
+  const sizeTxt = (size >= 1 ? size.toFixed(1) + ' GB' : (size * 1024).toFixed(0) + ' MB');
+  return sizeTxt + ' · ' + verdictLabel(d);
+}
+
 async function loadDevices() {
   const [s, v] = await j('GET', '/api/devices');
   const list = $('devlist'); if (!list) return;
@@ -137,35 +177,38 @@ async function loadDevices() {
     btn.type = 'button';
     btn.className = 'dev' + (blocked ? ' is-blocked' : '') + (d.id === S.selectedId ? ' is-active' : '');
     btn.setAttribute('aria-pressed', String(d.id === S.selectedId));
-    btn.innerHTML = '<span class="dev-dot" aria-hidden="true"></span><span><span class="dev-name"></span><br><span class="dev-meta"></span></span>';
+    btn.innerHTML = '<span class="dev-dot" aria-hidden="true"></span><span class="dev-txt"><span class="dev-name"></span><span class="dev-meta"></span></span>';
     btn.querySelector('.dev-name').textContent = (d.model || d.id || '').replace(/\s+/g, ' ').trim();
-    btn.querySelector('.dev-meta').textContent = (d.headline || d.path || '') + (blocked ? ' — ' + t('verdict_impossible') : '');
+    btn.querySelector('.dev-meta').textContent = deviceMeta(d);
     btn.addEventListener('click', async () => {
-      if (blocked) { $('devdetail').textContent = (d.detail || []).join(' · '); return; }
+      if (blocked) { $('devdetail').textContent = t('verdict_impossible'); return; }
       const [st, sv] = await j('POST', '/api/device/select', { id: d.id });
       if (st >= 400) { $('devdetail').textContent = t('err_prefix') + ' ' + st + ' ' + (sv.message || sv.error || ''); return; }
       S.selectedId = d.id;
       S.selected = sv.selected || d;
       S.confirmed = false;
-      $('devdetail').textContent = (d.detail || []).join(' · ');
+      $('devdetail').textContent = deviceMeta(d);
       loadDevices(); renderSteps();
     });
     const li = document.createElement('li'); li.appendChild(btn); list.appendChild(li);
   });
-  if (S.selectedId) { const cur = S.devices.find(x => x.id === S.selectedId); if (cur) $('devdetail').textContent = (cur.detail || []).join(' · '); }
+  if (S.selectedId) { const cur = S.devices.find(x => x.id === S.selectedId); if (cur) $('devdetail').textContent = deviceMeta(cur); }
   renderSteps();
 }
 
 /* ---------- buoc 2: media ---------- */
+// Media da arch: KHONG bat nguoi dung chon arch x firmware x SB. Chi hoi arch
+// (x86_64 vs aarch64); target duoc suy ra la UEFI+SB (mot media chay ca Legacy
+// lan UEFI, ca SB Bat lan Tat — grub.cfg re nhanh luc chay).
 async function loadMediaTargets() {
-  const sel = $('mtarget'); if (!sel) return;
   const [s, v] = await j('GET', '/api/media/targets');
-  sel.innerHTML = '';
   if (s >= 400) { $('mmsg').textContent = t('err_prefix') + ' ' + s; return; }
-  (v.targets || []).forEach(x => { const o = document.createElement('option'); o.value = x.id; o.textContent = x.id; sel.appendChild(o); });
-  if (!S.target && (v.targets || []).length) { S.target = sel.value; }
-  if (!v.assets_dir) $('mmsg').textContent = t('media_no_dir');
-  sel.onchange = () => { S.target = sel.value; S.mediaOk = false; renderSteps(); };
+  S.targets = v.targets || [];
+  S.assetsDir = v.assets_dir || null;
+  // Khong co assets-dir => bao DUNG mot dong (owner: thong bao ra roi "serve was
+  // started without --assets-dir" nam lan giua cac cau khac).
+  if (!S.assetsDir) $('mmsg').textContent = t('media_no_dir');
+  renderSteps();
 }
 function wireStep2() {
   document.querySelectorAll('input[name=table]').forEach(r => r.addEventListener('change', () => {
@@ -174,18 +217,35 @@ function wireStep2() {
   }));
   $('datafs').addEventListener('change', () => { S.datafs = $('datafs').value; });
   $('label').addEventListener('input', () => { S.label = $('label').value || 'SEZOY_DATA'; });
+  const march = $('march');
+  if (march) march.addEventListener('change', () => { S.arch = march.value; S.mediaOk = false; renderSteps(); });
   $('mcheck').addEventListener('click', async () => {
     $('mdetail').innerHTML = '';
-    const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent($('mtarget').value));
-    S.target = $('mtarget').value;
+    const target = targetFor(S.arch);
+    if (!target) { S.mediaOk = false; $('mmsg').textContent = t('media_no_target'); renderSteps(); return; }
+    // `allow_unpinned=1`: GRUB2 shim/core do distro ky chua co hash trong bang
+    // ghim (`assets.rs`), nen neu khong co co nay buoc 2 KHONG BAO GIO ready.
+    // Cung nghia voi `--allow-unpinned` cua CLI; ket qua LUON duoc bao ra duoi
+    // dang `unpinned_used` de khong ai tuong file do da duoc kiem hash.
+    const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1');
     if (s >= 400) {
       S.mediaOk = false; renderSteps();
       $('mmsg').textContent = (v.error === 'assets_dir_not_set') ? t('media_no_dir') : t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || '');
       return;
     }
-    if (v.ready) { S.mediaOk = true; $('mmsg').textContent = t('media_ready') + ' — ' + v.assets_dir; }
-    else { S.mediaOk = false; $('mmsg').textContent = t('media_not_ready') + ' (' + v.missing + ') — ' + v.assets_dir; }
-    (v.assets || []).forEach(x => { const li = document.createElement('li'); li.textContent = x.kind + ' · ' + x.file + ' — ' + x.state; $('mdetail').appendChild(li); });
+    // MOT dong ket luan; danh sach asset chi hien khi THIEU (owner: "can gon gang").
+    if (v.ready) {
+      S.mediaOk = true;
+      $('mmsg').textContent = v.unpinned_used
+        ? t('media_ready_unpinned').replace('{n}', v.unpinned_used)
+        : t('media_ready');
+    } else {
+      S.mediaOk = false;
+      $('mmsg').textContent = t('media_not_ready').replace('{n}', v.missing || 0);
+    }
+    (v.assets || []).filter(x => x.state === 'missing' || x.state === 'corrupt').forEach(x => {
+      const li = document.createElement('li'); li.textContent = x.file + ' — ' + t('asset_' + x.state, x.state); $('mdetail').appendChild(li);
+    });
     renderSteps();
   });
 }
@@ -193,19 +253,10 @@ function wireStep2() {
 /* ---------- buoc 3: xac nhan ---------- */
 function wireStep3() {
   const upd = () => {
-    const need = (S.selected && S.selected.headline && /xoá|xoa|eras/i.test(S.selected.headline)) ? 2 : 1;
-    const have = ($('cf1').checked ? 1 : 0) + ($('cf2').checked ? 1 : 0);
-    const cf2 = $('cf2');
-    cf2.disabled = false;
-    const [s, v] = [0, null]; void s; void v;
-    if (have >= need) {
-      // khong tu goi confirm; bat nut Next khi da tich du
-      S.confirmed = have >= 2 || ($('cf1').checked && need === 1);
-    } else {
-      S.confirmed = false;
-    }
-    // voi dia Destructive, uu tien bat buoc ca 2; voi NonDestructive, 1 la du
-    if (need === 2) S.confirmed = $('cf1').checked && $('cf2').checked;
+    // Dia "Destructive" (phai xoa bang phan vung) => bat buoc ca 2 hop. Dung
+    // `verdict` (ma on dinh), KHONG do chuoi `headline` tieng Viet.
+    const need = (S.selected && S.selected.verdict === 'destructive') ? 2 : 1;
+    S.confirmed = need === 2 ? ($('cf1').checked && $('cf2').checked) : $('cf1').checked;
     renderSteps();
   };
   $('cf1').addEventListener('change', upd);
@@ -245,7 +296,9 @@ async function pollJob() {
 }
 function wireStep4() {
   $('jstart') && ($('jstart').onclick = async () => {
-    const [s, v] = await j('POST', '/api/job/start', { mode: 'cay-file', target: $('mtarget').value });
+    // Media da arch: target suy ra tu arch (UEFI+SB; grub.cfg re nhanh luc chay).
+    const target = targetFor(S.arch) || '';
+    const [s, v] = await j('POST', '/api/job/start', { mode: 'cay-file', target: target });
     if (s >= 400) { jtext().textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); return; }
     lastJob = v.job || null; renderJob(); startJobPoll();
   });

@@ -421,6 +421,11 @@ impl<B: AuthBackend> HttpView<B> {
         let Some(id) = query_param(path, "target") else {
             return err_json(400, "missing_target", "thieu ?target=");
         };
+        // GUI gan co nay co y: no tuong duong `--allow-unpinned` cua CLI
+        // (`main.rs:902`). Chi ap cho asset o trang thai `NotPinned` — loai
+        // GRUB2 shim/core do distro ky ma bang ghim chua co hash (`assets.rs`).
+        // `Missing`/`Corrupt` KHONG bao gio duoc bo qua.
+        let allow_unpinned = query_param(path, "allow_unpinned") == Some("1");
         let target = match assetsdir::parse_target(id) {
             Ok(t) => t,
             Err(e) => return err_json(400, "bad_target", &e),
@@ -440,7 +445,14 @@ impl<B: AuthBackend> HttpView<B> {
                 })
             })
             .collect();
-        let missing = st.iter().filter(|s| !s.usable()).count();
+        let unpinned_ok = |s: &crate::assetsdir::AssetStatus| {
+            allow_unpinned
+                && s.presence == crate::assets::Presence::NotPinned
+                && s.file_present(dir)
+        };
+        let missing = st.iter().filter(|s| !s.usable() && !unpinned_ok(s)).count();
+        // Bao ro co bao nhieu file duoc dung du chua kiem duoc hash — khong im lang.
+        let unpinned_used = st.iter().filter(|s| !s.usable() && unpinned_ok(s)).count();
         HttpResponse::json(
             200,
             &json!({
@@ -448,6 +460,8 @@ impl<B: AuthBackend> HttpView<B> {
                 "assets_dir": dir.display().to_string(),
                 "ready": missing == 0,
                 "missing": missing,
+                "unpinned_used": unpinned_used,
+                "allow_unpinned": allow_unpinned,
                 "assets": assets,
                 "plan": {
                     "grub": format!("{:?}", plan.grub),
@@ -1785,6 +1799,53 @@ mod tests {
     }
 
     #[test]
+    fn media_assets_unpinned_only_when_asked_and_file_exists() {
+        // GUI/CLI dieu kien thuc: `GrubShim`/`GrubCore` co `sha256: ""` trong
+        // bang ghim nen luon `not_pinned`. Khong co co `allow_unpinned=1` thi
+        // buoc 2 KHONG BAO GIO ready — owner gap dung loi nay tren GUI.
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("sezoy-unpin-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Chi tao 2 file GRUB (not_pinned); 2 file iPXE van thieu.
+        for f in ["shimx64.efi", "grubx64.efi"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        let mut v = view(Fake::default()).with_assets_dir(&d);
+
+        // Khong co co => van chan (2 file iPXE thieu + 2 GRUB not_pinned).
+        let j = body_json(&v.handle(&req("GET", "/api/media/assets?target=x86_64-uefi-sb", "")));
+        assert_eq!(j["ready"], false);
+        assert_eq!(j["allow_unpinned"], false);
+        assert_eq!(j["missing"].as_u64(), Some(4));
+
+        // Co co => 2 file CO MAT duoc dung (chua kiem hash), 2 file thieu van chan.
+        let j = body_json(&v.handle(&req(
+            "GET",
+            "/api/media/assets?target=x86_64-uefi-sb&allow_unpinned=1",
+            "",
+        )));
+        assert_eq!(j["allow_unpinned"], true);
+        assert_eq!(j["unpinned_used"].as_u64(), Some(2));
+        assert_eq!(j["ready"], false, "file thieu KHONG duoc bo qua");
+        assert_eq!(j["missing"].as_u64(), Some(2));
+
+        // Co co nhung file KHONG co mat => not_pinned khong duoc tinh la dung.
+        std::fs::remove_file(d.join("grubx64.efi")).unwrap();
+        let j = body_json(&v.handle(&req(
+            "GET",
+            "/api/media/assets?target=x86_64-uefi-sb&allow_unpinned=1",
+            "",
+        )));
+        assert_eq!(j["unpinned_used"].as_u64(), Some(1));
+
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn wizard_auto_advances_when_a_step_becomes_valid() {
         // Owner: "bước nào xong sẽ sáng bước tiếp theo". Buoc vua hop le phai
         // tu sang buoc ke tiep, nhung KHONG duoc day lai khi nguoi dung Back ve
@@ -1807,9 +1868,12 @@ mod tests {
 
     #[test]
     fn index_html_has_media_card() {
+        // Media DA ARCH (OD-169): nguoi dung chi chon ARCH; target suy ra la
+        // UEFI+SB de grub.cfg re nhanh Luc CHAY (Legacy/UEFI x SB On/Off).
         let h = index_html();
         let js = app_js();
-        assert!(h.contains("id=\"mtarget\""), "thieu select dich media");
+        assert!(h.contains("id=\"march\""), "thieu chon kien truc media");
+        assert!(!h.contains("id=\"mtarget\""), "khong duoc bat chon target");
         assert!(h.contains("id=\"mcheck\""), "thieu nut kiem asset");
         assert!(
             h.contains("data-i18n=\"step_media\""),
@@ -1820,6 +1884,9 @@ mod tests {
             js.contains("/api/media/assets?target="),
             "thieu loi goi assets"
         );
+        assert!(js.contains("targetFor(S.arch)"), "thieu suy target tu arch");
+        // Chi mot dong ket luan, khong con cau huong dan roi rac.
+        assert!(!h.contains("media_hint"), "con cau hint roi rac");
     }
 
     // ─────────────── Tiến trình job (OD-014, Module B) ───────────────
