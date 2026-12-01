@@ -1,112 +1,117 @@
-//! `examples/bootentry-lab.rs` — đo đường **boot entry của `Sidecar`** trên một
-//! BCD store **giả lập** (`OD-173`).
+//! `examples/bootentry-lab.rs` — đo đường **boot entry của `Sidecar`** (`OD-173`).
 //!
-//! # Vì sao là BCD giả lập, không phải BCD thật
+//! # Vì sao công cụ này từ chối chạy trên Windows cài đặt
 //!
-//! `bcdedit` sửa BCD store. Trỏ nó vào BCD của máy đang chạy là chạm vào boot
-//! của chính máy đó — luật owner (`OD-172`) cấm tuyệt đối. Vì vậy công cụ này:
+//! `bcdboot` và `bcdedit /set {fwbootmgr}` sửa **NVRAM của firmware** và boot
+//! của máy đang chạy. Trỏ chúng vào máy host là chạm boot của chính máy đó —
+//! luật owner (`OD-172`) cấm tuyệt đối. Vì vậy công cụ:
 //!
-//! 1. Nhận một file `BCD` mẫu (trích từ WIM WinRE bằng `7z e`) làm **store của
-//!    media** — đúng bối cảnh Sidecar: store nằm trên media, không phải máy host.
-//! 2. Chỉ gọi `bcdedit /store <file>` — **không bao giờ** gọi `bcdedit` trần.
-//! 3. Đọc lại để chứng minh entry đã ghi.
+//! 1. Mặc định **dry-run**: chỉ in ra đúng lệnh sản phẩm sẽ chạy.
+//! 2. `--apply` **vẫn từ chối** nếu `{bootmgr}` của máy hiện tại tồn tại (tức
+//!    là đang ở Windows cài đặt, không phải WinPE).
+//! 3. Chỉ dùng cách của sản phẩm (`WinPE/Modules/_WORKFLOW.au3:687-707`):
+//!    `bcdboot <Windows> /s <ESP> /f UEFI` rồi
+//!    `bcdedit /set {fwbootmgr} displayorder {bootmgr} /addfirst`.
+//!    **Không** đặt `{bootmgr} path` — đó là ghi đè Windows Boot Manager.
 //!
-//! # Chạy
+//! # Chạy (trong WinPE, ESP đã gắn ví dụ `Z:`)
 //!
 //! ```text
-//! bash run.sh ex bootentry-lab /tmp/bcdx/BCD
+//! bootentry-lab --windows C:\Windows --esp Z:\            # dry-run
+//! bootentry-lab --windows C:\Windows --esp Z:\ --apply    # ghi thật (WinPE)
 //! ```
-//!
-//! Không có `--apply` thì chỉ đo **dry-run** (in đúng lệnh sẽ chạy).
 
 use std::process::Command;
 
-const EFI_PATH: &str = r"\EFI\BOOT\BOOTX64.EFI";
-
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(store) = args.first() else {
-        eprintln!("dung: bootentry-lab <BCD-store> [--apply]");
-        return std::process::ExitCode::from(2);
-    };
-    let apply = args.iter().any(|a| a == "--apply");
-    if !std::path::Path::new(store).is_file() {
-        eprintln!("Khong thay BCD store: {store}");
-        return std::process::ExitCode::from(2);
-    }
+    let mut windows = r"C:\Windows".to_string();
+    let mut esp = r"Z:\".to_string();
+    let mut apply = false;
 
-    println!("## BCD store (cua MEDIA, khong phai cua may)");
-    println!("   {store}");
-
-    // (1) Doc truoc — chung minh store hop le.
-    print!("## truoc: ");
-    match bcd(store, &["/enum", "{bootmgr}"]) {
-        Ok(o) => println!("{} dong", o.lines().count()),
-        Err(e) => {
-            eprintln!("KHONG DOC DUOC store: {e}");
-            return std::process::ExitCode::from(1);
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < a.len() {
+        match a[i].as_str() {
+            "--windows" => {
+                i += 1;
+                match a.get(i) {
+                    Some(v) => windows = v.clone(),
+                    None => return usage(),
+                }
+            }
+            "--esp" => {
+                i += 1;
+                match a.get(i) {
+                    Some(v) => esp = v.clone(),
+                    None => return usage(),
+                }
+            }
+            "--apply" => apply = true,
+            _ => return usage(),
         }
+        i += 1;
     }
 
-    // (2) Lenh se chay — LUON co `/store`.
-    // KHONG dua `/store` vao day: `bcd()` tu chen `/store <store>` (xem duoi).
-    let cmd = [
-        "/set".to_string(),
-        "{bootmgr}".to_string(),
-        "path".to_string(),
-        EFI_PATH.to_string(),
+    // (1) Lenh se chay — dung dung cach cua san pham.
+    let bcdboot = vec![
+        "bcdboot".to_string(),
+        windows.clone(),
+        "/s".to_string(),
+        esp.clone(),
+        "/f".to_string(),
+        "UEFI".to_string(),
     ];
-    println!("## lenh: bcdedit {cmd:?}");
+    let order = vec![
+        "bcdedit".to_string(),
+        "/set".to_string(),
+        "{fwbootmgr}".to_string(),
+        "displayorder".to_string(),
+        "{bootmgr}".to_string(),
+        "/addfirst".to_string(),
+    ];
+    println!("## lenh san pham se chay");
+    println!("   1) {}", bcdboot.join(" "));
+    println!("   2) {}", order.join(" "));
+    println!("## KHONG dat `{{bootmgr}} path` — do la ghi de boot cua MAY (OD-172)");
+
     if !apply {
-        println!("## dry-run: chua chay (them --apply de ghi vao STORE NAY)");
+        println!("## dry-run: chua chay (them --apply khi dang o WinPE)");
         return std::process::ExitCode::SUCCESS;
     }
 
-    // (3) Ghi.
-    let a: Vec<&str> = cmd.iter().map(String::as_str).collect();
-    if let Err(e) = bcd(store, &a) {
-        eprintln!("ghi that bai: {e}");
+    // (2) Chot: chi chay khi KHONG phai Windows cai dat.
+    if run("bcdedit", &["/enum".to_string(), "{bootmgr}".to_string()]).is_ok() {
+        eprintln!(
+            "## TU CHOI: {{bootmgr}} ton tai => dang o Windows cai dat, khong phai WinPE (OD-172/OD-173)"
+        );
         return std::process::ExitCode::from(1);
     }
 
-    // (4) Doc lai — bang chung thuc su doi.
-    match bcd(store, &["/enum", "{bootmgr}"]) {
-        Ok(o) if o.to_ascii_lowercase().contains("path") => {
-            let line = o
-                .lines()
-                .find(|l| l.to_ascii_lowercase().contains("path"))
-                .unwrap_or("");
-            println!("## PASS — sau khi ghi: {}", line.trim());
-            std::process::ExitCode::SUCCESS
-        }
-        Ok(o) => {
-            eprintln!("KHONG thay dong `path` sau khi ghi:\n{o}");
-            std::process::ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("doc lai that bai: {e}");
-            std::process::ExitCode::from(1)
+    // (3) Chay that.
+    for cmd in [&bcdboot, &order] {
+        if let Err(e) = run(&cmd[0], &cmd[1..]) {
+            eprintln!("## that bai: {e}");
+            return std::process::ExitCode::from(1);
         }
     }
+    println!("## PASS — da tao boot entry (kiem lai bang `bcdedit /enum firmware`)");
+    std::process::ExitCode::SUCCESS
 }
 
-/// Gọi `bcdedit /store <store> ...`.
-///
-/// ⚠️ **Phải đi qua `cmd /c`.** Đo thật 2026-12-01: gọi `CreateProcess` với
-/// `["/store", ...]` thì `bcdedit` báo `Invalid command line switch: /store`
-/// (argv0-relative), còn đi qua `cmd /c` thì chạy. Đây là hành vi của chính
-/// `bcdedit`, không phải lỗi tham số — ghim lại để lần sau khỏi dò.
-fn bcd(store: &str, args: &[&str]) -> Result<String, String> {
-    let mut line = Command::new("cmd");
-    line.arg("/c").arg("bcdedit").arg("/store").arg(store);
-    for a in args {
-        line.arg(a);
-    }
-    let out = line.output().map_err(|e| format!("chay bcdedit: {e}"))?;
+fn usage() -> std::process::ExitCode {
+    eprintln!("dung: bootentry-lab [--windows <dir>] [--esp <mount>] [--apply]");
+    std::process::ExitCode::from(2)
+}
+
+fn run(prog: &str, args: &[String]) -> Result<String, String> {
+    let out = Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("chay {prog}: {e}"))?;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {
-        return Err(format!("bcdedit loi: {}", s.trim()));
+        return Err(format!("{prog} loi: {}", s.trim()));
     }
     Ok(s)
 }

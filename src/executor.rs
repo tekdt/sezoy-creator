@@ -227,29 +227,45 @@ fn exec_action(
                         "DANG CHAY TREN WINDOWS CAI DAT ({bootmgr} ton tai) — TU CHOI sua boot cua may nay (OD-172/OD-173)".to_string(),
                     ));
                 }
-                let Some(store) = boot_entry_store(&script.device_path) else {
+                let Some(mount) = boot_entry_mount(&script.device_path) else {
                     return Err(ExecError::Unsupported(
-                        "khong suy duoc duong dan BCD store tu thiet bi — khong ghi mu".to_string(),
+                        "khong suy duoc diem gan cua media — khong ghi mu".to_string(),
                     ));
                 };
-                // `bcdedit /store <BCD> /set {bootmgr} path <EFI>` — đúng cách
-                // sửa BCD của media đã ghi mà KHÔNG chạm BCD máy đang chạy.
-                // Phai di qua `cmd /c`: do that 2026-12-01, goi thang
-                // `CreateProcess` voi `/store` bi `bcdedit` tu choi
-                // (`Invalid command line switch: /store`), qua `cmd /c` thi chay.
-                let cmd = vec![
+                // CACH CUA SAN PHAM (`WinPE/Modules/_WORKFLOW.au3:687-707`):
+                // `bcdboot` ghi vao NVRAM THAT cua firmware — do la ly do con
+                // phai co `SEZOY_ALLOW_BOOT_ENTRY` (kiem o tren).
+                // `bcdboot <ESP> /f UEFI` tao bootloader + entry firmware, roi
+                // `{fwbootmgr} displayorder {bootmgr} /addfirst` dua len dau.
+                //
+                // KHONG dat `{bootmgr} path` — do la ghi de Windows Boot
+                // Manager cua MAY, dung cai ma OD-172 cam (`OD-173` sua lai).
+                let bcdboot = vec![
+                    "cmd".to_string(),
+                    "/c".to_string(),
+                    "bcdboot".to_string(),
+                    format!("{mount}Windows"),
+                    "/s".to_string(),
+                    mount.clone(),
+                    "/f".to_string(),
+                    "UEFI".to_string(),
+                ];
+                run(&bcdboot).map_err(|s| ExecError::CommandFailed {
+                    command: bcdboot.join(" "),
+                    status: s,
+                })?;
+                let order = vec![
                     "cmd".to_string(),
                     "/c".to_string(),
                     "bcdedit".to_string(),
-                    "/store".to_string(),
-                    store.clone(),
                     "/set".to_string(),
+                    "{fwbootmgr}".to_string(),
+                    "displayorder".to_string(),
                     "{bootmgr}".to_string(),
-                    "path".to_string(),
-                    BOOT_ENTRY_EFI_PATH.to_string(),
+                    "/addfirst".to_string(),
                 ];
-                run(&cmd).map_err(|s| ExecError::CommandFailed {
-                    command: cmd.join(" "),
+                run(&order).map_err(|s| ExecError::CommandFailed {
+                    command: order.join(" "),
                     status: s,
                 })
             }
@@ -279,23 +295,26 @@ fn exec_action(
 /// `/`) — nối chuỗi thủ công với `\` và ghim bằng test.
 pub const BOOT_ENTRY_EFI_PATH: &str = r"\EFI\BOOT\BOOTX64.EFI";
 
-/// Suy đường dẫn BCD store **của media đã ghi** từ điểm gắn (`OD-173`).
+/// Điểm gắn (kèm dấu phân cách cuối) của **ESP trên media đã ghi** — đích của
+/// `bcdboot /s` (`OD-173`).
 ///
-/// `C:\`  → `C:\EFI\Microsoft\Boot\BCD`
-/// `/boot/efi` → `/boot/efi/EFI/Microsoft/Boot/BCD`
+/// `C:\` → `C:\` , `/boot/efi` → `/boot/efi/`
 ///
-/// Trả `None` khi không suy được (đường dẫn lạ) — caller phải **từ chối**,
-/// không được đoán bừa.
+/// Trả `None` cho đường dẫn thiết bị thô (`\\.\PhysicalDriveN`, `/dev/sdX`) —
+/// thiết bị thô không có điểm gắn. Caller phải **từ chối**, không đoán bừa.
 #[cfg(not(target_os = "linux"))]
-pub fn boot_entry_store(device_path: &str) -> Option<String> {
-    // Thiet bi phai tro toi MOT volume da gan (Sidecar). Khong nhan `\.\PhysicalDriveN`.
+pub fn boot_entry_mount(device_path: &str) -> Option<String> {
+    // Thiet bi phai tro toi MOT volume da gan (Sidecar). Khong nhan dia tho.
     let mount = device_path.trim();
-    if mount.is_empty() || mount.starts_with(r"\.\") || mount.starts_with("/dev/") {
+    if mount.is_empty() || mount.starts_with(r"\\") || mount.starts_with("/dev/") {
         return None;
     }
     let sep = std::path::MAIN_SEPARATOR;
     let base = mount.trim_end_matches(|c| c == '\\' || c == '/');
-    Some(format!("{base}{sep}EFI{sep}Microsoft{sep}Boot{sep}BCD"))
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!("{base}{sep}"))
 }
 
 /// Chạy một lệnh Windows và **đọc stdout**, trả `(thanh_cong, stdout)`.
@@ -527,15 +546,16 @@ mod tests {
     /// đường dẫn thiết bị thô (thiết bị thô không có store để sửa).
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn boot_entry_store_is_derived_from_a_mount_only() {
-        let s = boot_entry_store("C:\\").expect("C: phai suy duoc");
-        assert!(s.ends_with(r"EFI\Microsoft\Boot\BCD"), "{s}");
+    fn boot_entry_mount_is_derived_from_a_mount_only() {
+        // `bcdboot /s` can DIEM GAN co dau phan cach cuoi.
+        assert_eq!(boot_entry_mount("C:\\").as_deref(), Some("C:\\"));
+        assert_eq!(boot_entry_mount("E:").as_deref(), Some("E:\\"));
         assert!(
-            boot_entry_store(r"\.\PhysicalDrive0").is_none(),
-            "thiet bi tho khong co store"
+            boot_entry_mount(r"\\.\PhysicalDrive0").is_none(),
+            "thiet bi tho khong co diem gan"
         );
-        assert!(boot_entry_store("/dev/sda1").is_none());
-        assert!(boot_entry_store("").is_none());
+        assert!(boot_entry_mount("/dev/sda1").is_none());
+        assert!(boot_entry_mount("").is_none());
     }
 
     /// `OD-173`: mặc định PHẢI từ chối — không có biến môi trường thì không ghi.
