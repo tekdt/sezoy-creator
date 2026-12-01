@@ -1438,10 +1438,10 @@ mod tests {
         let h = String::from_utf8_lossy(&r.body);
         assert!(h.contains("/app.css"), "thieu app.css");
         assert!(h.contains("/app.js"), "thieu app.js");
-        assert!(h.contains("id=\"menu\""), "thieu nut hamburger");
-        for p in ["p-device", "p-media", "p-job", "p-account"] {
-            assert!(h.contains(p), "thieu panel {p}");
+        for p in ["id=\"s1\"", "id=\"s2\"", "id=\"s3\"", "id=\"s4\""] {
+            assert!(h.contains(p), "thieu buoc {p}");
         }
+        assert!(h.contains("class=\"steps\""), "thieu thanh cac buoc");
         // JS: CSRF + full flow.
         let js = app_js();
         assert!(js.contains("X-SEZOY-Request"), "js thieu CSRF header");
@@ -1490,8 +1490,8 @@ mod tests {
         // `OD-014`: so luot con lai + thanh tien trinh (hooks o HTML, logic o JS).
         assert!(h.contains("id=\"qtext\""), "thieu so luot con lai");
         assert!(h.contains("id=\"qbar\""), "thieu thanh tien trinh");
-        assert!(js.contains("qbar.max = v.quota.limit") || js.contains("qbar.max=v.quota.limit"));
-        assert!(js.contains("qbar.value = v.quota.used") || js.contains("qbar.value=v.quota.used"));
+        assert!(js.contains("$('qbar').max"), "thieu dat qbar.max");
+        assert!(js.contains("$('qbar').value"), "thieu dat qbar.value");
     }
 
     #[test]
@@ -1710,9 +1710,9 @@ mod tests {
     fn index_html_has_device_selector_and_confirm() {
         let h = index_html();
         let js = app_js();
-        assert!(h.contains("id=\"target\"") || h.contains("id=\"devlist\""), "thieu danh sach thiet bi");
+        assert!(h.contains("id=\"devlist\""), "thieu danh sach thiet bi");
         assert!(js.contains("/api/devices"), "thieu loi goi /api/devices");
-        assert!(h.contains("id=\"cfm\""), "thieu nut xac nhan");
+        assert!(h.contains("id=\"cf1\"") && h.contains("id=\"cf2\""), "thieu xac nhan 2 buoc");
     }
 
     #[test]
@@ -1785,14 +1785,35 @@ mod tests {
     }
 
     #[test]
+    fn wizard_auto_advances_when_a_step_becomes_valid() {
+        // Owner: "bước nào xong sẽ sáng bước tiếp theo". Buoc vua hop le phai
+        // tu sang buoc ke tiep, nhung KHONG duoc day lai khi nguoi dung Back ve
+        // mot buoc da xong tu truoc (nen phai co bang `prevDone` theo doi canh).
+        let js = app_js();
+        assert!(js.contains("const prevDone"), "thieu bang canh trang thai");
+        assert!(js.contains("prevDone[n]"), "khong cap nhat canh trang thai");
+        assert!(
+            js.contains("if (d && !prevDone[n] && n === S.step)"),
+            "thieu dieu kien chi nhay khi buoc VUA hop le"
+        );
+        assert!(js.contains("goStep(adv)"), "khong chuyen buoc");
+        // index_html phai con du 4 pane s1..s4 (dich cua viec tu chuyen buoc).
+        let h = index_html();
+        assert!(
+            (1..=4).all(|n| h.contains(&format!("id=\"s{n}\""))),
+            "thieu pane s1..s4"
+        );
+    }
+
+    #[test]
     fn index_html_has_media_card() {
         let h = index_html();
         let js = app_js();
         assert!(h.contains("id=\"mtarget\""), "thieu select dich media");
         assert!(h.contains("id=\"mcheck\""), "thieu nut kiem asset");
         assert!(
-            h.contains("data-i18n=\"media_title\""),
-            "thieu tieu de media"
+            h.contains("data-i18n=\"step_media\""),
+            "thieu ten buoc media"
         );
         assert!(js.contains("/api/media/targets"), "thieu loi goi targets");
         assert!(
@@ -2042,6 +2063,9 @@ mod tests {
             !js.contains("setInterval(pollJob"),
             "van con polling setInterval cu"
         );
-        assert!(h.contains("data-i18n=\"job_title\""), "thieu tieu de job");
+        assert!(
+            h.contains("data-i18n=\"step_build\""),
+            "thieu ten buoc build"
+        );
     }
 }

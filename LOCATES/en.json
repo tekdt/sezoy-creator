@@ -56,6 +56,24 @@
     "job_state_cancelled": "cancelled",
     "job_state_error": "error",
     "account_title": "Account",
-    "btn_job_build": "Build"
+    "btn_job_build": "Build",
+    "step_device": "Select drive",
+    "step_media": "Boot media",
+    "step_confirmed": "Confirm",
+    "step_build": "Build",
+    "btn_next": "Next",
+    "btn_back": "Back",
+    "table_title": "Partition table",
+    "fs_title": "DATA filesystem",
+    "label_title": "Data label",
+    "media_hint": "Choose the boot target set to match the machine (Legacy = MBR, UEFI = GPT).",
+    "devices_count": "{n} disk(s) found",
+    "summary_drive": "Drive",
+    "summary_table": "Table",
+    "summary_fs": "Filesystem",
+    "summary_label": "Label",
+    "summary_target": "Media target",
+    "done_ok": "Valid",
+    "step_of": "Step {n} of {total}"
   }
 }

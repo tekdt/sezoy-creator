@@ -56,6 +56,24 @@
     "job_state_cancelled": "已取消",
     "job_state_error": "错误",
     "account_title": "账户",
-    "btn_job_build": "构建"
+    "btn_job_build": "构建",
+    "step_device": "选择驱动器",
+    "step_media": "启动介质",
+    "step_confirmed": "确认",
+    "step_build": "创建",
+    "btn_next": "下一步",
+    "btn_back": "上一步",
+    "table_title": "分区表",
+    "fs_title": "数据格式",
+    "label_title": "数据标签",
+    "media_hint": "选择与目标机器匹配的启动集（Legacy = MBR，UEFI = GPT）。",
+    "devices_count": "找到 {n} 个磁盘",
+    "summary_drive": "驱动器",
+    "summary_table": "分区表",
+    "summary_fs": "文件系统",
+    "summary_label": "标签",
+    "summary_target": "介质目标",
+    "done_ok": "有效",
+    "step_of": "第 {n}/{total} 步"
   }
 }

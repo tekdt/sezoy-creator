@@ -56,6 +56,24 @@
     "job_state_cancelled": "đã huỷ",
     "job_state_error": "lỗi",
     "account_title": "Tài khoản",
-    "btn_job_build": "Dựng"
+    "btn_job_build": "Dựng",
+    "step_device": "Chọn ổ đĩa",
+    "step_media": "Cấu trúc ổ đĩa",
+    "step_confirmed": "Xác nhận",
+    "step_build": "Tạo",
+    "btn_next": "Tiếp",
+    "btn_back": "Quay lại",
+    "table_title": "Bảng phân vùng",
+    "fs_title": "Định dạng DATA",
+    "label_title": "Nhãn dữ liệu",
+    "media_hint": "Chọn bộ boot đích khớp máy (Legacy = MBR, UEFI = GPT).",
+    "devices_count": "Tìm thấy {n} ổ đĩa",
+    "summary_drive": "Ổ đĩa",
+    "summary_table": "Bảng",
+    "summary_fs": "Định dạng",
+    "summary_label": "Nhãn",
+    "summary_target": "Đích media",
+    "done_ok": "Hợp lệ",
+    "step_of": "Bước {n}/{total}"
   }
 }
