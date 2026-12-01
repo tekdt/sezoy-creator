@@ -12,6 +12,26 @@ ra đủ 9 sản phẩm cho **3 kiến trúc** (`amd64`, `i386`, `arm64`) × **3
 Tất cả nằm trong `dist/` và tái lập được (reproducible: `mtime` cố định, không
 nhúng đường dẫn/ngày build).
 
+## 0. Chạy thử từ mã nguồn — `run.sh` / `run.bat` (TRƯỚC khi build)
+
+Build 9 sản phẩm cần toolchain cross và mất vài phút. Để bắt lỗi trước, chạy
+thẳng từ mã nguồn — chỉ cần `cargo`:
+
+```sh
+bash run.sh                # sezoy-creator help
+bash run.sh test           # cargo test (toàn bộ, bắt hồi quy)
+bash run.sh check          # fmt --check + clippy -D warnings + test
+bash run.sh examples       # liệt kê example
+bash run.sh ex <ten> [...] # chạy một example
+bash run.sh --debug ...    # profile debug (build nhanh hơn)
+```
+
+Windows: `run.bat` cùng cú pháp. Ví dụ test đường ghi **không cần USB thật**:
+
+```sh
+bash run.sh ex mediapipe-test /tmp/x.img 128 --gpt --fs exfat
+```
+
 ## 1. Windows — `build.bat`
 
 ```bat
