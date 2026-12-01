@@ -7,6 +7,7 @@ REM  va can toolchain cross). Script nay chi can `cargo`.
 REM
 REM    run.bat                    -> chay `sezoy-creator help`
 REM    run.bat <lenh> [...]       -> cargo run --release -- <lenh> [...]
+REM    run.bat gui                -> mo GUI (serve) o http://127.0.0.1:8765
 REM    run.bat test               -> cargo test (toan bo)
 REM    run.bat check              -> cargo fmt --check + clippy -D warnings + test
 REM    run.bat examples           -> liet ke example
@@ -31,6 +32,8 @@ if "%CMD%"=="" set "CMD=help"
 REM tach --debug
 if /I "%CMD%"=="--debug" ( set "PROFILE=" & shift & set "CMD=%~1" & if "%CMD%"=="" set "CMD=help" ) else ( shift )
 
+REM --- GUI: dung goto (khong block ngoac) vi gia tri mac dinh chua ':' va '(' ---
+if /I "%CMD%"=="gui" goto do_gui
 if /I "%CMD%"=="test" (
   echo [run] cargo test
   cargo test
@@ -66,5 +69,19 @@ if "%NAME%"=="" ( echo [run:loi] thieu ten example. Xem: run.bat examples & popd
 shift
 echo [run] cargo run %PROFILE% --example %NAME% -- %*
 cargo run %PROFILE% --example %NAME% -- %*
+set "RC=%ERRORLEVEL%"
+popd & exit /b %RC%
+:do_gui
+if "%SEZOY_BASE_URL%"=="" set "SEZOY_BASE_URL=https://saas.tekdt.org"
+if "%SEZOY_LABEL%"=="" set "SEZOY_LABEL=local"
+if "%SEZOY_OUT%"=="" set "SEZOY_OUT=%REPO%\.run-out"
+if "%SEZOY_RES%"=="" set "SEZOY_RES=local-resource"
+if "%SEZOY_BIND%"=="" set "SEZOY_BIND=127.0.0.1:8765"
+if not exist "%SEZOY_OUT%" mkdir "%SEZOY_OUT%"
+echo [run] GUI: http://%SEZOY_BIND%  - Ctrl+C de dung
+echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZOY_RES%
+set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND%"
+if not "%SEZOY_ASSETS%"=="" set "A=%A% --assets-dir %SEZOY_ASSETS%"
+cargo run %PROFILE% -- %A%
 set "RC=%ERRORLEVEL%"
 popd & exit /b %RC%

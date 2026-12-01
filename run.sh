@@ -7,6 +7,7 @@
 #   bash run.sh                 -> chay `sezoy-creator` (in usage)
 #   bash run.sh help            -> nhu tren
 #   bash run.sh <lenh> [...]    -> cargo run --release -- <lenh> [...]
+#   bash run.sh gui             -> mo GUI (serve) o http://127.0.0.1:8765
 #   bash run.sh test            -> cargo test (toan bo, bat hoi quy)
 #   bash run.sh check           -> cargo fmt --check + clippy -D warnings + test
 #   bash run.sh examples        -> liet ke example
@@ -42,6 +43,22 @@ case "$CMD" in
 esac
 
 case "$CMD" in
+  gui)
+    # Mo GUI (serve) voi gia tri mac dinh de xem giao dien. Doi qua bien moi truong:
+    #   SEZOY_BASE_URL, SEZOY_LABEL, SEZOY_OUT, SEZOY_RES, SEZOY_BIND
+    BASE="${SEZOY_BASE_URL:-https://saas.tekdt.org}"
+    LABEL="${SEZOY_LABEL:-local}"
+    OUT="${SEZOY_OUT:-$PWD/.run-out}"
+    RES="${SEZOY_RES:-local-resource}"
+    BIND="${SEZOY_BIND:-127.0.0.1:8765}"
+    mkdir -p "$OUT"
+    log "GUI: http://$BIND  (Ctrl+C de dung)"
+    log "  base=$BASE label=$LABEL out=$OUT res=$RES"
+    [ -n "${SEZOY_ASSETS:-}" ] && log "  assets=$SEZOY_ASSETS"
+    ARGS=(serve --base-url "$BASE" --label "$LABEL" --out-dir "$OUT" --resource-id "$RES" --bind "$BIND")
+    [ -n "${SEZOY_ASSETS:-}" ] && ARGS+=(--assets-dir "$SEZOY_ASSETS")
+    exec cargo run $PROFILE -- "${ARGS[@]}"
+    ;;
   test)
     log "cargo test (toan bo)"
     exec cargo test
