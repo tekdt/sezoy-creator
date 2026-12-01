@@ -687,6 +687,10 @@ fn determine_form_region<D: Read + Write + Seek>(
 }
 
 /// Ghi cây file vào ESP, đếm số file và số byte.
+// GIU LAI lam tai lieu: day la duong `fatfs` CU (FAT32, OEM MSWIN4.1) ma BIOS
+// GRUB tren GPT KHONG doc duoc. Da thay bang `mkmedia::build_fat16` o buoc 5/6.
+// Xoa han sau khi xac nhan khong con duong nao can `fatfix`/`fatfs` cho ESP.
+#[allow(dead_code)]
 fn write_esp_content<D: Read + Write + Seek>(
     d: &mut D,
     offset: u64,
