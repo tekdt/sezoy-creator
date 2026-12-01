@@ -1164,7 +1164,7 @@ fn cmd_ghi_dia(
     // Nhánh Legacy MBR: sinh core.img + boot.img từ bộ GRUB2 nếu có --grub-toolkit.
     let (core_img, boot_img_440) = match (table, a.grub_toolkit.as_deref()) {
         (sezoy_creator::table::TableKind::Mbr, Some(dir)) => {
-            match sezoy_creator::mediabuild::sinh_legacy_mbr(std::path::Path::new(dir)) {
+            match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
                 Some((c, b)) => {
                     println!("legacy     core.img {} B + boot.img 440 B tu {dir}", c.len());
                     (Some(c), Some(b))

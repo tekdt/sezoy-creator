@@ -216,6 +216,20 @@ impl Toolkit {
     ///
     /// Trả **byte** của file kết quả (không ghi ra đĩa — caller quyết định).
     pub fn generate(&self, flavor: GrubFlavor, prefix: &str) -> Result<Vec<u8>, MkError> {
+        self.generate_with_config(flavor, prefix, None)
+    }
+
+    /// Như [`generate`](Self::generate) nhưng nhúng **config khởi động** (`-c`).
+    ///
+    /// Cần cho **GPT + Legacy**: prefix cố định `(hd0,gpt2)/boot/grub` có thể
+    /// không khớp nếu GRUB đánh số khác; nhúng `search` + `set root` +
+    /// `configfile` vào core thì GRUB tự dò đúng phân vùng.
+    pub fn generate_with_config(
+        &self,
+        flavor: GrubFlavor,
+        prefix: &str,
+        config: Option<&str>,
+    ) -> Result<Vec<u8>, MkError> {
         self.ready_for(flavor)?;
         let spec = spec_for(flavor).expect("da kiem o ready_for");
 
@@ -237,6 +251,15 @@ impl Toolkit {
             .arg(spec.target)
             .arg("-o")
             .arg(&out);
+        // Config khởi động nhúng (tùy chọn).
+        let cfg_path = if let Some(c) = config {
+            let p = tmp_dir.join("embed.cfg");
+            std::fs::write(&p, c).map_err(|e| MkError::Io(e.to_string()))?;
+            cmd.arg("-c").arg(&p);
+            Some(p)
+        } else {
+            None
+        };
         for m in spec.modules {
             cmd.arg(m);
         }
@@ -248,6 +271,9 @@ impl Toolkit {
             });
         }
         let bytes = std::fs::read(&out).map_err(|e| MkError::Io(e.to_string()))?;
+        if let Some(p) = cfg_path {
+            let _ = std::fs::remove_file(p);
+        }
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_dir(&tmp_dir);
         if bytes.is_empty() {

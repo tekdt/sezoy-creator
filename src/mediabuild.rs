@@ -143,10 +143,44 @@ pub fn target_da_nang(arch: TargetArch) -> Target {
 ///
 /// Trả `None` khi thiếu bộ công cụ (media vẫn dùng được, chỉ không có Legacy).
 pub fn sinh_legacy_mbr(toolkit_dir: &std::path::Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    sinh_legacy(toolkit_dir, crate::table::TableKind::Mbr)
+}
+
+/// Như [`sinh_legacy_mbr`] nhưng `prefix` theo **bảng phân vùng**:
+/// * MBR: ESP là phân vùng 1 ⇒ `(hd0,1)/boot/grub`;
+/// * GPT: ESP là phân vùng 2 (sau BIOS Boot) ⇒ `(hd0,gpt2)/boot/grub`.
+pub fn sinh_legacy(
+    toolkit_dir: &std::path::Path,
+    table: crate::table::TableKind,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let tk = crate::mkimage::Toolkit::new(toolkit_dir);
-    let core = tk
-        .generate(crate::bootplan::GrubFlavor::I386Pc, "(hd0,1)/boot/grub")
-        .ok()?;
+    let (prefix, core) = match table {
+        // MBR: ESP là phân vùng 1 — prefix cố định đủ tin (đã đo PASS).
+        crate::table::TableKind::Mbr => {
+            let c = tk
+                .generate(crate::bootplan::GrubFlavor::I386Pc, "(hd0,1)/boot/grub")
+                .ok()?;
+            ("(hd0,1)/boot/grub", c)
+        }
+        // GPT: prefix cố định KHÔNG đủ tin (GRUB đánh số GPT khác nhau tuỳ
+        // firmware). Nhúng `search` vào core để tự dò phân vùng chứa grub.cfg.
+        crate::table::TableKind::Gpt => {
+            let cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\n\
+                       if [ -n \"$root\" ]; then\n\
+                           set prefix=($root)/boot/grub\n\
+                           configfile ($root)/boot/grub/grub.cfg\n\
+                       fi\n";
+            let c = tk
+                .generate_with_config(
+                    crate::bootplan::GrubFlavor::I386Pc,
+                    "(hd0,gpt2)/boot/grub",
+                    Some(cfg),
+                )
+                .ok()?;
+            ("(hd0,gpt2)/boot/grub", c)
+        }
+    };
+    let _ = prefix;
     let boot = tk.boot_img_440().ok()?;
     Some((core, boot))
 }

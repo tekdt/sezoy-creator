@@ -57,6 +57,17 @@ fn main() {
         .cloned()
         .unwrap_or("ntfs".into());
     let format = sezoy_creator::datafs::DataFs::tu_string(&fs).expect("fs");
+    // --legacy <toolkit-dir>: sin h core.img/boot.img va nhung (MBR gap / GPT BIOS Boot).
+    let legacy = a.iter().position(|x| x == "--legacy").and_then(|i| a.get(i+1)).cloned();
+    let mut core_blob: Option<Vec<u8>> = None;
+    let mut boot_blob: Option<Vec<u8>> = None;
+    let tbl = if gpt { sezoy_creator::table::TableKind::Gpt } else { sezoy_creator::table::TableKind::Mbr };
+    if let Some(dir) = &legacy {
+        if let Some((c,b)) = sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), tbl) {
+            println!("legacy core={} boot={}", c.len(), b.len());
+            core_blob = Some(c); boot_blob = Some(b);
+        }
+    }
 
     let bytes = mb * 1024 * 1024;
     let f = std::fs::OpenOptions::new()
@@ -73,10 +84,26 @@ fn main() {
         pos: 0,
     };
 
-    let file = vec![(
-        "boot/grub/grub.cfg".to_string(),
-        b"set default=0\n".to_vec(),
-    )];
+    // --cfg <file>: dùng grub.cfg thật (hai nhánh). --add <tên>=<file>: thêm
+    // file vào ESP (vd `boot/ipxe.lkrn=..`, `esp.img=..`).
+    let cfg_bytes = a
+        .iter()
+        .position(|x| x == "--cfg")
+        .and_then(|i| a.get(i + 1))
+        .map(|f| std::fs::read(f).expect("doc cfg"))
+        .unwrap_or_else(|| b"set default=0\n".to_vec());
+    let mut file = vec![("boot/grub/grub.cfg".to_string(), cfg_bytes)];
+    let mut ai = 0;
+    while ai < a.len() {
+        if a[ai] == "--add" {
+            if let Some(spec) = a.get(ai + 1) {
+                if let Some((name, path)) = spec.split_once('=') {
+                    file.push((name.to_string(), std::fs::read(path).expect("doc add")));
+                }
+            }
+        }
+        ai += 1;
+    }
     let y = sezoy_creator::mediapipe::YeuCauMedia {
         device: &out_path,
         total_byte: bytes,
@@ -90,8 +117,8 @@ fn main() {
         file_boot: &file,
         need_ky_tu: false,
         device_bi_de_assign_ky_tu: None,
-        core_img: None,
-        boot_img_440: None,
+        core_img: core_blob.as_deref(),
+        boot_img_440: boot_blob.as_deref(),
     };
     let mut td = sezoy_creator::workflow::KhongTheoDoi;
     match sezoy_creator::mediapipe::create_media(&mut t, &y, &mut td) {

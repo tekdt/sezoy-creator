@@ -792,7 +792,7 @@ impl<B: AuthBackend> HttpView<B> {
         let (legacy_core, legacy_boot) =
             match (table, self.grub_toolkit.as_deref()) {
                 (crate::table::TableKind::Mbr, Some(dir)) => {
-                    match crate::mediabuild::sinh_legacy_mbr(dir) {
+                    match crate::mediabuild::sinh_legacy(dir, table) {
                         Some((c, b)) => (Some(c), Some(b)),
                         None => (None, None),
                     }

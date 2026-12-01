@@ -138,7 +138,18 @@ where
     // ---------- 1. Kiểm thiết bị ----------
     chay.enter(GiaiDoan::KiemTraThietBi)?;
     let esp_n = PHAN_VUNG_BOOT_BYTES / ss;
-    let esp_lba = 2048u64; // 1 MiB — khớp khối xoá flash, khớp `OD-147`
+    // GPT cần phân vùng **BIOS Boot** riêng cho nhánh Legacy (GPT không có
+    // "MBR gap"). Chèn nó trước ESP: BIOS Boot @2048 (1 MiB), ESP @4096.
+    // MBR không cần (dùng gap) ⇒ giữ ESP @2048 như cũ.
+    let co_legacy_gpt = yeu_require.table == TableKind::Gpt
+        && yeu_require.core_img.is_some()
+        && yeu_require.boot_img_440.is_some();
+    let bios_n = (crate::legacy::BIOS_BOOT_BYTES / ss).max(2048); // >= 1 MiB
+    let (bios_lba, esp_lba) = if co_legacy_gpt {
+        (2048u64, 2048 + bios_n)
+    } else {
+        (0u64, 2048u64) // bios_lba=0 nghĩa là không có phân vùng BIOS Boot
+    };
     let data_lba = esp_lba + esp_n;
     // Chừa trọn sector cuối cho header dự phòng GPT.
     let data_n =
@@ -172,6 +183,8 @@ where
         data_lba,
         data_n,
         n_sector,
+        bios_lba,
+        bios_n,
     )?;
     chay.finish_phase()?;
 
@@ -202,9 +215,13 @@ where
     chay.enter(GiaiDoan::NhungGrubBios)?;
     // MBR: `core.img` vào "MBR gap" (LBA 1..2047), `boot.img` 440 B vào LBA 0.
     // GPT: phân vùng BIOS Boot riêng do `write_gpt` tạo — nhúng ở đó (chưa nối).
-    if yeu_require.table == TableKind::Mbr {
-        if let (Some(core), Some(boot440)) = (yeu_require.core_img, yeu_require.boot_img_440) {
-            nhung_grub_bios_mbr(device, core, boot440, ss)?;
+    if let (Some(core), Some(boot440)) = (yeu_require.core_img, yeu_require.boot_img_440) {
+        match yeu_require.table {
+            TableKind::Mbr => nhung_grub_bios_mbr(device, core, boot440, ss)?,
+            TableKind::Gpt if bios_lba != 0 => {
+                nhung_grub_bios_gpt(device, core, boot440, bios_lba, ss)?
+            }
+            _ => {}
         }
     }
     chay.finish_phase()?;
@@ -428,6 +445,54 @@ fn nhung_grub_bios_mbr<D: Read + Write + Seek>(
     Ok(())
 }
 
+/// Nhúng GRUB2 i386-pc vào **phân vùng BIOS Boot** (GPT) cho nhánh Legacy.
+///
+/// Khác MBR: `core.img` nằm trong phân vùng BIOS Boot (`bios_lba`), không phải
+/// "MBR gap". `boot.img` (440 B) vào sector 0 với `kernel_sector = bios_lba`,
+/// blocklist trong `core.img` phải trỏ `bios_lba + 1` (phần core tiếp theo).
+/// Giữ nguyên PMBR (bảng `0xEE`) đã ghi.
+fn nhung_grub_bios_gpt<D: Read + Write + Seek>(
+    d: &mut D,
+    core: &[u8],
+    boot440: &[u8],
+    bios_lba: u64,
+    ss: u64,
+) -> Result<(), WorkflowError> {
+    let g = GiaiDoan::NhungGrubBios;
+    let core_sectors = (core.len() as u64).div_ceil(ss);
+    // Blocklist: `start = bios_lba + 1`, `len = core_sectors` (đoạn còn lại).
+    let mut core_pad = core.to_vec();
+    core_pad.resize((core_sectors * ss) as usize, 0);
+    if core_pad.len() >= 0x1FE {
+        // diskboot blocklist @0x1F4 (start 4B, high 4B) + len 2B @0x1FC.
+        core_pad[0x1F4..0x1F8].copy_from_slice(&((bios_lba + 1) as u32).to_le_bytes());
+        core_pad[0x1F8..0x1FC].copy_from_slice(&0u32.to_le_bytes());
+        let len = core_sectors.saturating_sub(1).min(u16::MAX as u64) as u16;
+        core_pad[0x1FC..0x1FE].copy_from_slice(&len.to_le_bytes());
+    }
+    // Ghi core.img vào đầu phân vùng BIOS Boot.
+    d.seek(SeekFrom::Start(bios_lba * ss))
+        .map_err(|e| error_io(g, e))?;
+    d.write_all(&core_pad).map_err(|e| error_io(g, e))?;
+
+    // Sector 0: boot.img[0..440] + kernel_sector=bios_lba + PMBR + 55AA.
+    let mut mbr = [0u8; 512];
+    d.seek(SeekFrom::Start(0)).map_err(|e| error_io(g, e))?;
+    d.read_exact(&mut mbr).map_err(|e| error_io(g, e))?;
+    let pmbr = &mbr[440..512];
+    let mut s0 = [0u8; 512];
+    s0[..440].copy_from_slice(boot440);
+    s0[0x5C..0x60].copy_from_slice(&((bios_lba & 0xFFFF_FFFF) as u32).to_le_bytes());
+    s0[0x60..0x64].copy_from_slice(&((bios_lba >> 32) as u32).to_le_bytes());
+    s0[0x64] = 0xFF;
+    s0[440..512].copy_from_slice(pmbr);
+    s0[510] = 0x55;
+    s0[511] = 0xAA;
+    d.seek(SeekFrom::Start(0)).map_err(|e| error_io(g, e))?;
+    d.write_all(&s0).map_err(|e| error_io(g, e))?;
+    Ok(())
+}
+
 /// Ghi bảng phân vùng (GPT hoặc MBR) với **đúng hai** phân vùng: ESP + DATA.
 ///
 /// ## Vì sao tự ghi thay vì dùng `gptman`
@@ -444,6 +509,8 @@ fn write_table<D: Read + Write + Seek>(
     data_lba: u64,
     data_n: u64,
     n_sector: u64,
+    bios_lba: u64,
+    bios_n: u64,
 ) -> Result<TableKind, WorkflowError> {
     let g = GiaiDoan::GhiBangPhanVung;
     match loai {
@@ -472,7 +539,7 @@ fn write_table<D: Read + Write + Seek>(
             d.write_all(&mbr).map_err(|e| error_io(g, e))?;
         }
         TableKind::Gpt => {
-            write_gpt(d, esp_lba, esp_n, data_lba, data_n, n_sector)?;
+            write_gpt(d, esp_lba, esp_n, data_lba, data_n, n_sector, bios_lba, bios_n)?;
         }
     }
     Ok(loai)
@@ -489,6 +556,8 @@ fn write_gpt<D: Read + Write + Seek>(
     data_lba: u64,
     data_n: u64,
     n_sector: u64,
+    bios_lba: u64,
+    bios_n: u64,
 ) -> Result<(), WorkflowError> {
     use crate::table::gpt;
 
@@ -496,9 +565,24 @@ fn write_gpt<D: Read + Write + Seek>(
 
     // Bảng 128 entry × 128 byte = 32 sector (16 KiB), bắt đầu LBA 2.
     let mut table = vec![0u8; 128 * 128];
+    // Phân vùng BIOS Boot (0xEF02) chỉ khi cần Legacy (bios_lba != 0). UEFI bỏ qua.
+    let esp_slot = if bios_lba != 0 {
+        gpt::build_entry_into(
+            &mut table,
+            0,
+            gpt::BIOS_BOOT_TYPE,
+            [0x11; 16],
+            bios_lba,
+            bios_lba + bios_n - 1,
+            "SEZOY_GRUB",
+        );
+        1
+    } else {
+        0
+    };
     gpt::build_entry_into(
         &mut table,
-        0,
+        esp_slot,
         gpt::ESP_TYPE,
         [0x22; 16],
         esp_lba,
@@ -507,7 +591,7 @@ fn write_gpt<D: Read + Write + Seek>(
     );
     gpt::build_entry_into(
         &mut table,
-        1,
+        esp_slot + 1,
         gpt::BASIC_DATA_TYPE,
         [0x33; 16],
         data_lba,
@@ -754,6 +838,37 @@ mod tests {
             need_ky_tu: false,
             device_bi_de_assign_ky_tu: None,
         }
+    }
+
+    #[test]
+    fn gpt_legacy_embed_adds_bios_boot_partition() {
+        use crate::table::gpt;
+        // core.img giả 4 sector, boot.img 440 B.
+        let core = vec![0xAAu8; 4 * 512];
+        let mut boot = vec![0u8; 440];
+        boot[0] = 0xEB;
+        let file = vec![("boot/grub/grub.cfg".to_string(), b"echo x\n".to_vec())];
+        let mut d = DiaGia::moi(256 * 1024 * 1024);
+        let mut y = yeu_require(&file);
+        y.table = TableKind::Gpt;
+        y.core_img = Some(&core);
+        y.boot_img_440 = Some(&boot);
+        let mut td = crate::workflow::KhongTheoDoi;
+        create_media(&mut d, &y, &mut td).expect("create_media");
+        let img = d.b;
+        // Sector 0: boot.img + kernel_sector = BIOS Boot LBA (2048) + PMBR 0xEE.
+        assert_eq!(img[0], 0xEB);
+        let ks = u32::from_le_bytes([img[0x5C], img[0x5D], img[0x5E], img[0x5F]]);
+        assert_eq!(ks, 2048, "kernel_sector phai tro BIOS Boot @2048");
+        assert_eq!(img[446 + 4], crate::table::mbr_type::PROTECTIVE, "PMBR 0xEE");
+        // Bảng GPT entry 0 = BIOS Boot 0xEF02 @2048; entry 1 = ESP @4096.
+        let t = &img[1024..1024 + 384];
+        assert_eq!(&t[0..16], &gpt::BIOS_BOOT_TYPE, "entry0 = BIOS Boot");
+        assert_eq!(u64::from_le_bytes(t[32..40].try_into().unwrap()), 2048);
+        assert_eq!(&t[128..144], &gpt::ESP_TYPE, "entry1 = ESP");
+        assert_eq!(u64::from_le_bytes(t[128 + 32..128 + 40].try_into().unwrap()), 4096);
+        // core.img bat dau tai phan vung BIOS Boot (LBA 2048 * 512).
+        assert_eq!(img[2048 * 512], 0xAA, "core.img phai o BIOS Boot");
     }
 
     /// Bất biến quan trọng nhất**: media 256 MiB phải có **CẢ HAI** phân vùng.
