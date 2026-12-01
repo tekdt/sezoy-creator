@@ -111,6 +111,9 @@ fn main() {
             partitions: parts,
             shrink_blocked,
             free_in_largest,
+            // Cong cu do nay chi doc bang phan vung; volume da gan duoc liet ke
+            // boi enumerator trong `diskprobe` (`OD-171`).
+            mounted: Vec::new(),
         });
     }
 

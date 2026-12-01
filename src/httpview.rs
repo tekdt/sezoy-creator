@@ -23,6 +23,8 @@
 //! JavaScript; nhưng vẫn chịu kiểm `Host`.
 
 use crate::assess::{self, DeviceSnapshot, Verdict};
+#[cfg(test)]
+use crate::assess::MountedVolume;
 use crate::assetsdir::{self, AssetDir};
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
 use crate::bootplan;
@@ -490,10 +492,13 @@ impl<B: AuthBackend> HttpView<B> {
         if matches!(&a.verdict, Verdict::Impossible(_)) {
             return err_json(409, "not_selectable", &a.headline);
         }
-        // `OD-014`: **từ chối cứng** nếu đích là ổ hệ thống / đĩa cố định — kể
-        // cả khi `assess` cho `NonDestructive` (ghi ké sidecar). Cổng format
-        // không được phép chọn thứ không thể format.
-        if let Some(r) = device::format_precondition(dev.system_disk, dev.removable) {
+        // `OD-171` (owner chot huong A): dia he thong VAN chon duoc, nhung
+        // CHI theo che do `Sidecar` (ghi ke vao volume da gan, khong format).
+        // Chan format nam o `plan_write(WholeDevice)` — khong phai o day.
+        // Chi con chan khi assess khong tim ra volume nao de ghi ke.
+        if dev.system_disk && assess::best_sidecar_volume(dev).is_none() {
+            let r = device::format_precondition(dev.system_disk, dev.removable)
+                .unwrap_or(device::Refusal::NoMountedVolume);
             return err_json(409, r.kind(), &r.to_string());
         }
         self.selected = Some(id);
@@ -670,7 +675,13 @@ impl<B: AuthBackend> HttpView<B> {
         if have < required {
             return err_json(409, "insufficient_confirmations", "chua xac nhan du");
         }
-        if let Some(r) = device::format_precondition(dev.system_disk, dev.removable) {
+        // `OD-171`: dia he thong di duong `Sidecar` — cong chan format KHONG
+        // ap o day nua (no nam trong `plan_write(WholeDevice)`). Chi con
+        // chot: phai co volume de ghi ke.
+        let sidecar = dev.system_disk;
+        if sidecar && assess::best_sidecar_volume(dev).is_none() {
+            let r = device::format_precondition(dev.system_disk, dev.removable)
+                .unwrap_or(device::Refusal::NoMountedVolume);
             return err_json(409, r.kind(), &r.to_string());
         }
 
@@ -785,17 +796,34 @@ impl<B: AuthBackend> HttpView<B> {
             .unwrap_or("SEZOY_DATA")
             .to_string();
         let payload_bytes: u64 = file_boot.iter().map(|(_, d)| d.len() as u64).sum();
+        // `OD-171`: volume da gan la duong du lieu cua `Sidecar`. Truoc day cho
+        // nay bi ep `Vec::new()` nen ghi ke khong bao gio chay duoc.
         let now = device::Device {
             id: dev.id.clone(),
             path: dev.path.clone(),
             size_bytes: dev.size,
             removable: dev.removable,
             system_disk: dev.system_disk,
-            volumes: Vec::new(),
+            volumes: dev
+                .mounted
+                .iter()
+                .map(|v| device::Volume {
+                    mount: v.mount.clone(),
+                    size_bytes: v.free_bytes,
+                })
+                .collect(),
+        };
+        // Che do ghi suy ra tu KET LUAN assess, khong tu y tham so nguoi dung:
+        // `Sidecar` la cach DUY NHAT assess cho phep tren dia he thong.
+        // `Reformat` (dia thuong) => `WholeDevice`, y nhu truoc.
+        let intent = if dev.system_disk {
+            device::Intent::Sidecar
+        } else {
+            device::Intent::WholeDevice
         };
         let plan = match device::plan_write(&device::Request {
             device: now.clone(),
-            intent: device::Intent::WholeDevice,
+            intent,
             // Creator chay Admin/sudo (D4) — nhu `executor.rs`/`examples/`.
             is_admin: true,
             confirmations: have,
@@ -841,6 +869,14 @@ impl<B: AuthBackend> HttpView<B> {
             // `--grub-toolkit`. Thiếu ⇒ chỉ UEFI (không phá gì).
             core_img: legacy_core,
             boot_img_440: legacy_boot,
+            intent,
+            // Volume dich cua `Sidecar` do `assess` chon (rong nhat du cho) — truyen
+            // xuong de tang ghi biet chep vao dau.
+            mount: if intent == device::Intent::Sidecar {
+                assess::best_sidecar_volume(dev).map(|v| v.mount.clone())
+            } else {
+                None
+            },
         };
         match self.flow.bat_dau_ghi_dia(yc) {
             Ok(_) => HttpResponse::json(200, &self.flow.json()),
@@ -878,6 +914,10 @@ fn device_view(d: &DeviceSnapshot) -> Value {
         // tháo rời được). Khác `selectable` (có dùng được ở chế độ nào không).
         "formattable": refusal.is_none(),
         "refusal": refusal.as_ref().map(|r| r.kind()),
+        // `OD-171`: che do ghi ma dia nay se dung — `sidecar` nghia la ghi ke
+        // vao `sidecar_mount` (dia he thong), `whole_device` la format.
+        "write_mode": if d.system_disk { "sidecar" } else { "whole_device" },
+        "sidecar_mount": assess::best_sidecar_volume(d).map(|v| v.mount.clone()),
     })
 }
 
@@ -1559,6 +1599,9 @@ mod tests {
             partitions: parts,
             shrink_blocked: false,
             free_in_largest: if system { 8 * 1024 * 1024 } else { 0 },
+            // Test dung san: khong co volume => `Sidecar` khong chay, dung
+            // hanh vi cu. Test nao can `Sidecar` thi tu gan `mounted`.
+            mounted: Vec::new(),
         }
     }
 
@@ -1659,23 +1702,28 @@ mod tests {
         assert_eq!(body_json(&r)["error"], "wrong_state");
     }
 
-    /// `OD-014`: đĩa hệ thống **đủ chỗ ghi ké** vẫn bị từ chối làm đích format —
-    /// `assess` báo `non_destructive` (sidecar) nhưng cổng format phải chặn.
+    /// `OD-171` (owner chot huong A): dia he thong **co volume da gan du cho**
+    /// duoc CHON, nhung chi theo che do `Sidecar` — `formattable` van `false`.
     #[test]
-    fn select_refuses_system_disk_even_when_sidecar_is_possible() {
+    fn system_disk_with_sidecar_volume_is_selectable_but_not_formattable() {
         let mut sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
-        sys.free_in_largest = 200 * 1024 * 1024; // ≥ 64 MiB ⇒ assess = non_destructive
+        sys.mounted = vec![MountedVolume {
+            mount: r"C:\\".into(),
+            free_bytes: 200 * 1024 * 1024,
+            label: String::new(),
+        }];
         let mut v = view_with(StaticSource(vec![sys]));
         let r = v.handle(&req("GET", "/api/devices", ""));
         let j = body_json(&r);
         assert_eq!(j["devices"][0]["verdict"], "non_destructive");
         assert_eq!(j["devices"][0]["selectable"], true);
+        // Khong format duoc — do la y nghia cua "chi ghi ke".
         assert_eq!(j["devices"][0]["formattable"], false);
         assert_eq!(j["devices"][0]["refusal"], "system_disk");
 
         let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"sda"}"#));
-        assert_eq!(r.status, 409);
-        assert_eq!(body_json(&r)["error"], "system_disk");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(body_json(&r)["selected"]["verdict"], "non_destructive");
     }
 
     #[test]
@@ -2009,11 +2057,9 @@ mod tests {
     }
 
     #[test]
-    fn job_start_ghi_dia_system_disk_is_409() {
-        // Đĩa hệ thống đủ chỗ ghi ké ⇒ `assess` NonDestructive, nhưng
-        // `format_precondition` vẫn từ chối cứng (OD-014) — không spawn.
-        let mut sys = snap("sda", true, TableKind::Mbr, mbr_full());
-        sys.free_in_largest = 128 << 20;
+    fn job_start_ghi_dia_system_disk_without_volume_is_409() {
+        // Khong co volume da gan ⇒ `Sidecar` khong co dich ⇒ tu choi, khong spawn.
+        let sys = snap("sda", true, TableKind::Mbr, mbr_full());
         let mut v = view_with(StaticSource(vec![sys]));
         v.selected = Some("sda".into());
         let r = v.handle(&req(
@@ -2022,8 +2068,30 @@ mod tests {
             r#"{"mode":"ghi-dia","confirmations":0}"#,
         ));
         assert_eq!(r.status, 409);
-        assert_eq!(body_json(&r)["error"], "system_disk");
         assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
+    }
+
+    #[test]
+    fn job_start_ghi_dia_system_disk_with_volume_uses_sidecar() {
+        // `OD-171`: co volume da gan + du cho ⇒ job `Sidecar` duoc spawn, va
+        // ke hoach ghi KHONG tao phan vung nao.
+        let mut sys = snap("sda", true, TableKind::Mbr, mbr_full());
+        sys.mounted = vec![MountedVolume {
+            mount: r"C:\\".into(),
+            free_bytes: 512 * 1024 * 1024,
+            label: String::new(),
+        }];
+        let mut v = view_with(StaticSource(vec![sys]));
+        v.selected = Some("sda".into());
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":0}"#,
+        ));
+        // Thieu target/assets nen co the 400 — nhung KHONG duoc la
+        // `system_disk`: cong chan format khong con ap cho duong `Sidecar`.
+        let b = body_json(&r);
+        assert_ne!(b["error"], "system_disk", "{b}");
     }
 
     #[test]

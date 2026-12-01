@@ -144,6 +144,22 @@ fn exec_action(
                 reason,
             })
         }
+        WriteAction::GhiKe { mount } => {
+            // `Sidecar` — chep cay file media vao volume DA GAN. Khong tao bang
+            // phan vung, khong ghi sector 0 (`OD-171`).
+            rep.steps
+                .push(format!("ghi ke vao volume {mount} (khong format)"));
+            if dry_run {
+                return Ok(());
+            }
+            // `write` cua ngu canh kieu `TaoPhanVungRoiGhi` nhan (device, bytes).
+            // Voi ghi ke, doi tuong la DIEM GAN chu khong phai thiet bi; truyen
+            // `mount` + 0 byte de tang goi phan biet.
+            write(mount, 0).map_err(|reason| ExecError::WriteFailed {
+                device: mount.clone(),
+                reason,
+            })
+        }
         WriteAction::BootEntry { disk_number, .. } => {
             // Kenh ghi boot entry PHU THUOC NEN. Tren USB thi KHONG can entry
             // (firmware tu do `\EFI\BOOT\BOOTX64.EFI` — do o OD-148); chi ghi

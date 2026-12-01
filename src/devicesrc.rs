@@ -83,6 +83,7 @@ mod tests {
             partitions: Vec::new(),
             shrink_blocked: false,
             free_in_largest: 0,
+            mounted: Vec::new(),
         }
     }
 

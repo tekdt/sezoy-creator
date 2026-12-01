@@ -129,7 +129,11 @@ function renderSummary() {
     '<b>' + t('summary_table') + ':</b> ' + S.table.toUpperCase() + ' · ' +
     '<b>' + t('summary_arch') + ':</b> ' + esc(S.arch) + ' · ' +
     '<b>' + t('summary_fs') + ':</b> ' + esc(S.datafs) + ' · ' +
-    '<b>' + t('summary_label') + ':</b> ' + esc(S.label);
+    '<b>' + t('summary_label') + ':</b> ' + esc(S.label) + '<br>' +
+    '<b>' + t('summary_mode') + ':</b> ' +
+    (d.write_mode === 'sidecar'
+      ? t('mode_sidecar').replace('{mount}', esc(d.sidecar_mount || '—'))
+      : t('mode_whole_device'));
 }
 
 // Escape HTML: gia tri den tu API/may khac khong duoc chen thang vao innerHTML.
@@ -149,9 +153,12 @@ function goStep(n) {
 /* ---------- buoc 1: dia ---------- */
 // Nhan trang thai assess theo I18N (`verdict_*`), khong hien `headline` tieng
 // Viet cua tang Rust tren giao dien tieng Anh.
+// `selectable` (dung duoc) KHAC `formattable` (format duoc): dia he thong dung
+// duoc o che do ghi ke (`Sidecar`, OD-171) nhung van khong format duoc.
 function verdictLabel(d) {
-  const v = d.verdict || (d.formattable === false ? 'impossible' : '');
-  if (v === 'impossible' || d.formattable === false) return t('verdict_impossible');
+  if (d.write_mode === 'sidecar') return t('verdict_sidecar');
+  const v = d.verdict || '';
+  if (v === 'impossible') return t('verdict_impossible');
   if (v === 'non_destructive') return t('verdict_safe');
   if (v === 'destructive') return t('verdict_destructive');
   return t('verdict_unknown');
@@ -172,7 +179,9 @@ async function loadDevices() {
   if (s >= 400 || S.devices.length === 0) { $('devsum').textContent = t('devices_empty'); return; }
   $('devsum').textContent = t('devices_count').replace('{n}', S.devices.length);
   S.devices.forEach(d => {
-    const blocked = d.refusal || d.formattable === false;
+    // `OD-171`: chi chan khi assess ket luan Impossible. Dia he thong co
+    // volume de ghi ke la HOP LE (che do `sidecar`).
+    const blocked = d.verdict === 'impossible' || d.selectable === false;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'dev' + (blocked ? ' is-blocked' : '') + (d.id === S.selectedId ? ' is-active' : '');
@@ -187,6 +196,8 @@ async function loadDevices() {
       S.selectedId = d.id;
       S.selected = sv.selected || d;
       S.confirmed = false;
+      const cf2t = $('cf2') && $('cf2').nextElementSibling;
+      if (cf2t) cf2t.textContent = confirm2Label();
       $('devdetail').textContent = deviceMeta(d);
       loadDevices(); renderSteps();
     });
@@ -251,6 +262,13 @@ function wireStep2() {
 }
 
 /* ---------- buoc 3: xac nhan ---------- */
+// Nhan thu 2 phu thuoc CHE DO GHI: format thi hoi "khong phai dia he thong",
+// ghi ke thi cau do vo nghia (dich CHINH LA dia he thong) — doi sang hoi dung
+// dieu quan trong: "toi chap nhan khong format, chi chep file".
+function confirm2Label() {
+  const d = S.selected || {};
+  return d.write_mode === 'sidecar' ? t('confirm2_sidecar') : t('confirm2');
+}
 function wireStep3() {
   const upd = () => {
     // Dia "Destructive" (phai xoa bang phan vung) => bat buoc ca 2 hop. Dung
@@ -259,6 +277,8 @@ function wireStep3() {
     S.confirmed = need === 2 ? ($('cf1').checked && $('cf2').checked) : $('cf1').checked;
     renderSteps();
   };
+  const cf2t = $('cf2').nextElementSibling;
+  if (cf2t) cf2t.textContent = confirm2Label();
   $('cf1').addEventListener('change', upd);
   $('cf2').addEventListener('change', upd);
 }

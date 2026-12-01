@@ -83,6 +83,17 @@ pub enum WriteAction {
     /// không boot entry). Ghi ké lên ổ hệ thống thì **bắt buộc** có entry, nếu
     /// không máy vẫn khởi động vào OS cũ.
     BootEntry { disk_number: u32, path: String },
+    /// **Ghi ké** nội dung media vào một volume **đã gắn** (`OD-171`, owner
+    /// chốt hướng A).
+    ///
+    /// Khác `TaoPhanVungRoiGhi` ở đúng chỗ quan trọng: **không đụng bảng phân
+    /// vùng**, không format, không ghi sector 0. Chỉ tạo cây thư mục dưới điểm
+    /// gắn rồi chép file vào — nên đây là thao tác duy nhất được phép trên đĩa
+    /// hệ thống (`device::Intent::Sidecar`).
+    ///
+    /// `mount` là điểm gắn (`C:\`, `/boot/efi`) do `plan_write` chọn từ volume
+    /// đã đánh giá — tầng này **không** tự chọn volume.
+    GhiKe { mount: String },
 }
 
 /// Lệnh ghi đã dựng xong, chưa chạy.
@@ -194,6 +205,9 @@ pub fn build_script(
 
     let mut pre: Vec<WriteAction> = Vec::new();
     let mut boot_entry: Option<WriteAction> = None;
+    // `Sidecar`: đích là volume ĐÃ GẮN, lấy từ chính `now` (đọc lại tại thời
+    // điểm ghi) chứ không từ `plan` — nếu volume đã biến mất thì dừng.
+    let mut ghi_ke: Option<String> = None;
 
     for s in &plan.steps {
         match s {
@@ -215,25 +229,58 @@ pub fn build_script(
                     disk_number: n,
                     path: String::new(), // caller dien qua `files`
                 });
+                // Ghi ke thi noi dung phai nam trong volume DA GAN — dung volume
+                // `plan_write` da chon (volume trong nhat con du cho).
+                if plan.intent == Intent::Sidecar {
+                    let vol = now
+                        .volumes
+                        .iter()
+                        .filter(|v| !v.mount.trim().is_empty())
+                        .max_by_key(|v| v.size_bytes);
+                    let Some(v) = vol else {
+                        return Err(WriteError::Refused(Refusal::NoMountedVolume));
+                    };
+                    ghi_ke = Some(v.mount.clone());
+                }
             }
         }
     }
 
     // --- 4. Boot entry chay SAU khi noi dung da nam tren dia -------------
     let mut post: Vec<WriteAction> = Vec::new();
+    // `Sidecar`: chep file VAO volume da gan — khong phai tren bang phan vung.
+    // Dat o `pre` de thu tu dung: chep xong moi ghi entry, vi entry tro toi
+    // file vua chep.
+    if let Some(mount) = ghi_ke {
+        pre.push(WriteAction::GhiKe { mount });
+    }
     if let Some(b) = boot_entry {
         post.push(b);
     }
 
     // Bất biến: `Sidecar` KHÔNG được sinh bước tạo phân vùng. Kiểm lại ở đây
     // (không chỉ tin `device`), vì đây là chốt cuối.
-    if plan.intent == Intent::Sidecar && !pre.is_empty() {
+    if plan.intent == Intent::Sidecar
+        && pre
+            .iter()
+            .any(|a| matches!(a, WriteAction::TaoPhanVungRoiGhi { .. }))
+    {
         return Err(WriteError::UnsupportedStep(Step::CreatePartitionFat16 {
             size_bytes: 0,
         }));
     }
+    // `Sidecar` phải có đúng một bước chép vào volume đã gắn — nếu không thì
+    // "ghi ké" chỉ là thêm boot entry trỏ tới file không tồn tại.
+    if plan.intent == Intent::Sidecar && !pre.iter().any(|a| matches!(a, WriteAction::GhiKe { .. }))
+    {
+        return Err(WriteError::Refused(Refusal::NoMountedVolume));
+    }
     // Bất biến ngược lại: `WholeDevice` phải có bước tạo phân vùng.
-    if plan.intent == Intent::WholeDevice && pre.is_empty() {
+    if plan.intent == Intent::WholeDevice
+        && !pre
+            .iter()
+            .any(|a| matches!(a, WriteAction::TaoPhanVungRoiGhi { .. }))
+    {
         return Err(WriteError::UnsupportedStep(Step::CreatePartitionFat16 {
             size_bytes: 0,
         }));
@@ -372,16 +419,42 @@ mod tests {
     // ---------------- Bất biến Sidecar ----------------
 
     #[test]
-    fn sidecar_has_no_pre_actions() {
+    fn sidecar_copies_into_mounted_volume_and_never_creates_a_partition() {
+        // `OD-171`: `Sidecar` PHAI co buoc chep vao volume da gan, va TUYET
+        // DOI khong co buoc tao phan vung (lam vay la xoa du lieu nguoi dung).
         let d = sysdisk();
         let p = plan_for(d.clone(), Intent::Sidecar, 4 * 1024 * 1024);
         let s = build_script(&p, &d, &sample_files()).expect("phai dung duoc");
         assert!(
-            s.pre.is_empty(),
+            s.pre.iter().any(|a| matches!(a, WriteAction::GhiKe { .. })),
+            "Sidecar phai chep vao volume da gan: {:?}",
+            s.pre
+        );
+        assert!(
+            !s.pre
+                .iter()
+                .any(|a| matches!(a, WriteAction::TaoPhanVungRoiGhi { .. })),
             "Sidecar KHONG duoc tao phan vung: {:?}",
             s.pre
         );
         assert!(!s.post.is_empty(), "phai co buoc boot entry");
+    }
+
+    #[test]
+    fn sidecar_without_mounted_volume_is_refused_at_build_time() {
+        // Dia he thong khong co volume nao => `plan_write` tu choi (tang quyet
+        // dinh), va neu vien duoc thi `build_script` cung chan.
+        let mut d = sysdisk();
+        d.volumes.clear();
+        let e = plan_write(&Request {
+            device: d.clone(),
+            intent: Intent::Sidecar,
+            is_admin: true,
+            confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
+            payload_bytes: 4 * 1024 * 1024,
+        })
+        .unwrap_err();
+        assert_eq!(e, Refusal::NoMountedVolume);
     }
 
     /// Sidecar la ghi KE len phan vung co san: phai co boot entry, va KHONG

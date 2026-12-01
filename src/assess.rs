@@ -68,6 +68,23 @@ pub struct DeviceSnapshot {
     pub shrink_blocked: bool,
     /// Dung lượng đã dùng trong phân vùng lớn nhất (để báo "còn trống bao nhiêu").
     pub free_in_largest: u64,
+    /// Volume **đã gắn** (`OD-171`): đích của `Sidecar`. Rỗng ⇒ không ghi ké
+    /// được (`device::Refusal::NoMountedVolume`).
+    #[serde(default)]
+    pub mounted: Vec<MountedVolume>,
+}
+
+/// Volume đã gắn trên một đĩa — đủ để `device::plan_write(Intent::Sidecar)`
+/// quyết định, và để GUI hiện cho người dùng chọn ghi ké vào đâu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedVolume {
+    /// `"C:\\"` hoặc `"/boot/efi"`.
+    pub mount: String,
+    /// Chỗ trống còn lại (byte) — `Sidecar` chỉ cần chừng này.
+    pub free_bytes: u64,
+    /// Nhãn đọc được (rỗng nếu không có).
+    #[serde(default)]
+    pub label: String,
 }
 
 /// Cái Creator có thể làm trên thiết bị này.
@@ -184,6 +201,18 @@ pub fn largest_free_run(dev: &DeviceSnapshot) -> u64 {
     best
 }
 
+/// Volume đã gắn **tốt nhất** để ghi ké: chỗ trống lớn nhất và ≥ ngưỡng tối
+/// thiểu. `None` ⇒ không ghi ké được.
+///
+/// Dùng chung cho `assess` và tầng HTTP, nên hai bên không thể lệch nhau.
+pub fn best_sidecar_volume(dev: &DeviceSnapshot) -> Option<&MountedVolume> {
+    dev.mounted
+        .iter()
+        .filter(|v| !v.mount.trim().is_empty())
+        .max_by_key(|v| v.free_bytes)
+        .filter(|v| v.free_bytes >= BOOT_PARTITION_BYTES)
+}
+
 /// **Hàm đánh giá chính.** Hàm thuần: cùng đầu vào ⇒ cùng kết luận.
 pub fn assess(dev: &DeviceSnapshot) -> Assessment {
     let mut detail = Vec::new();
@@ -192,8 +221,15 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
     // --- 1. Đĩa hệ thống: tuyệt đối không ghi toàn bộ ---
     if dev.system_disk {
         detail.push("Đây là ĐĨA HỆ THỐNG đang chạy.".to_string());
-        // Nhưng `Sidecar` (ghi ké ESP) vẫn hợp lệ nếu có phân vùng đủ chỗ.
-        if dev.free_in_largest >= BOOT_PARTITION_BYTES {
+        // `Sidecar` (ghi ké) là đường DUY NHẤT hợp lệ trên đĩa hệ thống
+        // (`OD-128`). Điều kiện thật là có volume ĐÃ GẮN còn đủ chỗ
+        // (`OD-171`) — không phải `free_in_largest`, vốn chỉ là con số tổng.
+        if let Some(v) = best_sidecar_volume(dev) {
+            detail.push(format!(
+                "Ghi ké vào {} (còn {:.1} MB trống) — KHÔNG format, KHÔNG xoá phân vùng.",
+                v.mount,
+                v.free_bytes as f64 / 1048576.0
+            ));
             options.push(Option_::Sidecar);
             return Assessment {
                 verdict: Verdict::NonDestructive,
@@ -203,8 +239,7 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
             };
         }
         detail.push(format!(
-            "Dung lượng trống trong phân vùng lớn nhất: {:.1} MB (cần ≥ {} MB).",
-            dev.free_in_largest as f64 / 1048576.0,
+            "Không có volume đã gắn nào còn ≥ {} MB trống (cần cho ESP + `.iso`).",
             BOOT_PARTITION_BYTES / 1048576
         ));
         return Assessment {
@@ -362,6 +397,7 @@ mod tests {
             partitions: vec![],
             shrink_blocked: false,
             free_in_largest: 0,
+            mounted: Vec::new(),
         }
     }
 
@@ -464,6 +500,7 @@ mod tests {
             ],
             shrink_blocked: true,
             free_in_largest: 19 * 1024 * 1024 * 1024,
+            mounted: Vec::new(),
         };
         let a = assess(&d);
         assert_eq!(a.verdict, Verdict::Destructive, "{:?}", a.detail);
@@ -554,7 +591,33 @@ mod tests {
     }
 
     #[test]
-    fn system_disk_with_room_offers_sidecar_only() {
+    fn system_disk_with_mounted_volume_offers_sidecar_only() {
+        // `OD-171`: dieu kien that cua `Sidecar` la co VOLUME DA GAN con du
+        // cho — khong phai `free_in_largest` (chi la con so tong).
+        let d = DeviceSnapshot {
+            system_disk: true,
+            table: TableKind::Gpt { entries: 128 },
+            partitions: vec![part(1 << 20, 100 << 20, 0)],
+            mounted: vec![MountedVolume {
+                mount: r"C:\\".into(),
+                free_bytes: 500 * 1024 * 1024,
+                label: "Windows".into(),
+            }],
+            ..blank()
+        };
+        let a = assess(&d);
+        assert_eq!(a.verdict, Verdict::NonDestructive, "{:?}", a.detail);
+        assert_eq!(a.options, vec![Option_::Sidecar]);
+        assert_eq!(
+            best_sidecar_volume(&d).map(|v| v.mount.as_str()),
+            Some(r"C:\\")
+        );
+    }
+
+    #[test]
+    fn system_disk_free_in_largest_alone_is_not_enough() {
+        // Cung con so do nhung KHONG co volume da gan ⇒ khong ghi ke duoc.
+        // Day chinh la loi `OD-170`: GUI doc `free_in_largest` roi tuong la du.
         let d = DeviceSnapshot {
             system_disk: true,
             table: TableKind::Gpt { entries: 128 },
@@ -563,8 +626,12 @@ mod tests {
             ..blank()
         };
         let a = assess(&d);
-        assert_eq!(a.verdict, Verdict::NonDestructive);
-        assert_eq!(a.options, vec![Option_::Sidecar]);
+        assert!(
+            matches!(a.verdict, Verdict::Impossible(_)),
+            "{:?}",
+            a.verdict
+        );
+        assert!(best_sidecar_volume(&d).is_none());
     }
 
     // ---------- hằng số ----------

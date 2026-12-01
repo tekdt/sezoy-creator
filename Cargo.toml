@@ -37,6 +37,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `statvfs(3)` cho chỗ trống volume — đường dữ liệu của chế độ `Sidecar`
+# (`OD-171`). Chỉ dùng ở `diskprobe/linux.rs`; đã có sẵn trong cây qua `ring`.
+libc = "0.2"
+
 [dev-dependencies]
 hex = "0.4"
 

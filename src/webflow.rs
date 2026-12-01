@@ -484,6 +484,8 @@ mod tests {
             )],
             need_ky_tu: false,
             device_bi_de_assign_ky_tu: None,
+            intent: crate::device::Intent::WholeDevice,
+            mount: None,
         };
         let mut f = WebFlow::moi();
         let id = f.bat_dau_ghi_dia(yc).unwrap();

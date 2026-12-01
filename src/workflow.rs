@@ -146,6 +146,9 @@ pub enum WorkflowError {
     BiHuy(GiaiDoan),
     /// Một giai đoạn thất bại.
     GiaiDoanThatBai { phase: GiaiDoan, reason_do: String },
+    /// Lỗi không thuộc một giai đoạn ghi đĩa (ví dụ `Sidecar` thiếu volume
+    /// đích). `OD-171`.
+    Loi(String),
 }
 
 impl core::fmt::Display for WorkflowError {
@@ -155,6 +158,7 @@ impl core::fmt::Display for WorkflowError {
             WorkflowError::GiaiDoanThatBai { phase, reason_do } => {
                 write!(f, "buoc '{}' that bai: {reason_do}", phase.label())
             }
+            WorkflowError::Loi(m) => write!(f, "{m}"),
         }
     }
 }

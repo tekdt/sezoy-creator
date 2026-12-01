@@ -652,7 +652,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
-            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch]".into()),
+            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch]  (--disk tro dia HE THONG => ghi ke/Sidecar, OD-171)".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
             "--fetch" => a.fetch = true,
             "--curl" => a.curl = v(&mut i)?,
@@ -1145,7 +1145,21 @@ fn cmd_ghi_dia(
         eprintln!("[build-media] khong tim thay dia `{disk}`");
         return ExitCode::from(2);
     };
-    if dev.system_disk || !dev.removable {
+    // `OD-171`: dia he thong di duong `Sidecar` (chep vao volume da gan) —
+    // chinh la duong "khong co USB van boot duoc". Chi tu choi khi `assess`
+    // ket luan Impossible (khong co volume nao du cho).
+    let assessment = sezoy_creator::assess::assess(&dev);
+    let sidecar = dev.system_disk;
+    if sidecar
+        && matches!(
+            assessment.verdict,
+            sezoy_creator::assess::Verdict::Impossible(_)
+        )
+    {
+        eprintln!("[build-media] tu choi `{}`: {}", dev.path, assessment.headline);
+        return ExitCode::from(2);
+    }
+    if !sidecar && !dev.removable {
         eprintln!(
             "[build-media] tu choi `{}` (system={} removable={})",
             dev.path, dev.system_disk, dev.removable
@@ -1198,6 +1212,36 @@ fn cmd_ghi_dia(
             return ExitCode::from(1);
         }
     };
+    // `Sidecar`: chep cay file vao volume da gan, KHONG dung bang phan vung.
+    if sidecar {
+        let Some(vol) = sezoy_creator::assess::best_sidecar_volume(&dev) else {
+            eprintln!("[build-media] dia he thong khong co volume du cho de ghi ke");
+            return ExitCode::from(2);
+        };
+        let mount = vol.mount.clone();
+        let mut n = 0usize;
+        for (path, data) in &file_boot {
+            let rel = path.trim_start_matches('/');
+            if rel.is_empty() || rel.split('/').any(|c| c == ".." || c == ".") {
+                eprintln!("[build-media] duong dan khong hop le: {path}");
+                return ExitCode::from(1);
+            }
+            let dst = std::path::Path::new(&mount).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if let Some(dir) = dst.parent() {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    eprintln!("[build-media] tao {}: {e}", dir.display());
+                    return ExitCode::from(1);
+                }
+            }
+            if let Err(e) = std::fs::write(&dst, data) {
+                eprintln!("[build-media] ghi {}: {e}", dst.display());
+                return ExitCode::from(1);
+            }
+            n += 1;
+        }
+        println!("PASS ghi-ke   {mount}  ({n} file, khong format, khong dung phan vung)");
+        return ExitCode::SUCCESS;
+    }
     let mut d = sezoy_creator::devicebuf::ThietBiDem::moi(f, dev.size, sezoy_creator::sector::SectorSize::S512);
     let yc = sezoy_creator::mediapipe::YeuCauMedia {
         device: &dev.path,

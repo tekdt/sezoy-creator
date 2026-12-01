@@ -84,6 +84,11 @@
     "asset_not_pinned": "not pinned",
     "summary_arch": "Architecture",
     "media_ready_unpinned": "ready — {n} distro-signed file(s) used without a pinned hash",
-    "media_no_pin_note": "GRUB2 shim/core have no pinned hash yet"
+    "media_no_pin_note": "GRUB2 shim/core have no pinned hash yet",
+    "verdict_sidecar": "writes alongside (no format)",
+    "summary_mode": "Write mode",
+    "mode_sidecar": "copy into {mount}, no partition touched",
+    "mode_whole_device": "create new partition table (formats)",
+    "confirm2_sidecar": "I accept this writes files only — no partition is formatted"
   }
 }

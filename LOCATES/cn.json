@@ -84,6 +84,11 @@
     "asset_not_pinned": "未固定",
     "summary_arch": "架构",
     "media_ready_unpinned": "就绪 — 使用 {n} 个发行版签名文件（未固定哈希）",
-    "media_no_pin_note": "GRUB2 shim/core 尚未固定哈希"
+    "media_no_pin_note": "GRUB2 shim/core 尚未固定哈希",
+    "verdict_sidecar": "写入现有卷（不格式化）",
+    "summary_mode": "写入方式",
+    "mode_sidecar": "复制到 {mount}，不动分区",
+    "mode_whole_device": "创建新分区表（会格式化）",
+    "confirm2_sidecar": "我确认这只复制文件，不格式化任何分区"
   }
 }

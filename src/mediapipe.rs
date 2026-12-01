@@ -109,6 +109,26 @@ pub struct KetQuaMedia {
     pub report_ky_tu: String,
 }
 
+impl KetQuaMedia {
+    /// Kết quả của đường `Sidecar` (`OD-171`): KHÔNG có bảng phân vùng trên
+    /// thiết bị, chỉ có `so_file` file đã chép vào `mount`.
+    pub fn sidecar(mount: &str, so_file: usize) -> Self {
+        KetQuaMedia {
+            // `Sidecar` KHONG dung bang phan vung; `table` o day chi la gia
+            // tri dien cho, khong duoc doc de quyet dinh gi.
+            table: TableKind::Mbr,
+            esp_offset: 0,
+            esp_bytes: 0,
+            data_offset: 0,
+            data_bytes: 0,
+            so_file,
+            byte_boot: 0,
+            determine_form_data: DataFs::Raw,
+            report_ky_tu: format!("ghi ké vào {mount}"),
+        }
+    }
+}
+
 /// **Tạo media hoàn chỉnh** trên thiết bị: bảng phân vùng + ESP + DATA.
 ///
 /// Đây là **hàm duy nhất** sản xuất được gọi. Mọi bước đều báo tiến độ qua

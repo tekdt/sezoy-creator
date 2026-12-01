@@ -9,14 +9,14 @@
 //! tương đương cho: dung lượng (`size` × 512), tháo rời (`removable`), bảng
 //! phân vùng (`<disk>N/{start,size}`), định danh (`wwid`/`serial`).
 //!
-//! `free_in_largest` để `0` (bảo thủ) — chưa có đường `statvfs` không kéo thêm
-//! dependency; hậu quả chỉ là **chặt hơn**: đĩa hệ thống Linux không được coi là
-//! ghi ké, không bao giờ nới lỏng quyết định.
+//! `free_in_largest` để `0` (bảo thủ) — hậu quả chỉ là **chặt hơn**. Nhưng
+//! `volumes` (`OD-171`) đọc chỗ trống THẬT bằng `statvfs` vì đó là đường dữ
+//! liệu của `Sidecar`; thiếu nó thì ghi ké không bao giờ chạy được trên Linux.
 
 use std::fs;
 use std::io::Read;
 
-use super::{RawDisk, RawPartition, RawTable};
+use super::{RawDisk, RawPartition, RawTable, RawVolume};
 
 /// Tiền tố thiết bị **ảo** không phải đích format.
 const VIRTUAL_PREFIXES: &[&str] = &["loop", "ram", "zram", "dm-", "md", "sr", "nbd", "fd"];
@@ -49,15 +49,74 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             size,
             removable,
             table,
-            partitions,
+            partitions: partitions.clone(),
             free_in_largest: 0,
             table_id,
             serial,
+            // `OD-171`: volume đã gắn — đường dữ liệu cho `Sidecar`.
+            volumes: mounted_volumes(&name, &partitions),
             name,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// Mọi volume **đã gắn** của đĩa `name`, kèm chỗ trống đọc bằng `statvfs`.
+///
+/// `Sidecar` ghi qua **điểm gắn**, nên chỉ volume có mặt trong `/proc/mounts`
+/// mới dùng được — phân vùng chưa gắn bị bỏ (không đoán đường dẫn).
+fn mounted_volumes(disk: &str, parts: &[RawPartition]) -> Vec<RawVolume> {
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(mount)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        // Chỉ nhận thiết bị thuộc đúng đĩa này (`/dev/sda1`, `/dev/nvme0n1p1`).
+        if parent_disk(source).as_deref() != Some(disk) {
+            continue;
+        }
+        let idx = partition_index(disk, source);
+        let offset = idx
+            .and_then(|i| parts.iter().find(|p| p.index == i))
+            .map(|p| p.offset)
+            .unwrap_or(0);
+        let Some(free) = statvfs_free(mount) else {
+            continue;
+        };
+        out.push(RawVolume {
+            mount: mount.to_string(),
+            offset,
+            free_bytes: free,
+            label: String::new(),
+        });
+    }
+    out
+}
+
+/// `(/dev/sda2, sda)` → `Some(1)`; `(/dev/nvme0n1p1, nvme0n1)` → `Some(0)`.
+fn partition_index(disk: &str, source: &str) -> Option<u32> {
+    let rest = source.strip_prefix("/dev/")?.strip_prefix(disk)?;
+    // `sda2` → "2"; `nvme0n1p1` → "p1" (bỏ 'p').
+    let digits = rest.strip_prefix('p').unwrap_or(rest);
+    digits.parse::<u32>().ok().map(|n| n.saturating_sub(1))
+}
+
+/// `f_bavail × f_frsize` qua `statvfs(3)` (libc có sẵn, không thêm dependency).
+fn statvfs_free(mount: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(mount).ok()?;
+    // SAFETY: `statvfs` ghi vào struct của ta; con trỏ hợp lệ và chuỗi NUL-kết.
+    unsafe {
+        let mut st: libc::statvfs = core::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
 }
 
 /// Thiết bị ảo (loop/ram/dm/md/sr/nbd/...) — không phải đích ghi.

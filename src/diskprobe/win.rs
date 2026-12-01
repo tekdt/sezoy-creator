@@ -41,7 +41,7 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use super::{RawDisk, RawPartition, RawTable};
+use super::{RawDisk, RawPartition, RawTable, RawVolume};
 
 /// Trần số hiệu đĩa thử mở (`\\.\PhysicalDriveN`). Windows đánh số liên tục từ 0.
 const MAX_PHYSICAL_DRIVES: u32 = 64;
@@ -107,6 +107,9 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             .unwrap_or(false);
         let serial = desc.as_ref().and_then(|d| d.serial.clone());
         let free = free_in_largest(n, &partitions, &extents);
+        // `OD-171`: ghép volume đã gắn vào phân vùng theo (disk, offset) —
+        // cùng khoá `free_in_largest` dùng, nên hai bên không thể lệch.
+        let volumes = mounted_volumes(n, &partitions, &extents);
 
         out.push(RawDisk {
             name: format!("PhysicalDrive{n}"),
@@ -119,6 +122,7 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             free_in_largest: free,
             table_id,
             serial,
+            volumes,
         });
     }
     Ok(out)
@@ -188,6 +192,35 @@ fn free_in_largest(disk: u32, parts: &[RawPartition], extents: &[Extent]) -> u64
         }
     }
     best
+}
+
+/// Mọi volume **đã gắn** của đĩa `disk`, kèm chỗ trống thật.
+///
+/// Ghép theo `(disk, offset)` với [`RawPartition`] — cùng khoá
+/// `free_in_largest` dùng. Volume không ánh xạ tới phân vùng nào bị **bỏ**
+/// (không đoán), vì `Sidecar` ghi qua điểm gắn nên điểm gắn không tồn tại trên
+/// đĩa là vô nghĩa.
+fn mounted_volumes(disk: u32, parts: &[RawPartition], extents: &[Extent]) -> Vec<RawVolume> {
+    let mut out = Vec::new();
+    for p in parts {
+        let Some(e) = extents
+            .iter()
+            .find(|e| e.disk == disk && e.offset == p.offset)
+        else {
+            continue;
+        };
+        let root = format!("{}\\", e.letter);
+        let Some(free) = free_bytes(&root) else {
+            continue;
+        };
+        out.push(RawVolume {
+            mount: root,
+            offset: p.offset,
+            free_bytes: free,
+            label: String::new(), // nhãn cần `GetVolumeInformationW`; bỏ tới khi cần
+        });
+    }
+    out
 }
 
 /// `GetDiskFreeSpaceExW().TotalNumberOfFreeBytes` — `None` khi ổ chưa sẵn sàng.

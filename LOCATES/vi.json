@@ -84,6 +84,11 @@
     "asset_not_pinned": "chưa ghim",
     "summary_arch": "Kiến trúc",
     "media_ready_unpinned": "sẵn sàng — dùng {n} file do distro ký, chưa ghim hash",
-    "media_no_pin_note": "GRUB2 shim/core chưa có hash ghim"
+    "media_no_pin_note": "GRUB2 shim/core chưa có hash ghim",
+    "verdict_sidecar": "ghi ké — không format",
+    "summary_mode": "Chế độ ghi",
+    "mode_sidecar": "chép vào {mount}, không đụng phân vùng",
+    "mode_whole_device": "tạo bảng phân vùng mới (có format)",
+    "confirm2_sidecar": "Tôi hiểu thao tác này chỉ chép file — không format phân vùng nào"
   }
 }

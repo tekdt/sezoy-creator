@@ -304,6 +304,12 @@ pub struct YeuCauOwned {
     pub core_img: Option<Vec<u8>>,
     /// `boot.img` 440 B cho MBR sector 0.
     pub boot_img_440: Option<Vec<u8>>,
+    /// Che do ghi (`OD-171`): `WholeDevice` = format + tao phan vung;
+    /// `Sidecar` = chep vao volume DA GAN, khong dung bang phan vung.
+    pub intent: crate::device::Intent,
+    /// Volume dich khi `intent == Sidecar` (`C:\`, `/boot/efi`). Bo qua khi
+    /// `WholeDevice`.
+    pub mount: Option<String>,
 }
 
 impl YeuCauOwned {
@@ -338,6 +344,26 @@ where
     D: Read + Write + Seek,
 {
     store.dat_dang_chay();
+    // `OD-171`: `Sidecar` KHONG dung bang phan vung, chi chep cay file vao
+    // volume da gan. Re nhanh o day (khong phai trong `create_media`) de
+    // `create_media` giu nguyen bat bien "luon tao bang phan vung".
+    if yc.intent == crate::device::Intent::Sidecar {
+        let Some(mount) = yc.mount.as_deref() else {
+            let e = WorkflowError::Loi("Sidecar thieu volume dich".to_string());
+            store.dat_loi(&e.to_string());
+            return Err(e);
+        };
+        return match chep_vao_volume(mount, &yc.file_boot, store) {
+            Ok(()) => {
+                store.dat_hoan_tat_cay(yc.file_boot.len());
+                Ok(KetQuaMedia::sidecar(mount, yc.file_boot.len()))
+            }
+            Err(e) => {
+                store.dat_loi(&e);
+                Err(WorkflowError::Loi(e))
+            }
+        };
+    }
     let mut theo_doi = JobTheoDoi::moi(store);
     let kq = mediapipe::create_media(device, &yc.as_borrowed(), &mut theo_doi);
     match &kq {
@@ -346,6 +372,49 @@ where
         Err(e) => store.dat_loi(&e.to_string()),
     }
     kq
+}
+
+/// Chép cây file media vào **volume đã gắn** — đường ghi của `Sidecar`.
+///
+/// Ba bất biến an toàn giữ ở đây thay vì tin tầng gọi:
+/// 1. **Không rỗng** — chép 0 file nghĩa là "ghi ké" không có gì để boot.
+/// 2. **Đường dẫn tuyệt đối, không `..`** — không cho file trốn khỏi volume.
+/// 3. **Không ghi ra ngoài** — ghép bằng `Path::join` rồi kiểm lại tiền tố.
+fn chep_vao_volume(
+    mount: &str,
+    files: &[(String, Vec<u8>)],
+    store: &JobStore,
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Err("khong co file nao de ghi ke".to_string());
+    }
+    let root = std::path::Path::new(mount);
+    if !root.is_dir() {
+        return Err(format!("volume {mount} khong ton tai hoac chua gan"));
+    }
+    let total = files.len();
+    let mut da = 0usize;
+    for (path, data) in files {
+        if store.bi_huy() {
+            return Err("da huy".to_string());
+        }
+        let rel = path.trim_start_matches('/');
+        if rel.is_empty() || rel.split('/').any(|c| c == ".." || c == ".") {
+            return Err(format!("duong dan khong hop le: {path}"));
+        }
+        let dst = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        // Chốt chống trốn: đường dẫn đích phải nằm DƯỚI volume.
+        if !dst.starts_with(root) {
+            return Err(format!("duong dan ra ngoai volume: {path}"));
+        }
+        if let Some(dir) = dst.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("tao {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&dst, data).map_err(|e| format!("ghi {}: {e}", dst.display()))?;
+        da += 1;
+        store.dat_tien_do_cay(da, total);
+    }
+    Ok(())
 }
 
 /// Mở thiết bị và chạy job ghi đĩa trên một luồng nền.
@@ -502,8 +571,10 @@ mod tests {
             )],
             need_ky_tu: false,
             device_bi_de_assign_ky_tu: None,
-        core_img: None,
-        boot_img_440: None,
+            core_img: None,
+            boot_img_440: None,
+            intent: crate::device::Intent::WholeDevice,
+            mount: None,
         }
     }
 
@@ -713,6 +784,75 @@ mod tests {
         assert_eq!(b.label_data, "SEZOY_DATA");
         assert_eq!(b.file_boot.len(), 1);
         assert_eq!(b.device_bi_de_assign_ky_tu, None);
+    }
+
+    /// `OD-171`: `Sidecar` chep THAT vao thu muc (gia lap volume da gan) va
+    /// KHONG dong toi bang phan vung. Truoc day duong nay khong ton tai nen
+    /// dia he thong khong bao gio ghi ke duoc.
+    #[test]
+    fn sidecar_job_copies_files_into_the_mounted_volume() {
+        let base = tmp_dir("sidecar");
+        let mount = base.join("vol");
+        std::fs::create_dir_all(&mount).unwrap();
+
+        let store = JobStore::moi(CheDo::GhiDia);
+        let mut yc = yeu_cau("khong-dung-toi-thiet-bi", 4096);
+        yc.intent = crate::device::Intent::Sidecar;
+        yc.mount = Some(mount.display().to_string());
+        yc.file_boot = vec![
+            ("/EFI/BOOT/BOOTX64.EFI".to_string(), b"efi".to_vec()),
+            ("/boot/grub/grub.cfg".to_string(), b"cfg".to_vec()),
+        ];
+        // `device` khong duoc mo trong nhanh `Sidecar`; `DiaGia` chi de thoa
+        // chu ky ham.
+        let mut gia = DiaGia::moi(4096);
+        chay_ghi_dia(&store, &mut gia, &yc).expect("sidecar phai chay xong");
+
+        assert_eq!(
+            std::fs::read(mount.join("EFI/BOOT/BOOTX64.EFI")).unwrap(),
+            b"efi"
+        );
+        assert_eq!(
+            std::fs::read(mount.join("boot/grub/grub.cfg")).unwrap(),
+            b"cfg"
+        );
+        assert!(store.snapshot().trang_thai.ket_thuc());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sidecar_job_refuses_without_a_mounted_volume() {
+        let store = JobStore::moi(CheDo::GhiDia);
+        let mut yc = yeu_cau("x", 4096);
+        yc.intent = crate::device::Intent::Sidecar;
+        yc.mount = None;
+        let mut gia = DiaGia::moi(4096);
+        let e = chay_ghi_dia(&store, &mut gia, &yc).unwrap_err();
+        assert!(e.to_string().contains("volume"), "{e}");
+        assert!(store.snapshot().trang_thai.ket_thuc());
+    }
+
+    #[test]
+    fn sidecar_job_rejects_paths_escaping_the_volume() {
+        let base = tmp_dir("sidecar-escape");
+        let mount = base.join("vol");
+        std::fs::create_dir_all(&mount).unwrap();
+        let store = JobStore::moi(CheDo::GhiDia);
+        let mut yc = yeu_cau("x", 4096);
+        yc.intent = crate::device::Intent::Sidecar;
+        yc.mount = Some(mount.display().to_string());
+        yc.file_boot = vec![("/../thoat.txt".to_string(), b"x".to_vec())];
+        let mut gia = DiaGia::moi(4096);
+        let e = chay_ghi_dia(&store, &mut gia, &yc).unwrap_err();
+        assert!(
+            e.to_string().contains("khong hop le") || e.to_string().contains("ngoai"),
+            "{e}"
+        );
+        assert!(
+            !base.join("thoat.txt").exists(),
+            "khong duoc ghi ngoai volume"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -35,7 +35,7 @@
 //!   ở tầng ghi). Ưu tiên GUID GPT / chữ ký MBR; nếu đĩa trắng thì dùng serial
 //!   ổ; cuối cùng mới tới tên thiết bị.
 
-use crate::assess::{DeviceSnapshot, ExistingPartition, TableKind};
+use crate::assess::{DeviceSnapshot, ExistingPartition, MountedVolume, TableKind};
 use crate::devicesrc::DeviceSource;
 
 /// Kiểu bảng phân vùng **thô** do enumerator đọc được.
@@ -65,6 +65,24 @@ pub struct RawPartition {
     pub index: u32,
 }
 
+/// Một phân vùng **đã gắn** trên đĩa — đầu vào của chế độ `Sidecar` (`OD-171`).
+///
+/// Không có danh sách này thì `device::plan_write(Intent::Sidecar)` luôn trả
+/// `Refusal::NoMountedVolume`, nên không đường nào ghi ké được (đúng lỗ
+/// hổng `OD-170` đo được: GUI ép `volumes: Vec::new()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawVolume {
+    /// Điểm gắn: `"C:\\"` (Windows) hoặc `"/boot/efi"` (Linux). Rỗng ⇒ bỏ qua.
+    pub mount: String,
+    /// Byte bắt đầu phân vùng chứa volume này — dùng để ghép volume với
+    /// [`RawPartition`] (không tin thứ tự).
+    pub offset: u64,
+    /// Chỗ **trống** còn lại trong volume (byte) — thứ `Sidecar` thật sự cần.
+    pub free_bytes: u64,
+    /// Nhãn/loại volume nếu đọc được (hiển thị cho người dùng chọn đúng).
+    pub label: String,
+}
+
 /// Một đĩa vật lý **thô** — kết quả enumerator HĐH.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDisk {
@@ -89,6 +107,9 @@ pub struct RawDisk {
     pub table_id: Option<String>,
     /// Serial ổ (fallback khi đĩa trắng, chưa có bảng phân vùng).
     pub serial: Option<String>,
+    /// Volume **đã gắn** của đĩa này (`OD-171`). Rỗng hợp lệ (Linux chưa
+    /// gắn gì). `assess` dùng nó để biết ghi ké được vào đâu.
+    pub volumes: Vec<RawVolume>,
 }
 
 /// Định danh **ổn định** của thiết bị, theo thứ tự ưu tiên:
@@ -144,6 +165,18 @@ pub fn snapshot_from_raw(raw: &RawDisk) -> DeviceSnapshot {
         // cho phần *hiển thị*; tầng ghi vẫn kiểm lại trước khi làm.
         shrink_blocked: false,
         free_in_largest: raw.free_in_largest,
+        // `OD-171`: volume đã gắn là đường dữ liệu cho `Sidecar`. Không có nó
+        // thì ghi ké không bao giờ chạy được (`NoMountedVolume`).
+        mounted: raw
+            .volumes
+            .iter()
+            .filter(|v| !v.mount.trim().is_empty())
+            .map(|v| MountedVolume {
+                mount: v.mount.clone(),
+                free_bytes: v.free_bytes,
+                label: v.label.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -207,6 +240,7 @@ mod tests {
             free_in_largest: 0,
             table_id: Some("3547b724-89e6-407e-a537-b02ac9f20a3e".into()),
             serial: Some("IGNORED-WHEN-TABLE-ID".into()),
+            volumes: Vec::new(),
         }
     }
 

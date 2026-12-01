@@ -752,6 +752,7 @@ dependencies = [
  "fatfs",
  "gptman",
  "hex",
+ "libc",
  "rcgen",
  "ring",
  "rsa",
