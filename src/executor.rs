@@ -191,10 +191,67 @@ fn exec_action(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (disk_number, run);
-                Err(ExecError::Unsupported(
-                    "boot entry UEFI tren nen nay chua co duong da do (Windows: bcdedit chua chay dung — OD-104 muc 7)".to_string(),
-                ))
+                // Windows: `bcdedit` sửa **BCD store**, nên bị giới hạn chặt
+                // (`OD-173`). Ba lớp chốt, thiếu một lớp là từ chối:
+                //
+                //  1. Người vận hành phải bật `SEZOY_ALLOW_BOOT_ENTRY=1`.
+                //  2. `{bootmgr}` của máy hiện tại phải KHÔNG tồn tại — tức là
+                //     đang chạy WinPE, không phải Windows cài đặt. Trên Windows
+                //     cài đặt, mọi lệnh sẽ đụng boot của chính máy ⇒ từ chối.
+                //  3. Luôn dùng `/store <BCD>` trỏ vào store của media đã ghi;
+                //     KHÔNG BAO GIỜ gọi `bcdedit` không có `/store`.
+                let _ = disk_number;
+                rep.steps.push(format!(
+                    "boot entry UEFI bang bcdedit /store {BOOT_ENTRY_EFI_PATH} ({})",
+                    script.device_path
+                ));
+                if dry_run {
+                    return Ok(());
+                }
+                if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
+                    return Err(ExecError::Unsupported(
+                        "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (chi dung trong may ao/lab, OD-173)".to_string(),
+                    ));
+                }
+                let (co_bootmgr, _out) = run_capture(&[
+                    "bcdedit".to_string(),
+                    "/enum".to_string(),
+                    "{bootmgr}".to_string(),
+                ])
+                .map_err(|s| ExecError::CommandFailed {
+                    command: "bcdedit /enum {bootmgr}".to_string(),
+                    status: s,
+                })?;
+                if co_bootmgr {
+                    return Err(ExecError::Unsupported(
+                        "DANG CHAY TREN WINDOWS CAI DAT ({bootmgr} ton tai) — TU CHOI sua boot cua may nay (OD-172/OD-173)".to_string(),
+                    ));
+                }
+                let Some(store) = boot_entry_store(&script.device_path) else {
+                    return Err(ExecError::Unsupported(
+                        "khong suy duoc duong dan BCD store tu thiet bi — khong ghi mu".to_string(),
+                    ));
+                };
+                // `bcdedit /store <BCD> /set {bootmgr} path <EFI>` — đúng cách
+                // sửa BCD của media đã ghi mà KHÔNG chạm BCD máy đang chạy.
+                // Phai di qua `cmd /c`: do that 2026-12-01, goi thang
+                // `CreateProcess` voi `/store` bi `bcdedit` tu choi
+                // (`Invalid command line switch: /store`), qua `cmd /c` thi chay.
+                let cmd = vec![
+                    "cmd".to_string(),
+                    "/c".to_string(),
+                    "bcdedit".to_string(),
+                    "/store".to_string(),
+                    store.clone(),
+                    "/set".to_string(),
+                    "{bootmgr}".to_string(),
+                    "path".to_string(),
+                    BOOT_ENTRY_EFI_PATH.to_string(),
+                ];
+                run(&cmd).map_err(|s| ExecError::CommandFailed {
+                    command: cmd.join(" "),
+                    status: s,
+                })
             }
         }
     }
@@ -221,6 +278,43 @@ fn exec_action(
 /// dẫn file**. Không dùng `PathBuf::join` (trên Windows sẽ ra `\`, trên Linux ra
 /// `/`) — nối chuỗi thủ công với `\` và ghim bằng test.
 pub const BOOT_ENTRY_EFI_PATH: &str = r"\EFI\BOOT\BOOTX64.EFI";
+
+/// Suy đường dẫn BCD store **của media đã ghi** từ điểm gắn (`OD-173`).
+///
+/// `C:\`  → `C:\EFI\Microsoft\Boot\BCD`
+/// `/boot/efi` → `/boot/efi/EFI/Microsoft/Boot/BCD`
+///
+/// Trả `None` khi không suy được (đường dẫn lạ) — caller phải **từ chối**,
+/// không được đoán bừa.
+#[cfg(not(target_os = "linux"))]
+pub fn boot_entry_store(device_path: &str) -> Option<String> {
+    // Thiet bi phai tro toi MOT volume da gan (Sidecar). Khong nhan `\.\PhysicalDriveN`.
+    let mount = device_path.trim();
+    if mount.is_empty() || mount.starts_with(r"\.\") || mount.starts_with("/dev/") {
+        return None;
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    let base = mount.trim_end_matches(|c| c == '\\' || c == '/');
+    Some(format!("{base}{sep}EFI{sep}Microsoft{sep}Boot{sep}BCD"))
+}
+
+/// Chạy một lệnh Windows và **đọc stdout**, trả `(thanh_cong, stdout)`.
+///
+/// Dùng cho phép **dò trạng thái** trước khi ghi (ví dụ `bcdedit /enum
+/// {bootmgr}` để biết đang ở Windows cài đặt hay WinPE). Không dùng cho lệnh
+/// ghi — lệnh ghi đi qua `run` của nền tảng để tầng trên kiểm soát được.
+#[cfg(not(target_os = "linux"))]
+fn run_capture(cmd: &[String]) -> Result<(bool, String), String> {
+    let (prog, args) = cmd.split_first().ok_or("lenh rong")?;
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("chay {prog}: {e}"))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
 
 #[cfg(test)]
 mod tests {
@@ -429,6 +523,51 @@ mod tests {
     /// đó không "sửa" nó thành `std::path::MAIN_SEPARATOR` (trên Linux sẽ ra
     /// `/`) — làm vậy thì firmware không tìm thấy file.
     #[test]
+    /// `OD-173`: đường BCD store phải suy từ điểm gắn và KHÔNG bao giờ nhận
+    /// đường dẫn thiết bị thô (thiết bị thô không có store để sửa).
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_store_is_derived_from_a_mount_only() {
+        let s = boot_entry_store("C:\\").expect("C: phai suy duoc");
+        assert!(s.ends_with(r"EFI\Microsoft\Boot\BCD"), "{s}");
+        assert!(
+            boot_entry_store(r"\.\PhysicalDrive0").is_none(),
+            "thiet bi tho khong co store"
+        );
+        assert!(boot_entry_store("/dev/sda1").is_none());
+        assert!(boot_entry_store("").is_none());
+    }
+
+    /// `OD-173`: mặc định PHẢI từ chối — không có biến môi trường thì không ghi.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_is_refused_without_the_explicit_env() {
+        std::env::remove_var("SEZOY_ALLOW_BOOT_ENTRY");
+        let spy = Spy::default();
+        let mut d = sysdisk();
+        d.system_disk = false; // gia lap: media tren mot volume
+        d.path = "E:\\".into();
+        let p = plan_write(&Request {
+            device: d.clone(),
+            intent: Intent::Sidecar,
+            allow_system_disk_sidecar: true,
+            is_admin: true,
+            confirmations: 0,
+            payload_bytes: 4 * 1024 * 1024,
+        })
+        .expect("phai cho qua");
+        let s = crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc");
+        let probe = move || Some(d.clone());
+        let e = execute(&s, &probe, &run_spy(&spy), &write_spy(&spy), false).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("SEZOY_ALLOW_BOOT_ENTRY"), "{msg}");
+        assert!(
+            spy.cmds.borrow().is_empty(),
+            "chua duoc chay lenh: {:?}",
+            spy.cmds.borrow()
+        );
+    }
+
     fn boot_entry_efi_path_always_uses_backslash_on_every_platform() {
         assert_eq!(BOOT_ENTRY_EFI_PATH, r"\EFI\BOOT\BOOTX64.EFI");
         assert!(
