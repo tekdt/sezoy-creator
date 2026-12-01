@@ -1026,19 +1026,28 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         _ => unreachable!("parse_media_args da bat cap --base-url/--client-config"),
     };
 
-    // 5. Lap noi dung (ham thuan) + kiem ngan sach ESP.
-    let mut spec = MediaSpec::new(target, isos);
-    spec.extra = extra;
-    if let Some(eng) = &auth {
-        spec = spec.with_saas_auth(eng);
-    }
-    let layout = match media::layout(&spec, adir.reader()) {
+    // 5. Lap noi dung (ham thuan) — DUNG CHUNG voi GUI qua `mediabuild::lap`
+    //    (grub.cfg hai nhanh luc chay + autoexec + cay module). `media::layout`
+    //    cu chi dung MOT nhanh.
+    let auth_for_media = auth.as_ref().and_then(|e| e.saas_auth());
+    let yc = sezoy_creator::mediabuild::YeuCauNoiDung {
+        target,
+        assets: &adir,
+        isos,
+        extra,
+        auth: auth_for_media,
+        lkrn_path: "/boot/ipxe.lkrn".to_string(),
+        esp_img_path: None,
+    };
+    let layout = match sezoy_creator::mediabuild::lap_as_layout(&yc) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("[build-media] {e}");
             return ExitCode::from(1);
         }
     };
+    let mut spec = MediaSpec::new(target, Vec::new());
+    spec.extra = Vec::new();
     for w in media::sanity_check(&layout.plan, &layout.names()) {
         eprintln!("[build-media] CANH BAO: {w}");
     }

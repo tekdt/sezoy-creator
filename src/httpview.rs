@@ -714,11 +714,22 @@ impl<B: AuthBackend> HttpView<B> {
         let adir = AssetDir::new(&dir);
         // Auth (nếu GUI đã có child token) → autoexec.ipxe tự xác thực.
         let auth = self.engine().saas_auth();
+        // Cây module GRUB cần cho cả Legacy (i386-pc) lẫn UEFI (x86_64-efi) —
+        // thiếu thì BIOS GRUB không nạp tiếp được (đo 2026-12-01: ESP phải có
+        // boot/grub/i386-pc/*.img). Đọc từ toolkit nếu có.
+        let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
+        if let Some(dir) = self.grub_toolkit.as_deref() {
+            for sub in ["i386-pc", "x86_64-efi"] {
+                if let Ok(files) = crate::assetsdir::read_grub_modules(sub, &dir.join(sub)) {
+                    extra.extend(files);
+                }
+            }
+        }
         let yc = crate::mediabuild::YeuCauNoiDung {
             target: crate::mediabuild::target_da_nang(target.arch),
             assets: &adir,
             isos: list,
-            extra: Vec::new(),
+            extra,
             auth,
             // `ipxe.lkrn` phải có trên ESP cho nhánh BIOS. `serve` nhận nó qua
             // `--iso`/asset dir; nếu thiếu, nhánh BIOS sẽ báo lỗi lúc chạy.

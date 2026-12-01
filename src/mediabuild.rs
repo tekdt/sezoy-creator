@@ -179,3 +179,15 @@ pub fn sinh_legacy(
     let boot = tk.boot_img_440().ok()?;
     Some((core, boot))
 }
+/// Như [`lap`] nhưng trả [`crate::media::MediaLayout`] — để CLI (`build-media`)
+/// dùng lại được `sanity_check`/`pack` mà không đổi nhiều chỗ.
+pub fn lap_as_layout(yc: &YeuCauNoiDung<'_>) -> Result<crate::media::MediaLayout, String> {
+    let plan = crate::bootplan::plan(&yc.target).map_err(|e| format!("bootplan: {e}"))?;
+    let nd = lap(yc)?;
+    let files = nd
+        .files
+        .into_iter()
+        .map(|(p, d)| crate::mkmedia::MediaFile::new(p, d))
+        .collect();
+    Ok(crate::media::MediaLayout { files, plan })
+}

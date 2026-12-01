@@ -188,26 +188,35 @@ where
     )?;
     chay.finish_phase()?;
 
-    // ---------- 5. Định dạng ESP (luôn FAT) ----------
+    // ---------- 5+6. ESP: dựng FAT16 bằng `mkmedia`, ghi MỘT lần ----------
+    //
+    // ⚠️ SỬA 2026-12-01: ESP giờ do `mkmedia::build_fat16` dựng (boot sector
+    // `SEZOY`, spc 4), KHÔNG qua `fatfs` (OEM `MSWIN4.1`, FAT32). Ánh đã đo
+    // PASS dùng FAT16 của mkmedia; BIOS GRUB trên GPT không đọc được FAT32 của
+    // fatfs (so byte 2 ESP). Đây cũng gộp `.`/`..` đúng đặc tả sẵn (mkmedia đã
+    // kiểm byte-exact), bỏ được bước fatfix.
     chay.enter(GiaiDoan::DinhDangESP)?;
-    determine_form_region(
-        device,
-        esp_lba * ss,
-        PHAN_VUNG_BOOT_BYTES,
-        DataFs::Fat32,
-        "SEZOY_BOOT",
-    )?;
+    let mf: Vec<crate::mkmedia::MediaFile> = yeu_require
+        .file_boot
+        .iter()
+        .map(|(p, b)| crate::mkmedia::MediaFile::new(p.clone(), b.clone()))
+        .collect();
+    let fat_img = crate::mkmedia::build_fat16(PHAN_VUNG_BOOT_BYTES, &mf).map_err(|e| {
+        WorkflowError::GiaiDoanThatBai {
+            phase: GiaiDoan::DinhDangESP,
+            reason_do: format!("dung FAT16 ESP: {e}"),
+        }
+    })?;
+    let (so_file, byte_boot) = (yeu_require.file_boot.len(), fat_img.len() as u64);
     chay.finish_phase()?;
-
-    // ---------- 6. Nội dung boot ----------
     chay.enter(GiaiDoan::GhiNoiDungBoot)?;
-    let (so_file, byte_boot) = write_esp_content(
-        device,
-        esp_lba * ss,
-        PHAN_VUNG_BOOT_BYTES,
-        yeu_require.file_boot,
-    )?;
+    {
+        device.seek(SeekFrom::Start(esp_lba * ss)).map_err(|e| error_io(GiaiDoan::GhiNoiDungBoot, e))?;
+        device.write_all(&fat_img).map_err(|e| error_io(GiaiDoan::GhiNoiDungBoot, e))?;
+    }
     chay.finish_phase()?;
+    // (không còn bước 6 riêng — đã ghi ở trên)
+
 
     // ---------- 7. GRUB BIOS ----------
     // Media ở đây dùng bảng do ta tự ghi; phần nhúng GRUB BIOS nằm ở
@@ -649,7 +658,7 @@ fn write_gpt<D: Read + Write + Seek>(
     pmbr[446 + 1] = 0x00; // start head
     pmbr[446 + 2] = 0x02; // start sector
     pmbr[446 + 3] = 0x00; // start cyl
-    pmbr[446 + 5] = 0xFE; // end head
+    pmbr[446 + 5] = 0xFF; // end head
     pmbr[446 + 6] = 0xFF; // end sector|cyl_hi
     pmbr[446 + 7] = 0xFF; // end cyl_lo
     d.seek(SeekFrom::Start(0)).map_err(|e| error_io(g, e))?;
@@ -921,7 +930,8 @@ mod tests {
         assert_eq!(kq.esp_bytes, PHAN_VUNG_BOOT_BYTES);
         assert!(kq.data_bytes > 100 * 1024 * 1024, "DATA phai lon");
         assert_eq!(kq.so_file, 1);
-        assert_eq!(kq.byte_boot, 14); // len of the marker payload above
+        // ESP ghi bằng mkmedia FAT16 => byte_boot = cả ảnh FAT (PHAN_VUNG_BOOT_BYTES).
+        assert_eq!(kq.byte_boot, PHAN_VUNG_BOOT_BYTES);
         assert_eq!(kq.determine_form_data, DataFs::Ntfs);
     }
 
@@ -960,12 +970,13 @@ mod tests {
         let mut disk = DiaGia::moi(256 * 1024 * 1024);
         let kq = create_media(&mut disk, &yeu_require(&file), &mut KhongTheoDoi).unwrap();
         let o = kq.esp_offset as usize;
-        // fatfs 0.3.6 writes OEM "MSWIN4.1" (measured), not "MSDOS5.0".
+        // ESP dùng mkmedia::build_fat16 => OEM "SEZOY   " + FAT16 (spc=4).
         assert_eq!(
             &disk.b[o + 3..o + 11],
-            b"MSWIN4.1",
-            "ESP must carry a valid FAT boot sector"
+            b"SEZOY   ",
+            "ESP phai mang boot sector FAT16 cua mkmedia"
         );
+        assert_eq!(&disk.b[o + 54..o + 62], b"FAT16   ", "ESP phai la FAT16");
     }
 
     /// Thiết bị quá nhỏ bị từ chối **trước khi ghi**.
