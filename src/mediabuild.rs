@@ -165,19 +165,14 @@ pub fn sinh_legacy(
         // GPT: prefix cố định KHÔNG đủ tin (GRUB đánh số GPT khác nhau tuỳ
         // firmware). Nhúng `search` vào core để tự dò phân vùng chứa grub.cfg.
         crate::table::TableKind::Gpt => {
-            let cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\n\
-                       if [ -n \"$root\" ]; then\n\
-                           set prefix=($root)/boot/grub\n\
-                           configfile ($root)/boot/grub/grub.cfg\n\
-                       fi\n";
+            // Giống ảnh GPT đã ĐO PASS (examples/dual-sb-img): prefix `(hd0,2)`,
+            // KHÔNG nhúng config `-c`. Config nhúng gây `find_file` lỗi trước khi
+            // tới cfg thật (đo 2026-12-01). GRUB BIOS đánh số phân vùng trơn
+            // theo thứ tự (BIOS Boot=1, ESP=2).
             let c = tk
-                .generate_with_config(
-                    crate::bootplan::GrubFlavor::I386Pc,
-                    "(hd0,gpt2)/boot/grub",
-                    Some(cfg),
-                )
+                .generate(crate::bootplan::GrubFlavor::I386Pc, "(hd0,2)/boot/grub")
                 .ok()?;
-            ("(hd0,gpt2)/boot/grub", c)
+            ("(hd0,2)/boot/grub", c)
         }
     };
     let _ = prefix;

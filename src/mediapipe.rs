@@ -467,7 +467,9 @@ fn nhung_grub_bios_gpt<D: Read + Write + Seek>(
         // diskboot blocklist @0x1F4 (start 4B, high 4B) + len 2B @0x1FC.
         core_pad[0x1F4..0x1F8].copy_from_slice(&((bios_lba + 1) as u32).to_le_bytes());
         core_pad[0x1F8..0x1FC].copy_from_slice(&0u32.to_le_bytes());
-        let len = core_sectors.saturating_sub(1).min(u16::MAX as u64) as u16;
+        // ⚠️ `len` = TỔNG sector core (gồm sector diskboot), khớp công thức ảnh
+        // đã đo PASS (`examples/dual-sb-img`: `core.len()/512`), KHÔNG trừ 1.
+        let len = core_sectors.min(u16::MAX as u64) as u16;
         core_pad[0x1FC..0x1FE].copy_from_slice(&len.to_le_bytes());
     }
     // Ghi core.img vào đầu phân vùng BIOS Boot.
@@ -636,10 +638,20 @@ fn write_gpt<D: Read + Write + Seek>(
     e.loai = table::mbr_type::PROTECTIVE;
     e.lba = 1;
     e.so = (n_sector - 1).min(u32::MAX as u64) as u32;
-    let pmbr = table::build_mbr(&[e]).map_err(|e| WorkflowError::GiaiDoanThatBai {
+    let mut pmbr = table::build_mbr(&[e]).map_err(|e| WorkflowError::GiaiDoanThatBai {
         phase: g,
         reason_do: e,
     })?;
+    // ⚠️ PMBR CHS **phải bão hoà** `(0xFE, 0xFF, 0xFF)` — KHÔNG tính CHS thật.
+    // Với đĩa nhỏ (cyl < 1023) `lba_to_chs` tính ra CHS thật, và SeaBIOS tin CHS
+    // ⇒ đọc sai vị trí ⇒ không thấy phân vùng GTB ⇒ "find_file" (đã đo 2026-12-01).
+    // Thông lệ GPT: CHS start = (0,0,2), CHS end = (0xFE,0xFF,0xFF) = "dùng LBA".
+    pmbr[446 + 1] = 0x00; // start head
+    pmbr[446 + 2] = 0x02; // start sector
+    pmbr[446 + 3] = 0x00; // start cyl
+    pmbr[446 + 5] = 0xFE; // end head
+    pmbr[446 + 6] = 0xFF; // end sector|cyl_hi
+    pmbr[446 + 7] = 0xFF; // end cyl_lo
     d.seek(SeekFrom::Start(0)).map_err(|e| error_io(g, e))?;
     d.write_all(&pmbr).map_err(|e| error_io(g, e))?;
     Ok(())
