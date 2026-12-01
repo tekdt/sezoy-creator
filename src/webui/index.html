@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SEZOY Bootstrap Creator</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <button id="menu" class="icon-btn" aria-label="Menu" aria-expanded="false" aria-controls="sidebar">
+    <span class="burger" aria-hidden="true"></span>
+  </button>
+  <h1 class="brand"><span class="brand-mark" aria-hidden="true">S</span> <span data-i18n="app_title">SEZOY Bootstrap Creator</span></h1>
+  <div class="topbar-right">
+    <label class="sr-only" for="lang" data-i18n="lang_label">Language</label>
+    <select id="lang" class="lang-select"></select>
+    <span id="state" class="pill" title="status">…</span>
+  </div>
+</header>
+
+<div class="shell">
+  <nav id="sidebar" class="sidebar" aria-label="Sections">
+    <button class="nav-item is-active" data-tab="device" aria-controls="p-device" aria-selected="true" role="tab">
+      <span class="nav-ico" aria-hidden="true">◍</span><span data-i18n="devices_title">Target device</span>
+    </button>
+    <button class="nav-item" data-tab="media" aria-controls="p-media" aria-selected="false" role="tab">
+      <span class="nav-ico" aria-hidden="true">▤</span><span data-i18n="media_title">Boot media</span>
+    </button>
+    <button class="nav-item" data-tab="job" aria-controls="p-job" aria-selected="false" role="tab">
+      <span class="nav-ico" aria-hidden="true">◔</span><span data-i18n="job_title">Progress</span>
+    </button>
+    <button class="nav-item" data-tab="account" aria-controls="p-account" aria-selected="false" role="tab">
+      <span class="nav-ico" aria-hidden="true">⚿</span><span data-i18n="account_title">Account</span>
+    </button>
+    <div class="nav-foot"><span id="code" class="foot-code"></span></div>
+  </nav>
+
+  <main id="main" class="main" role="tablist" aria-label="Panels">
+
+    <!-- ================= THIET BI ================= -->
+    <section id="p-device" class="panel is-active" role="tabpanel">
+      <div class="panel-head">
+        <h2 data-i18n="devices_title">Target device</h2>
+        <p id="devsum" class="muted"></p>
+      </div>
+      <div class="split">
+        <div class="col-list">
+          <label class="sr-only" for="target" data-i18n="select_device">Select device</label>
+          <select id="target" class="sr-only"></select>
+          <ul id="devlist" class="devlist"></ul>
+          <p id="devdetail" class="muted small"></p>
+        </div>
+        <div class="col-detail">
+          <div class="confirm-box">
+            <label class="check"><input type="checkbox" id="cf1"> <span data-i18n="confirm1"></span></label>
+            <label class="check"><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
+            <button id="cfm" class="btn btn-danger" data-i18n="btn_confirm">Confirm before format</button>
+            <p id="cfmsg" class="msg"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= MEDIA ================= -->
+    <section id="p-media" class="panel" role="tabpanel" hidden>
+      <div class="panel-head"><h2 data-i18n="media_title">Boot media</h2></div>
+      <div class="grid-form">
+        <label class="field"><span data-i18n="media_target">Media target</span>
+          <select id="mtarget"></select></label>
+        <fieldset class="field seg">
+          <legend>Partition</legend>
+          <label class="seg-item"><input type="radio" name="table" value="mbr" checked> MBR</label>
+          <label class="seg-item"><input type="radio" name="table" value="gpt"> GPT</label>
+        </fieldset>
+        <label class="field"><span>DATA filesystem</span>
+          <select id="datafs">
+            <option value="exfat">exFAT</option>
+            <option value="fat32">FAT32</option>
+            <option value="ntfs">NTFS</option>
+            <option value="ext4">ext4</option>
+          </select></label>
+      </div>
+      <div class="actions">
+        <button id="mcheck" class="btn" data-i18n="btn_media_check">Check assets</button>
+        <button id="jstart" class="btn btn-primary" data-i18n="btn_job_start">Build media tree</button>
+        <button id="jcancel" class="btn btn-quiet" data-i18n="btn_job_cancel">Cancel</button>
+      </div>
+      <p id="mmsg" class="msg"></p>
+      <ul id="mdetail" class="assets"></ul>
+    </section>
+
+    <!-- ================= TIEN DO ================= -->
+    <section id="p-job" class="panel" role="tabpanel" hidden>
+      <div class="panel-head">
+        <h2 data-i18n="job_title">Progress</h2>
+        <p id="jtext" class="muted"></p>
+      </div>
+      <progress id="jbar" class="bar" max="100" value="0"></progress>
+      <pre id="jlog" class="log"></pre>
+    </section>
+
+    <!-- ================= TAI KHOAN ================= -->
+    <section id="p-account" class="panel" role="tabpanel" hidden>
+      <div class="panel-head"><h2 data-i18n="account_title">Account</h2></div>
+
+      <div class="quota">
+        <p id="qtext" class="muted"></p>
+        <progress id="qbar" class="bar" max="1" value="0"></progress>
+      </div>
+
+      <div class="actions wrap">
+        <button id="dev" class="btn" data-i18n="btn_device">Sign in with device code</button>
+        <button id="child" class="btn" data-i18n="btn_child">Exchange child token</button>
+        <button id="cfg" class="btn" data-i18n="btn_config">Write sezoy-client.json</button>
+      </div>
+      <p id="link" class="msg"></p>
+      <p id="out-link" class="msg"></p>
+
+      <form id="login" class="grid-form">
+        <label class="field"><span data-i18n="account">Account</span>
+          <input id="acc" autocomplete="username"></label>
+        <label class="field"><span data-i18n="password">Password</span>
+          <input id="pw" type="password" autocomplete="current-password"></label>
+        <div class="actions">
+          <button type="submit" class="btn btn-primary" data-i18n="btn_login">Sign in with password</button>
+        </div>
+      </form>
+      <p id="err" class="msg msg-err"></p>
+      <pre id="out" class="log"></pre>
+    </section>
+
+  </main>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

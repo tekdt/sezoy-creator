@@ -1,5 +1,8 @@
 {
-  "metadata": { "name": "Tiếng Việt", "code": "vi" },
+  "metadata": {
+    "name": "Tiếng Việt",
+    "code": "vi"
+  },
   "translations": {
     "app_title": "SEZOY Bootstrap Creator",
     "lang_label": "Ngôn ngữ",
@@ -51,6 +54,8 @@
     "job_state_running": "đang chạy",
     "job_state_done": "hoàn tất",
     "job_state_cancelled": "đã huỷ",
-    "job_state_error": "lỗi"
+    "job_state_error": "lỗi",
+    "account_title": "Tài khoản",
+    "btn_job_build": "Dựng"
   }
 }

@@ -1,5 +1,8 @@
 {
-  "metadata": { "name": "English", "code": "en" },
+  "metadata": {
+    "name": "English",
+    "code": "en"
+  },
   "translations": {
     "app_title": "SEZOY Bootstrap Creator",
     "lang_label": "Language",
@@ -51,6 +54,8 @@
     "job_state_running": "running",
     "job_state_done": "done",
     "job_state_cancelled": "cancelled",
-    "job_state_error": "error"
+    "job_state_error": "error",
+    "account_title": "Account",
+    "btn_job_build": "Build"
   }
 }

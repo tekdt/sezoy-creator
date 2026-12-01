@@ -1,5 +1,8 @@
 {
-  "metadata": { "name": "简体中文", "code": "cn" },
+  "metadata": {
+    "name": "简体中文",
+    "code": "cn"
+  },
   "translations": {
     "app_title": "SEZOY 启动盘创建器",
     "lang_label": "语言",
@@ -51,6 +54,8 @@
     "job_state_running": "运行中",
     "job_state_done": "已完成",
     "job_state_cancelled": "已取消",
-    "job_state_error": "错误"
+    "job_state_error": "错误",
+    "account_title": "账户",
+    "btn_job_build": "构建"
   }
 }

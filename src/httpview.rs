@@ -228,7 +228,7 @@ impl<B: AuthBackend> HttpView<B> {
 
         let known = matches!(
             path,
-            "/" | "/api/status"
+            "/" | "/app.css" | "/app.js" | "/api/status"
                 | "/api/i18n"
                 | "/api/auth/device/begin"
                 | "/api/auth/device/poll"
@@ -247,6 +247,8 @@ impl<B: AuthBackend> HttpView<B> {
         );
         match (req.method.as_str(), path) {
             ("GET", "/") => HttpResponse::html(200, index_html()),
+            ("GET", "/app.css") => HttpResponse { status: 200, content_type: "text/css; charset=utf-8", body: APP_CSS.as_bytes().to_vec() },
+            ("GET", "/app.js") => HttpResponse { status: 200, content_type: "application/javascript; charset=utf-8", body: app_js().into_bytes() },
             ("GET", "/api/status") => HttpResponse::json(200, &self.snapshot()),
             ("GET", "/api/i18n") => self.locale(&req.path),
             ("POST", "/api/auth/device/begin") => self.begin_device(),
@@ -924,7 +926,13 @@ fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
 
 /// Dựng HTML với bundle i18n nhúng sẵn tại [`I18N_PLACEHOLDER`].
 fn index_html() -> String {
-    INDEX_HTML.replace(
+    let _ = I18N_PLACEHOLDER;
+    INDEX_HTML.to_string()
+}
+
+/// Ghép bundle i18n vào `app.js` (placeholder nằm trong JS, không trong HTML).
+fn app_js() -> String {
+    APP_JS.replace(
         I18N_PLACEHOLDER,
         &format!("const I18N={};", i18n::bundle_json()),
     )
@@ -1063,215 +1071,10 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> io::Result<()>
 /// Chỗ chèn bundle i18n (`const I18N=...;`) trong [`INDEX_HTML`].
 const I18N_PLACEHOLDER: &str = "/*__I18N__*/";
 
-const INDEX_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SEZOY Bootstrap Creator</title>
-<style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem}
-label{display:block;margin:.6rem 0 .2rem}input{width:100%;padding:.4rem}
-button{margin:.5rem .4rem 0 0;padding:.5rem 1rem}pre{background:#f4f4f4;padding:1rem;overflow:auto}
-#qbar{width:100%;height:.6rem}
-#err{color:#b00}#state{font-weight:700}.lang{float:right}</style></head>
-<body>
-<div class="lang"><label for="lang" data-i18n="lang_label">Language</label>
-<select id="lang"></select></div>
-<h1 data-i18n="app_title">SEZOY Bootstrap Creator</h1>
-<p><span data-i18n="status">Status</span>: <span id="state">...</span> <span id="code"></span></p>
-<p id="link"></p>
-<p id="quota"><span id="qtext"></span><progress id="qbar" max="1" value="0"></progress></p>
-<h2 data-i18n="devices_title">Target device</h2>
-<label for="target" data-i18n="select_device">Select device</label>
-<select id="target"></select>
-<p id="devsum"></p>
-<ul id="devdetail"></ul>
-<label><input type="checkbox" id="cf1"> <span data-i18n="confirm1"></span></label>
-<label><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
-<button id="cfm" data-i18n="btn_confirm">Confirm before format</button>
-<p id="cfmsg"></p>
-<h2 data-i18n="media_title">Boot media</h2>
-<label for="mtarget" data-i18n="media_target">Media target</label>
-<select id="mtarget"></select>
-<button id="mcheck" data-i18n="btn_media_check">Check assets</button>
-<p id="mmsg"></p>
-<ul id="mdetail"></ul>
-<h2 data-i18n="job_title">Progress</h2>
-<button id="jstart" data-i18n="btn_job_start">Build media tree</button>
-<button id="jcancel" data-i18n="btn_job_cancel">Cancel</button>
-<p id="jtext"></p>
-<progress id="jbar" max="100" value="0"></progress>
-<pre id="jlog"></pre>
-<button id="dev" data-i18n="btn_device">Sign in with device code</button>
-<button id="child" data-i18n="btn_child">Exchange child token</button>
-<button id="cfg" data-i18n="btn_config">Write sezoy-client.json</button>
-<form id="login"><label><span data-i18n="account">Account</span>
-<input id="acc" autocomplete="username"></label>
-<label><span data-i18n="password">Password</span>
-<input id="pw" type="password" autocomplete="current-password"></label>
-<button type="submit" data-i18n="btn_login">Sign in with password</button></form>
-<p id="err"></p>
-<pre id="out"></pre>
-<script>
-/*__I18N__*/
-const H={'X-SEZOY-Request':'1'};
-const out=document.getElementById('out'),er=document.getElementById('err');
-const stateEl=document.getElementById('state'),codeEl=document.getElementById('code'),quotaEl=document.getElementById('qtext'),qbar=document.getElementById('qbar');
-let timer=null,lastS=0,lastV={};
-function t(k){
-  const lang=document.getElementById('lang').value||'en';
-  const f=(I18N[lang]&&I18N[lang].translations)||{};
-  const b=(I18N.en&&I18N.en.translations)||{};
-  return f[k]||b[k]||k;
-}
-async function j(method,path,body){
-  const h=Object.assign({},H); if(body) h['Content-Type']='application/json';
-  const r=await fetch(path,{method:method,headers:h,cache:'no-store',
-    body:body?JSON.stringify(body):undefined});
-  let v={}; try{v=await r.json();}catch(e){}
-  return [r.status,v];
-}
-function show(s,v){
-  lastS=s; lastV=v||{};
-  stateEl.textContent=t('state_'+(v.state||'idle'));
-  codeEl.textContent=v.user_code?(t('user_code')+' '+v.user_code):'';
-  const l=document.getElementById('link');
-  if(v.verification_uri){l.innerHTML='<a target="_blank" rel="noopener"></a>';
-    const a=l.querySelector('a'); a.textContent=t('open_link')+': '+v.verification_uri;
-    a.href=v.verification_uri;}
-  else l.textContent='';
-  if(v.config_path){out.textContent=t('config_path')+': '+v.config_path+
-    (v.ready_marker?'\n'+t('ready_marker')+': '+v.ready_marker:'');}
-  if(v.quota){quotaEl.textContent=t('quota')+': '+v.quota.remaining+' / '+v.quota.limit;
-    qbar.max=v.quota.limit||1; qbar.value=v.quota.used; qbar.style.display='';}
-  else {quotaEl.textContent=''; qbar.style.display='none';}
-  er.textContent=s>=400?(t('err_prefix')+' '+s+' '+(v.error||'')):'';
-}
-async function refresh(){const [s,v]=await j('GET','/api/status');show(s,v);return v;}
-function stopPoll(){if(timer){clearInterval(timer);timer=null;}}
-function startPoll(){
-  stopPoll();
-  timer=setInterval(async()=>{
-    const [s,v]=await j('POST','/api/auth/device/poll'); show(s,v);
-    if(v.state!=='awaiting_approval'){stopPoll();}
-  },3000);
-}
-function fillLangs(){
-  const sel=document.getElementById('lang');
-  Object.keys(I18N).forEach(code=>{
-    const o=document.createElement('option'); o.value=code;
-    o.textContent=(I18N[code].metadata&&I18N[code].metadata.name)||code;
-    sel.appendChild(o);
-  });
-  sel.value=localStorage.getItem('sezoy-lang')||'en';
-  sel.onchange=()=>{localStorage.setItem('sezoy-lang',sel.value);applyLang();};
-}
-function applyLang(){
-  document.documentElement.lang=document.getElementById('lang').value;
-  document.querySelectorAll('[data-i18n]').forEach(e=>{e.textContent=t(e.dataset.i18n);});
-  show(lastS,lastV);
-  renderDev();
-  renderJob();
-}
-const targetSel=document.getElementById('target'),devSum=document.getElementById('devsum'),devDetail=document.getElementById('devdetail');
-let devList=[];
-async function loadDevices(){
-  const [s,v]=await j('GET','/api/devices');
-  devList=[]; targetSel.innerHTML='';
-  if(s>=400){devSum.textContent=t('err_prefix')+' '+s;devDetail.innerHTML='';return;}
-  devList=v.devices||[];
-  if(!devList.length){devSum.textContent=t('devices_empty');devDetail.innerHTML='';return;}
-  devList.forEach(d=>{const o=document.createElement('option');o.value=d.id;
-    o.textContent=(d.path||d.id)+'  ('+(d.size/1073741824).toFixed(1)+' GB)';targetSel.appendChild(o);});
-  if(v.selected) targetSel.value=v.selected;
-  renderDev();
-}
-function renderDev(){
-  devDetail.innerHTML='';
-  const d=devList.find(x=>x.id===targetSel.value);
-  if(!d){devSum.textContent='';return;}
-  devSum.textContent=t('verdict_'+d.verdict)+': '+d.headline;
-  (d.detail||[]).forEach(x=>{const li=document.createElement('li');li.textContent=x;devDetail.appendChild(li);});
-}
-targetSel.onchange=async()=>{
-  const [s,v]=await j('POST','/api/device/select',{id:targetSel.value});
-  if(s>=400){devSum.textContent=t('err_prefix')+' '+s+' '+(v.message||v.error||'');}
-  renderDev();
-};
-document.getElementById('cfm').onclick=async()=>{
-  const n=(document.getElementById('cf1').checked?1:0)+(document.getElementById('cf2').checked?1:0);
-  const [s]=await j('POST','/api/device/confirm',{confirmations:n});
-  document.getElementById('cfmsg').textContent=s>=400?t('confirm_blocked')+' ('+s+')':t('confirm_ok');
-};
-document.getElementById('dev').onclick=async()=>{
-  const [s,v]=await j('POST','/api/auth/device/begin'); show(s,v);
-  if(s<400 && v.state==='awaiting_approval') startPoll();
-};
-document.getElementById('child').onclick=async()=>{
-  const [s,v]=await j('POST','/api/auth/child',{}); show(s,v);
-};
-document.getElementById('cfg').onclick=async()=>{
-  const [s,v]=await j('POST','/api/auth/config'); show(s,v);
-};
-document.getElementById('login').onsubmit=async(ev)=>{ev.preventDefault();
-  const [s,v]=await j('POST','/api/auth/login',{account:acc.value,password:pw.value});
-  pw.value=''; show(s,v);};
-const mTargetSel=document.getElementById('mtarget'),mMsg=document.getElementById('mmsg'),mDetail=document.getElementById('mdetail');
-async function loadMediaTargets(){
-  const [s,v]=await j('GET','/api/media/targets');
-  mTargetSel.innerHTML='';
-  if(s>=400){mMsg.textContent=t('err_prefix')+' '+s;return;}
-  (v.targets||[]).forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=x.id;mTargetSel.appendChild(o);});
-  if(!v.assets_dir) mMsg.textContent=t('media_no_dir');
-}
-document.getElementById('mcheck').onclick=async()=>{
-  mDetail.innerHTML='';
-  const [s,v]=await j('GET','/api/media/assets?target='+encodeURIComponent(mTargetSel.value));
-  if(s>=400){mMsg.textContent=(v.error==='assets_dir_not_set')?t('media_no_dir'):
-    t('err_prefix')+' '+s+' '+(v.message||v.error||'');return;}
-  mMsg.textContent=(v.ready?t('media_ready'):t('media_not_ready')+' ('+v.missing+')')+' - '+v.assets_dir;
-  (v.assets||[]).forEach(x=>{const li=document.createElement('li');
-    li.textContent=x.kind+' '+x.file+' - '+x.state;mDetail.appendChild(li);});
-};
-const jbar=document.getElementById('jbar'),jtext=document.getElementById('jtext'),jlog=document.getElementById('jlog');
-let lastJob=null,jTimer=null;
-function jobPct(p){p=Number(p);return isFinite(p)?Math.max(0,Math.min(100,p)):0;}
-function renderJob(){
-  const job=lastJob;
-  if(!job){jtext.textContent=t('job_no_job');jbar.value=0;jlog.textContent='';return;}
-  const st=t('job_stage_'+job.stage),rs=t('job_state_'+job.state);
-  jtext.textContent=st+' - '+rs+' '+jobPct(job.progress).toFixed(1)+'%'+(job.detail?(' - '+job.detail):'');
-  jbar.value=jobPct(job.progress);
-  jlog.textContent=(job.log||[]).slice(-12).join('\n')+(job.error?('\n'+t('err_prefix')+': '+job.error):'');
-}
-function stopJobPoll(){if(jTimer){clearTimeout(jTimer);jTimer=null;}}
-function startJobPoll(){stopJobPoll();pollJob();}
-async function pollJob(){
-  let s=0,txt='';
-  try{
-    const r=await fetch('/api/job/stream',{headers:H,cache:'no-store'});
-    s=r.status; txt=await r.text();
-  }catch(e){return;}
-  if(s>=400){jtext.textContent=t('err_prefix')+' '+s;return;}
-  let v=null;
-  txt.split('\n').forEach(l=>{if(l.indexOf('data:')===0){try{v=JSON.parse(l.slice(5).trim());}catch(e){}}});
-  if(v){lastJob=v.job||null;renderJob();}
-  if(!lastJob||lastJob.state!=='running'){stopJobPoll();return;}
-  jTimer=setTimeout(pollJob,500);
-}
-document.getElementById('jstart').onclick=async()=>{
-  const [s,v]=await j('POST','/api/job/start',{mode:'cay-file',target:mTargetSel.value});
-  if(s>=400){jtext.textContent=t('err_prefix')+' '+s+' '+(v.message||v.error||'');return;}
-  lastJob=v.job||null; renderJob(); startJobPoll();
-};
-document.getElementById('jcancel').onclick=async()=>{
-  const [s,v]=await j('POST','/api/job/cancel');
-  if(s<400){lastJob=v.job||null;renderJob();}
-};
-fillLangs();
-loadDevices();
-loadMediaTargets();
-pollJob();
-refresh().then(v=>{if(v&&v.state==='awaiting_approval') startPoll();});
-</script></body></html>"#;
+// Web UI tach file de de sua; nhung vao binary bang include_str!.
+const INDEX_HTML: &str = include_str!("webui/index.html");
+const APP_CSS: &str = include_str!("webui/app.css");
+const APP_JS: &str = include_str!("webui/app.js");
 
 #[cfg(test)]
 mod tests {
@@ -1627,12 +1430,32 @@ mod tests {
 
     #[test]
     fn index_html_ships_csrf_header_and_full_flow_buttons() {
+        // HTML chi la khung; logic (CSRF header, goi API) nam trong app.js.
         let mut v = view(Fake::default());
         let r = v.handle(&req_h("GET", "/", "", &[("host", "localhost:18766")]));
         assert_eq!(r.status, 200);
-        assert!(r.body.windows(15).any(|w| w == b"X-SEZOY-Request"));
-        assert!(r.body.windows(11).any(|w| w == b"device/poll"));
-        assert!(r.body.windows(8).any(|w| w == b"api/auth"));
+        // Khung app: hamburger + 4 panel + nap app.css/app.js.
+        let h = String::from_utf8_lossy(&r.body);
+        assert!(h.contains("/app.css"), "thieu app.css");
+        assert!(h.contains("/app.js"), "thieu app.js");
+        assert!(h.contains("id=\"menu\""), "thieu nut hamburger");
+        for p in ["p-device", "p-media", "p-job", "p-account"] {
+            assert!(h.contains(p), "thieu panel {p}");
+        }
+        // JS: CSRF + full flow.
+        let js = app_js();
+        assert!(js.contains("X-SEZOY-Request"), "js thieu CSRF header");
+        assert!(js.contains("device/poll"), "js thieu device/poll");
+        assert!(js.contains("api/auth"), "js thieu api/auth");
+        // Route tinh tra dung content-type.
+        let css = v.handle(&req_h("GET", "/app.css", "", &[("host", "localhost:18766")]));
+        assert_eq!(css.status, 200);
+        assert!(css.content_type.starts_with("text/css"));
+        assert!(!css.body.is_empty());
+        let jsr = v.handle(&req_h("GET", "/app.js", "", &[("host", "localhost:18766")]));
+        assert_eq!(jsr.status, 200);
+        assert!(jsr.content_type.contains("javascript"));
+        assert!(String::from_utf8_lossy(&jsr.body).contains("X-SEZOY-Request"));
     }
 
     #[test]
@@ -1650,27 +1473,25 @@ mod tests {
     #[test]
     fn index_html_embeds_all_locales_and_language_selector() {
         let h = index_html();
+        let js = app_js();
         for code in ["en", "cn", "vi"] {
-            assert!(h.contains(&format!("\"{code}\":")), "thieu bundle {code}");
+            assert!(js.contains(&format!("\"{code}\":")), "thieu bundle {code}");
         }
         assert!(h.contains("id=\"lang\""), "thieu select ngon ngu");
         assert!(h.contains("data-i18n=\"app_title\""), "thieu data-i18n");
-        assert!(!h.contains(I18N_PLACEHOLDER), "placeholder chua duoc thay");
-        assert!(h.contains("localStorage.getItem('sezoy-lang')"));
+        assert!(!js.contains(I18N_PLACEHOLDER), "placeholder chua duoc thay");
+        assert!(js.contains("localStorage.getItem('sezoy-lang')"));
     }
 
     #[test]
     fn index_html_has_quota_progress_bar() {
         let h = index_html();
-        // `OD-014`: Creator có **số lượt còn lại + thanh tiến trình**, không
-        // chỉ text. `used/limit` do SaaS cấp, view chỉ hiển thị.
+        let js = app_js();
+        // `OD-014`: so luot con lai + thanh tien trinh (hooks o HTML, logic o JS).
         assert!(h.contains("id=\"qtext\""), "thieu so luot con lai");
-        assert!(
-            h.contains("<progress id=\"qbar\""),
-            "thieu thanh tien trinh"
-        );
-        assert!(h.contains("qbar.max=v.quota.limit"));
-        assert!(h.contains("qbar.value=v.quota.used"));
+        assert!(h.contains("id=\"qbar\""), "thieu thanh tien trinh");
+        assert!(js.contains("qbar.max = v.quota.limit") || js.contains("qbar.max=v.quota.limit"));
+        assert!(js.contains("qbar.value = v.quota.used") || js.contains("qbar.value=v.quota.used"));
     }
 
     #[test]
@@ -1888,8 +1709,9 @@ mod tests {
     #[test]
     fn index_html_has_device_selector_and_confirm() {
         let h = index_html();
-        assert!(h.contains("id=\"target\""), "thieu select thiet bi");
-        assert!(h.contains("/api/devices"), "thieu loi goi /api/devices");
+        let js = app_js();
+        assert!(h.contains("id=\"target\"") || h.contains("id=\"devlist\""), "thieu danh sach thiet bi");
+        assert!(js.contains("/api/devices"), "thieu loi goi /api/devices");
         assert!(h.contains("id=\"cfm\""), "thieu nut xac nhan");
     }
 
@@ -1965,15 +1787,16 @@ mod tests {
     #[test]
     fn index_html_has_media_card() {
         let h = index_html();
+        let js = app_js();
         assert!(h.contains("id=\"mtarget\""), "thieu select dich media");
         assert!(h.contains("id=\"mcheck\""), "thieu nut kiem asset");
         assert!(
             h.contains("data-i18n=\"media_title\""),
             "thieu tieu de media"
         );
-        assert!(h.contains("/api/media/targets"), "thieu loi goi targets");
+        assert!(js.contains("/api/media/targets"), "thieu loi goi targets");
         assert!(
-            h.contains("/api/media/assets?target="),
+            js.contains("/api/media/assets?target="),
             "thieu loi goi assets"
         );
     }
@@ -2207,18 +2030,16 @@ mod tests {
     #[test]
     fn index_html_has_job_progress_card() {
         let h = index_html();
+        let js = app_js();
         assert!(h.contains("id=\"jstart\""), "thieu nut bat dau job");
         assert!(h.contains("id=\"jcancel\""), "thieu nut huy job");
-        assert!(
-            h.contains("<progress id=\"jbar\""),
-            "thieu thanh tien trinh"
-        );
+        assert!(h.contains("id=\"jbar\""), "thieu thanh tien trinh");
         assert!(h.contains("id=\"jtext\""), "thieu text tien trinh");
-        assert!(h.contains("/api/job/start"), "thieu loi goi start");
-        assert!(h.contains("/api/job/cancel"), "thieu loi goi cancel");
-        assert!(h.contains("/api/job/stream"), "thieu loi goi stream SSE");
+        assert!(js.contains("/api/job/start"), "thieu loi goi start");
+        assert!(js.contains("/api/job/cancel"), "thieu loi goi cancel");
+        assert!(js.contains("/api/job/stream"), "thieu loi goi stream SSE");
         assert!(
-            !h.contains("setInterval(pollJob"),
+            !js.contains("setInterval(pollJob"),
             "van con polling setInterval cu"
         );
         assert!(h.contains("data-i18n=\"job_title\""), "thieu tieu de job");
