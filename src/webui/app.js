@@ -302,3 +302,4 @@ wireAccount();
 loadDevices();
 loadMediaTargets();
 renderSteps();
+renderJob();  // buoc 4 chua chay job => "no job yet" thay vi de trong
