@@ -19,6 +19,7 @@ thẳng từ mã nguồn — chỉ cần `cargo`:
 
 ```sh
 bash run.sh                # sezoy-creator help
+bash run.sh gui            # mo GUI (serve) o http://127.0.0.1:8765
 bash run.sh test           # cargo test (toàn bộ, bắt hồi quy)
 bash run.sh check          # fmt --check + clippy -D warnings + test
 bash run.sh examples       # liệt kê example
