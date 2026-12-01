@@ -218,13 +218,27 @@ if errorlevel 1 (
   echo [build] khong co winget - cai LLVM tay tu https://releases.llvm.org/
   exit /b 0
 )
-winget install --id LLVM.LLVM -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
-if exist "%ProgramFiles%\LLVM\bin\clang.exe" (
-  set "PATH=%ProgramFiles%\LLVM\bin;!PATH!"
-  echo [build] clang: da cai
-  exit /b 0
-)
-echo [build] CANH BAO: cai clang that bai - dich arm64 .exe se bi bo qua.
+REM ⚠️ R11: KHONG de winget treo vo han. `--disable-interactivity` VAN co the
+REM treo (cho UAC hoac source lock — da do 2026-12-01: winget chay 40 phut, CPU
+REM 0.39s => dung cho). Chay nen + timeout 15 phut; qua han thi bao ro va BO QUA
+REM nhanh arm64 (dich khac van build). Cai tay bang goi chinh thuc:
+REM   winget install LLVM.LLVM
+REM   hoac https://github.com/llvm/llvm-project/releases (LLVM-<v>-win64.exe)
+start "" /b winget install --id LLVM.LLVM -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+set "WINGET_WAIT=0"
+:wait_llvm
+if exist "%ProgramFiles%\LLVM\bin\clang.exe" goto llvm_ok
+if %WINGET_WAIT% GEQ 30 goto llvm_timeout
+timeout /t 30 /nobreak >nul
+set /a WINGET_WAIT+=1
+goto wait_llvm
+:llvm_timeout
+echo [build] CANH BAO: het 15 phut, LLVM chua cai xong (winget treo?) - dich arm64 .exe se bi BO QUA.
+echo [build]   Cai tay: winget install LLVM.LLVM  hoac  LLVM-<v>-win64.exe tu github.com/llvm/llvm-project/releases
+exit /b 0
+:llvm_ok
+set "PATH=%ProgramFiles%\LLVM\bin;!PATH!"
+echo [build] clang: da cai
 exit /b 0
 
 REM ===========================================================================
