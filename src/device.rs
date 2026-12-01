@@ -90,6 +90,15 @@ pub struct Request {
     pub confirmations: u8,
     /// Số byte sẽ ghi (ảnh media hoặc tổng `.iso` + overhead).
     pub payload_bytes: u64,
+    /// **Chốt cứng bảo vệ máy đang chạy** (`OD-172`).
+    ///
+    /// `false` (mặc định ở MỌI đường GUI/CLI/API) ⇒ `Intent::Sidecar` **từ
+    /// chối** khi đích là đĩa hệ thống. Chỉ bật khi người vận hành chủ động
+    /// truyền tham số rõ ràng, và chỉ dùng trong máy ảo/lab.
+    ///
+    /// Lý do: ghi ké chép `.iso`/`grub.cfg` vào `C:\` của máy đang chạy là
+    /// chạm vào đĩa mang HĐH hiện tại. Mặc định phải là **không**.
+    pub allow_system_disk_sidecar: bool,
 }
 
 /// Lý do **từ chối**. Không có biến thể nào "vẫn đi tiếp được".
@@ -108,6 +117,10 @@ pub enum Refusal {
     TooSmall { need: u64, have: u64 },
     /// Chế độ `Sidecar` cần **một** phân vùng đã gắn để ghi ké; không có.
     NoMountedVolume,
+    /// **Chốt cứng** (`OD-172`): ghi ké lên đĩa **hệ thống đang chạy** khi chưa
+    /// được cho phép tường minh. Mặc định ở mọi đường là từ chối — không ai
+    /// được chạm boot/đĩa của máy Creator đang chạy.
+    SystemDiskSidecarNotAllowed,
 }
 
 impl core::fmt::Display for Refusal {
@@ -138,6 +151,10 @@ impl core::fmt::Display for Refusal {
                 f,
                 "che do Sidecar can mot phan vung DA GAN de ghi ke; khong tim thay"
             ),
+            Refusal::SystemDiskSidecarNotAllowed => write!(
+                f,
+                "TU CHOI: ghi ke len DIA HE THONG dang chay — chi cho phep khi                  nguoi van hanh bat --allow-system-disk-sidecar (chi dung trong                  may ao/lab). Khong ai duoc cham boot cua may Creator."
+            ),
         }
     }
 }
@@ -153,6 +170,7 @@ impl Refusal {
             Refusal::InsufficientConfirmations { .. } => "insufficient_confirmations",
             Refusal::TooSmall { .. } => "too_small",
             Refusal::NoMountedVolume => "no_mounted_volume",
+            Refusal::SystemDiskSidecarNotAllowed => "system_disk_sidecar_not_allowed",
         }
     }
 }
@@ -198,6 +216,9 @@ pub struct WritePlan {
     pub steps: Vec<Step>,
     /// Cảnh báo phải hiện cho người dùng (giữ nguyên cả khi đã cho qua).
     pub warnings: Vec<String>,
+    /// `OD-172`: cờ cho phép ghi ké lên đĩa hệ thống **của quyết định gốc**.
+    /// Mang theo để lần kiểm lại trong `build_script` không tự bật lại chốt.
+    pub allow_system_disk_sidecar: bool,
 }
 
 /// Dung lượng tối thiểu cho chế độ `Sidecar` khi không đo được phân vùng.
@@ -280,13 +301,18 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
 
         // ================= GHI KÉ (SIDECAR) =================
         Intent::Sidecar => {
-            // Ở chế độ này, ghi lên **đĩa hệ thống là HỢP LỆ** — đó chính là
-            // mục đích ("copy .iso + thêm một entry GRUB2, ghi ké vào ESP có
-            // sẵn"). Vì vậy KHÔNG kiểm `system_disk` và KHÔNG kiểm `removable`.
+            // Ở chế độ này, ghi lên **đĩa hệ thống là HỢP LỆ về mặt kỹ thuật**
+            // (`OD-128`: copy `.iso` + thêm entry GRUB2 vào ESP có sẵn), NHƯNG
+            // `OD-172` đặt chốt cứng: mặc định **từ chối** khi đích là đĩa hệ
+            // thống đang chạy. Không ai được chạm boot/đĩa của máy Creator
+            // đang chạy; chỉ bật bằng cờ tường minh (dùng trong máy ảo/lab).
             //
-            // Bù lại, mọi bước ghi đều **không** đụng bảng phân vùng: không có
+            // Mọi bước ghi đều **không** đụng bảng phân vùng: không có
             // `FormatFat16`, không có `WriteImage`.
-            //
+            if req.device.system_disk && !req.allow_system_disk_sidecar {
+                return Err(Refusal::SystemDiskSidecarNotAllowed);
+            }
+
             // --- Cần một phân vùng đã gắn để ghi ké --------------------
             let target = req
                 .device
@@ -332,6 +358,7 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
         intent: req.intent,
         steps,
         warnings,
+        allow_system_disk_sidecar: req.allow_system_disk_sidecar,
     })
 }
 
@@ -389,10 +416,19 @@ mod tests {
         }
     }
 
+    /// `OD-172`: de test duong Sidecar tren dia he thong phai bat co TUONG MINH
+    /// (mo phong `--allow-system-disk-sidecar`, chi dung trong may ao/lab).
+    fn req_sidecar_cho_phep(device: Device) -> Request {
+        let mut r = req(device, Intent::Sidecar);
+        r.allow_system_disk_sidecar = true;
+        r
+    }
+
     fn req(device: Device, intent: Intent) -> Request {
         Request {
             device,
             intent,
+            allow_system_disk_sidecar: false,
             is_admin: true,
             confirmations: 2,
             payload_bytes: 100 * 1024 * 1024,
@@ -492,7 +528,8 @@ mod tests {
     /// nhánh này thì tính năng "cài lên C: mà không mất hệ điều hành" vô nghĩa.
     #[test]
     fn sidecar_is_allowed_on_system_disk() {
-        let p = plan_write(&req(system_disk(), Intent::Sidecar)).expect("phai cho qua");
+        let p =
+            plan_write(&req_sidecar_cho_phep(system_disk())).expect("phai cho qua khi da bat co");
         assert_eq!(p.intent, Intent::Sidecar);
     }
 
@@ -501,7 +538,12 @@ mod tests {
     #[test]
     fn sidecar_never_contains_partition_steps() {
         for d in [usb(), system_disk()] {
-            let p = plan_write(&req(d, Intent::Sidecar)).expect("phai cho qua");
+            let r = if d.system_disk {
+                req_sidecar_cho_phep(d)
+            } else {
+                req(d, Intent::Sidecar)
+            };
+            let p = plan_write(&r).expect("phai cho qua");
             for s in &p.steps {
                 assert!(
                     !matches!(s, Step::CreatePartitionFat16 { .. }),
@@ -520,14 +562,14 @@ mod tests {
             size_bytes: 999 * 1024 * 1024,
         }];
         assert_eq!(
-            plan_write(&req(d, Intent::Sidecar)),
+            plan_write(&req_sidecar_cho_phep(d)),
             Err(Refusal::NoMountedVolume)
         );
     }
 
     #[test]
     fn sidecar_needs_admin_too() {
-        let mut r = req(system_disk(), Intent::Sidecar);
+        let mut r = req_sidecar_cho_phep(system_disk());
         r.is_admin = false;
         assert_eq!(plan_write(&r), Err(Refusal::NotAdmin));
     }
@@ -540,14 +582,15 @@ mod tests {
             size_bytes: 1024 * 1024,
         }];
         assert!(matches!(
-            plan_write(&req(d, Intent::Sidecar)),
+            plan_write(&req_sidecar_cho_phep(d)),
             Err(Refusal::NoMountedVolume)
         ));
     }
 
     #[test]
     fn sidecar_warns_extra_when_target_is_system_disk() {
-        let p = plan_write(&req(system_disk(), Intent::Sidecar)).expect("phai cho qua");
+        let p =
+            plan_write(&req_sidecar_cho_phep(system_disk())).expect("phai cho qua khi da bat co");
         assert!(
             p.warnings.iter().any(|w| w.contains("DIA HE THONG")),
             "phai noi ro dich la dia he thong: {:?}",

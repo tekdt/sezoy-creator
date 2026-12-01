@@ -89,6 +89,7 @@
     "summary_mode": "Chế độ ghi",
     "mode_sidecar": "chép vào {mount}, không đụng phân vùng",
     "mode_whole_device": "tạo bảng phân vùng mới (có format)",
-    "confirm2_sidecar": "Tôi hiểu thao tác này chỉ chép file — không format phân vùng nào"
+    "confirm2_sidecar": "Tôi hiểu thao tác này chỉ chép file — không format phân vùng nào",
+    "verdict_system_disk": "đĩa hệ thống — từ chối (không bao giờ ghi)"
   }
 }

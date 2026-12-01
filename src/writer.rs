@@ -192,6 +192,9 @@ pub fn build_script(
         is_admin: true,
         confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
         payload_bytes,
+        // OD-172: dung lai DUNG quyet dinh goc. Khong dat `now.system_disk`
+        // (se tu bat chot va vo hieu hoa no).
+        allow_system_disk_sidecar: plan.allow_system_disk_sidecar,
     })
     .map_err(WriteError::Refused)?;
 
@@ -352,9 +355,13 @@ mod tests {
     }
 
     fn plan_for(d: Device, intent: Intent, bytes: u64) -> WritePlan {
+        // Helper test mo phong nguoi van hanh DA bat co OD-172 cho dia he
+        // thong (dung trong may ao/lab). Test rieng kiem mac dinh TU CHOI.
+        let cho = d.system_disk && intent == Intent::Sidecar;
         plan_write(&Request {
             device: d,
             intent,
+            allow_system_disk_sidecar: cho,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: bytes,
@@ -394,6 +401,7 @@ mod tests {
             intent: Intent::WholeDevice,
             steps: sidecar.steps.clone(),
             warnings: vec![],
+            allow_system_disk_sidecar: false,
         };
         let e = build_script(&forged, &sysdisk(), &sample_files()).unwrap_err();
         assert!(
@@ -452,9 +460,33 @@ mod tests {
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,
+            allow_system_disk_sidecar: true,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::NoMountedVolume);
+    }
+
+    /// `OD-172` — CHOT CUNG: mac dinh KHONG duoc ghi ke len dia he thong dang
+    /// chay, du co volume va du cho. Khong ai duoc cham boot cua may Creator.
+    #[test]
+    fn sidecar_on_system_disk_is_refused_without_the_explicit_flag() {
+        let d = sysdisk(); // co volume C:\ du cho
+        let e = plan_write(&Request {
+            device: d,
+            intent: Intent::Sidecar,
+            is_admin: true,
+            confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
+            payload_bytes: 4 * 1024 * 1024,
+            allow_system_disk_sidecar: false,
+        })
+        .unwrap_err();
+        assert_eq!(e, Refusal::SystemDiskSidecarNotAllowed);
+        // Va duong GUI (khong co co) phai la KHONG: `Request` that tai day luon
+        // dat `false`, nen khong co cach nao bat qua HTTP.
+        assert_eq!(
+            Refusal::SystemDiskSidecarNotAllowed.kind(),
+            "system_disk_sidecar_not_allowed"
+        );
     }
 
     /// Sidecar la ghi KE len phan vung co san: phai co boot entry, va KHONG

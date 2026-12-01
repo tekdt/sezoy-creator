@@ -247,6 +247,8 @@ fn main() {
         is_admin: true,
         confirmations: 2,
         payload_bytes: PAYLOAD_BODY.len() as u64,
+        // OD-172: vi du nay khong ghi ke len dia he thong.
+        allow_system_disk_sidecar: false,
     })
     .expect("plan_write phai cho qua");
 

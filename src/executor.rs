@@ -264,6 +264,7 @@ mod tests {
         let p = plan_write(&Request {
             device: d.clone(),
             intent: Intent::WholeDevice,
+            allow_system_disk_sidecar: false,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,

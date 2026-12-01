@@ -492,13 +492,12 @@ impl<B: AuthBackend> HttpView<B> {
         if matches!(&a.verdict, Verdict::Impossible(_)) {
             return err_json(409, "not_selectable", &a.headline);
         }
-        // `OD-171` (owner chot huong A): dia he thong VAN chon duoc, nhung
-        // CHI theo che do `Sidecar` (ghi ke vao volume da gan, khong format).
-        // Chan format nam o `plan_write(WholeDevice)` — khong phai o day.
-        // Chi con chan khi assess khong tim ra volume nao de ghi ke.
-        if dev.system_disk && assess::best_sidecar_volume(dev).is_none() {
-            let r = device::format_precondition(dev.system_disk, dev.removable)
-                .unwrap_or(device::Refusal::NoMountedVolume);
+        // `OD-172` — CHOT CUNG: GUI khong bao gio ghi ke len dia he thong dang
+        // chay, va KHONG co co nao qua HTTP de bat no. Dia he thong van hien
+        // trong danh sach (de nguoi dung biet no ton tai) nhung `selectable`
+        // la false va `refusal` noi ro ly do.
+        if dev.system_disk {
+            let r = device::Refusal::SystemDiskSidecarNotAllowed;
             return err_json(409, r.kind(), &r.to_string());
         }
         self.selected = Some(id);
@@ -675,6 +674,12 @@ impl<B: AuthBackend> HttpView<B> {
         if have < required {
             return err_json(409, "insufficient_confirmations", "chua xac nhan du");
         }
+        // `OD-172` CHOT CUOI: du `selected` bi dat tay thi cung khong ghi ke
+        // len dia he thong qua HTTP duoc.
+        if dev.system_disk {
+            let r = device::Refusal::SystemDiskSidecarNotAllowed;
+            return err_json(409, r.kind(), &r.to_string());
+        }
         // `OD-171`: dia he thong di duong `Sidecar` — cong chan format KHONG
         // ap o day nua (no nam trong `plan_write(WholeDevice)`). Chi con
         // chot: phai co volume de ghi ke.
@@ -828,6 +833,8 @@ impl<B: AuthBackend> HttpView<B> {
             is_admin: true,
             confirmations: have,
             payload_bytes,
+            // OD-172: GUI KHONG bao gio cho ghi ke len dia he thong dang chay.
+            allow_system_disk_sidecar: false,
         }) {
             Ok(p) => p,
             Err(r) => return err_json(409, r.kind(), &r.to_string()),
@@ -909,7 +916,8 @@ fn device_view(d: &DeviceSnapshot) -> Value {
         "verdict": a.verdict.kind(),
         "headline": a.headline,
         "detail": a.detail,
-        "selectable": !matches!(&a.verdict, Verdict::Impossible(_)),
+        // `OD-172`: dia he thong KHONG chon duoc o bat ky che do nao tu GUI.
+        "selectable": !matches!(&a.verdict, Verdict::Impossible(_)) && !d.system_disk,
         // `OD-014`: có được làm đích **format** không (không phải ổ hệ thống,
         // tháo rời được). Khác `selectable` (có dùng được ở chế độ nào không).
         "formattable": refusal.is_none(),
@@ -1702,10 +1710,11 @@ mod tests {
         assert_eq!(body_json(&r)["error"], "wrong_state");
     }
 
-    /// `OD-171` (owner chot huong A): dia he thong **co volume da gan du cho**
-    /// duoc CHON, nhung chi theo che do `Sidecar` — `formattable` van `false`.
+    /// `OD-172` — CHOT CUNG: GUI **khong** cho chon dia he thong, du no co
+    /// volume va du cho. Ly do phai noi ro (`system_disk_sidecar_not_allowed`),
+    /// khong duoc chan im lang.
     #[test]
-    fn system_disk_with_sidecar_volume_is_selectable_but_not_formattable() {
+    fn system_disk_is_never_selectable_from_the_gui() {
         let mut sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
         sys.mounted = vec![MountedVolume {
             mount: r"C:\\".into(),
@@ -1713,17 +1722,24 @@ mod tests {
             label: String::new(),
         }];
         let mut v = view_with(StaticSource(vec![sys]));
-        let r = v.handle(&req("GET", "/api/devices", ""));
-        let j = body_json(&r);
-        assert_eq!(j["devices"][0]["verdict"], "non_destructive");
-        assert_eq!(j["devices"][0]["selectable"], true);
-        // Khong format duoc — do la y nghia cua "chi ghi ke".
+        let j = body_json(&v.handle(&req("GET", "/api/devices", "")));
+        assert_eq!(j["devices"][0]["selectable"], false);
         assert_eq!(j["devices"][0]["formattable"], false);
-        assert_eq!(j["devices"][0]["refusal"], "system_disk");
 
         let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"sda"}"#));
-        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-        assert_eq!(body_json(&r)["selected"]["verdict"], "non_destructive");
+        assert_eq!(r.status, 409);
+        assert_eq!(
+            body_json(&r)["error"],
+            "system_disk_sidecar_not_allowed",
+            "phai noi RO ly do chan"
+        );
+        // Va khong co co nao qua HTTP bat duoc.
+        let r = v.handle(&req(
+            "POST",
+            "/api/device/select",
+            r#"{"id":"sda","allow_system_disk_sidecar":true}"#,
+        ));
+        assert_eq!(r.status, 409, "tham so la khong bat duoc chot");
     }
 
     #[test]
@@ -2071,10 +2087,10 @@ mod tests {
         assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
     }
 
+    /// `OD-172` — CHOT CUOI o duong job: du `selected` bi dat tay, HTTP cung
+    /// khong ghi ke len dia he thong duoc.
     #[test]
-    fn job_start_ghi_dia_system_disk_with_volume_uses_sidecar() {
-        // `OD-171`: co volume da gan + du cho ⇒ job `Sidecar` duoc spawn, va
-        // ke hoach ghi KHONG tao phan vung nao.
+    fn job_start_refuses_system_disk_even_when_selected_by_hand() {
         let mut sys = snap("sda", true, TableKind::Mbr, mbr_full());
         sys.mounted = vec![MountedVolume {
             mount: r"C:\\".into(),
@@ -2082,16 +2098,15 @@ mod tests {
             label: String::new(),
         }];
         let mut v = view_with(StaticSource(vec![sys]));
-        v.selected = Some("sda".into());
+        v.selected = Some("sda".into()); // dat tay, bo qua cong chon
         let r = v.handle(&req(
             "POST",
             "/api/job/start",
             r#"{"mode":"ghi-dia","confirmations":0}"#,
         ));
-        // Thieu target/assets nen co the 400 — nhung KHONG duoc la
-        // `system_disk`: cong chan format khong con ap cho duong `Sidecar`.
-        let b = body_json(&r);
-        assert_ne!(b["error"], "system_disk", "{b}");
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "system_disk_sidecar_not_allowed");
+        assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
     }
 
     #[test]

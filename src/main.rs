@@ -592,6 +592,9 @@ struct MediaArgs {
     image: Option<String>,
     /// Cho phep asset `NotPinned` (GRUB2 shim/core do distro ky) — phai noi ro.
     allow_unpinned: bool,
+    /// `OD-172`: cho phep ghi ke len DIA HE THONG dang chay. Mac dinh TAT; chi
+    /// dung trong may ao/lab. Khong ai duoc cham boot cua may Creator.
+    allow_system_disk: bool,
     /// Tai asset thieu tu nguon CHINH THUC truoc khi dung media (`OD-132`).
     fetch: bool,
     /// Duong dan binary `curl` dung cho `--fetch` (mac dinh theo OS).
@@ -620,6 +623,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
         modules: Vec::new(),
         image: None,
         allow_unpinned: false,
+        allow_system_disk: false,
         fetch: false,
         curl: default_curl(),
         base_url: None,
@@ -652,8 +656,10 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
-            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch]  (--disk tro dia HE THONG => ghi ke/Sidecar, OD-171)".into()),
+            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch]  (--disk tro dia HE THONG bi TU CHOI tru khi them --allow-system-disk-sidecar, chi dung trong may ao/lab — OD-172)".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
+            // OD-172: CO NAY CHI DUNG TRONG MAY AO/LAB.
+            "--allow-system-disk-sidecar" => a.allow_system_disk = true,
             "--fetch" => a.fetch = true,
             "--curl" => a.curl = v(&mut i)?,
             "--base-url" => a.base_url = Some(v(&mut i)?),
@@ -1150,6 +1156,15 @@ fn cmd_ghi_dia(
     // ket luan Impossible (khong co volume nao du cho).
     let assessment = sezoy_creator::assess::assess(&dev);
     let sidecar = dev.system_disk;
+    if sidecar && !a.allow_system_disk {
+        // `OD-172`: CHOT CUNG. Mac dinh KHONG ghi ke len dia he thong dang
+        // chay. Nguoi van hanh phai bat --allow-system-disk-sidecar tuong minh.
+        eprintln!(
+            "[build-media] TU CHOI `{}`: day la DIA HE THONG dang chay. Ghi ke chi              dung duoc khi them --allow-system-disk-sidecar (chi trong may ao/lab).",
+            dev.path
+        );
+        return ExitCode::from(2);
+    }
     if sidecar
         && matches!(
             assessment.verdict,
@@ -1226,7 +1241,8 @@ fn cmd_ghi_dia(
                 eprintln!("[build-media] duong dan khong hop le: {path}");
                 return ExitCode::from(1);
             }
-            let dst = std::path::Path::new(&mount).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dst = std::path::Path::new(&mount)
+                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if let Some(dir) = dst.parent() {
                 if let Err(e) = std::fs::create_dir_all(dir) {
                     eprintln!("[build-media] tao {}: {e}", dir.display());

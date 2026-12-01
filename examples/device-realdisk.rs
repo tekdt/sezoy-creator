@@ -304,6 +304,8 @@ fn main() {
             is_admin: true,
             confirmations: 255, // xac nhan toi da — van phai tu choi
             payload_bytes: payload,
+            // OD-172: cong cu do nay KHONG cho phep ghi ke len dia he thong.
+            allow_system_disk_sidecar: false,
         };
         let whole = plan_write(&r);
         checked += 1;

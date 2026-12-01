@@ -89,6 +89,7 @@
     "summary_mode": "Write mode",
     "mode_sidecar": "copy into {mount}, no partition touched",
     "mode_whole_device": "create new partition table (formats)",
-    "confirm2_sidecar": "I accept this writes files only — no partition is formatted"
+    "confirm2_sidecar": "I accept this writes files only — no partition is formatted",
+    "verdict_system_disk": "system disk — refused (never written)"
   }
 }

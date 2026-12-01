@@ -129,11 +129,7 @@ function renderSummary() {
     '<b>' + t('summary_table') + ':</b> ' + S.table.toUpperCase() + ' · ' +
     '<b>' + t('summary_arch') + ':</b> ' + esc(S.arch) + ' · ' +
     '<b>' + t('summary_fs') + ':</b> ' + esc(S.datafs) + ' · ' +
-    '<b>' + t('summary_label') + ':</b> ' + esc(S.label) + '<br>' +
-    '<b>' + t('summary_mode') + ':</b> ' +
-    (d.write_mode === 'sidecar'
-      ? t('mode_sidecar').replace('{mount}', esc(d.sidecar_mount || '—'))
-      : t('mode_whole_device'));
+    '<b>' + t('summary_label') + ':</b> ' + esc(S.label);
 }
 
 // Escape HTML: gia tri den tu API/may khac khong duoc chen thang vao innerHTML.
@@ -156,7 +152,9 @@ function goStep(n) {
 // `selectable` (dung duoc) KHAC `formattable` (format duoc): dia he thong dung
 // duoc o che do ghi ke (`Sidecar`, OD-171) nhung van khong format duoc.
 function verdictLabel(d) {
-  if (d.write_mode === 'sidecar') return t('verdict_sidecar');
+  // OD-172: dia he thong KHONG BAO GIO chon duoc tu GUI — noi ro ly do.
+  if (d.system_disk) return t('verdict_system_disk');
+  if (d.selectable === false) return t('verdict_impossible');
   const v = d.verdict || '';
   if (v === 'impossible') return t('verdict_impossible');
   if (v === 'non_destructive') return t('verdict_safe');
@@ -181,7 +179,7 @@ async function loadDevices() {
   S.devices.forEach(d => {
     // `OD-171`: chi chan khi assess ket luan Impossible. Dia he thong co
     // volume de ghi ke la HOP LE (che do `sidecar`).
-    const blocked = d.verdict === 'impossible' || d.selectable === false;
+    const blocked = d.selectable === false || d.system_disk;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'dev' + (blocked ? ' is-blocked' : '') + (d.id === S.selectedId ? ' is-active' : '');
@@ -265,10 +263,7 @@ function wireStep2() {
 // Nhan thu 2 phu thuoc CHE DO GHI: format thi hoi "khong phai dia he thong",
 // ghi ke thi cau do vo nghia (dich CHINH LA dia he thong) — doi sang hoi dung
 // dieu quan trong: "toi chap nhan khong format, chi chep file".
-function confirm2Label() {
-  const d = S.selected || {};
-  return d.write_mode === 'sidecar' ? t('confirm2_sidecar') : t('confirm2');
-}
+function confirm2Label() { return t('confirm2'); }
 function wireStep3() {
   const upd = () => {
     // Dia "Destructive" (phai xoa bang phan vung) => bat buoc ca 2 hop. Dung
