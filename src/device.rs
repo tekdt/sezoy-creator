@@ -104,6 +104,9 @@ pub struct Request {
     /// `OD-176`: kiến trúc đích — quyết định entry trỏ `BOOTX64`/`BOOTIA32`/
     /// `BOOTAA64`. `None` ⇒ executor rơi về x86_64 (tương thích đường cũ).
     pub arch: Option<crate::TargetArch>,
+    /// `OD-176`: firmware đích. `None` ⇒ UEFI (đường cũ). `Bios` trên
+    /// `Intent::Sidecar` ⇒ entry **Real-mode Boot Sector** trên `{bootmgr}`.
+    pub firmware: Option<crate::bootplan::Firmware>,
 }
 
 /// Lý do **từ chối**. Không có biến thể nào "vẫn đi tiếp được".
@@ -230,6 +233,8 @@ pub struct WritePlan {
     /// `OD-176`: kiến trúc đích (mang từ `Request.arch`) — entry trỏ
     /// `BOOT<arch>.EFI`. `None` ⇒ executor rơi về x86_64.
     pub arch: Option<crate::TargetArch>,
+    /// `OD-176`: firmware đích (mang từ `Request.firmware`). `None` ⇒ UEFI.
+    pub firmware: Option<crate::bootplan::Firmware>,
 }
 
 /// Dung lượng tối thiểu cho chế độ `Sidecar` khi không đo được phân vùng.
@@ -372,6 +377,7 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
         allow_system_disk_sidecar: req.allow_system_disk_sidecar,
         boot_timeout_seconds: req.boot_timeout_seconds,
         arch: req.arch,
+        firmware: req.firmware,
     })
 }
 
@@ -444,6 +450,7 @@ mod tests {
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
             is_admin: true,
             confirmations: 2,
             payload_bytes: 100 * 1024 * 1024,

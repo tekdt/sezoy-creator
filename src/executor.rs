@@ -61,6 +61,153 @@ pub struct Report {
     pub dry_run: bool,
 }
 
+/// `OD-176`: nhánh **Legacy BIOS** — thêm MỘT entry `bootsector` vào BCD.
+///
+/// Đây là bản port của phần đo thật trong `D:\sezoy-lab\od176\LEGACY_DESIGN.md`
+/// (VM Win10 x32, BIOS + MBR). Ba điều khác UEFI:
+///
+/// 1. **Không có `{fwbootmgr}`** — BIOS không có menu firmware ⇒ entry nằm
+///    trong `{bootmgr} displayorder`; `default` **không đụng**.
+/// 2. **`/application bootsector`**, không phải `copy {bootmgr}`: `bootmgr`
+///    BIOS chainload **raw 512 byte** của file (đã đo: `DL=0x80`, INT 13h ext
+///    có, đọc LBA 0 OK) ⇒ không cần PE/EFI/ký số.
+/// 3. **`device partition=<volume>` + `path <file boot sector>`** — file nằm
+///    trên volume đã chép, không phải ESP.
+///
+/// Bất biến owner (`OD-176`): không `default`, không `/addfirst`, không
+/// `{bootmgr} path`, **không** `bootsequence` (one-shot sẽ đổi lần boot kế của
+/// máy người dùng; chỉ timeout được phép đổi).
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn boot_entry_legacy_bios(
+    timeout_seconds: u32,
+    bootsector_path: &str,
+    efi_path: &str,
+    script: &WriteScript,
+    run: &dyn Fn(&[String]) -> Result<String, String>,
+    dry_run: bool,
+    rep: &mut Report,
+) -> Result<(), ExecError> {
+    let Some(mount) = boot_entry_mount(&script.device_path) else {
+        return Err(ExecError::Unsupported(
+            "khong suy duoc diem gan cua media — khong ghi mu".to_string(),
+        ));
+    };
+    // Rỗng ⇒ diem mac dinh. Giu duong dung tay (test/duong cu) khong phai sua.
+    let path = if bootsector_path.trim().is_empty() {
+        LEGACY_BOOTSECTOR_PATH
+    } else {
+        bootsector_path.trim()
+    };
+    let timeout = timeout_seconds.max(1);
+    rep.steps.push(format!(
+        "them entry Legacy BIOS (bootsector) tro {mount}{}; timeout {timeout}s",
+        path.trim_start_matches('\\')
+    ));
+    if dry_run {
+        return Ok(());
+    }
+    if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
+        return Err(ExecError::Unsupported(
+            "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (OD-174)".to_string(),
+        ));
+    }
+    // (0) File boot sector PHAI co that. Entry tro file khong ton tai = menu
+    // boot co muc chon hong — dung loop. Kiem qua `cmd` de duong that kiem
+    // that, con test chi thay mot lenh nua trong spy.
+    let full = format!("{mount}{}", path.trim_start_matches('\\'));
+    let check = vec![
+        "cmd".to_string(),
+        "/c".to_string(),
+        "if".to_string(),
+        "not".to_string(),
+        "exist".to_string(),
+        full.clone(),
+        "exit".to_string(),
+        "1".to_string(),
+    ];
+    if run(&check).is_err() {
+        return Err(ExecError::Unsupported(format!(
+            "thieu file boot sector {full} tren volume dich — khong tao entry hong"
+        )));
+    }
+    // (1) Tao entry `bootsector` (khong phai bootapp: BIOS nap raw sector).
+    let create = vec![
+        "cmd".to_string(),
+        "/c".to_string(),
+        "bcdedit".to_string(),
+        "/create".to_string(),
+        "/application".to_string(),
+        "bootsector".to_string(),
+        "/d".to_string(),
+        BOOT_ENTRY_DESCRIPTION.to_string(),
+    ];
+    let out = run(&create).map_err(|s| ExecError::CommandFailed {
+        command: create.join(" "),
+        status: s,
+    })?;
+    let guid = boot_entry_guid(&out).ok_or_else(|| ExecError::CommandFailed {
+        command: create.join(" "),
+        status: format!("khong doc duoc GUID trong output: {}", out.trim()),
+    })?;
+    let braced = format!("{{{guid}}}");
+    // (2) Tro entry toi volume da chep + file boot sector cua media.
+    for args in [
+        [
+            "/set".to_string(),
+            braced.clone(),
+            "device".to_string(),
+            format!("partition={mount}"),
+        ],
+        [
+            "/set".to_string(),
+            braced.clone(),
+            "path".to_string(),
+            path.to_string(),
+        ],
+    ] {
+        let mut cmd = vec!["cmd".to_string(), "/c".to_string(), "bcdedit".to_string()];
+        cmd.extend(args);
+        run(&cmd).map_err(|s| ExecError::CommandFailed {
+            command: cmd.join(" "),
+            status: s,
+        })?;
+    }
+    // (3) Dat SAU `{bootmgr}` ⇒ Windows van mac dinh. Entry `bootsector` khong
+    // thua ke `resumeobject`/`default` nhu entry copy ⇒ khong phai xoa gi.
+    let order = vec![
+        "cmd".to_string(),
+        "/c".to_string(),
+        "bcdedit".to_string(),
+        "/set".to_string(),
+        "{bootmgr}".to_string(),
+        "displayorder".to_string(),
+        braced,
+        "/addlast".to_string(),
+    ];
+    run(&order).map_err(|s| ExecError::CommandFailed {
+        command: order.join(" "),
+        status: s,
+    })?;
+    // (4) Menu Legacy hien N giay (`{bootmgr} timeout`). `{fwbootmgr}` khong ton
+    // tai tren BIOS ⇒ KHONG goi.
+    let t = vec![
+        "cmd".to_string(),
+        "/c".to_string(),
+        "bcdedit".to_string(),
+        "/timeout".to_string(),
+        timeout.to_string(),
+    ];
+    run(&t).map_err(|s| ExecError::CommandFailed {
+        command: t.join(" "),
+        status: s,
+    })?;
+    // `efi_path` chi co nghia voi UEFI; giu tham so de chu ky ham giong nhanh
+    // UEFI va de sau nay ghi log phuong an.
+    let _ = efi_path;
+    Ok(())
+}
+
 /// Chạy một `WriteScript`.
 ///
 /// Ba tham số hàm được truyền vào để tách **quyết định** khỏi **thực thi**:
@@ -165,6 +312,8 @@ fn exec_action(
             disk_number,
             timeout_seconds,
             efi_path,
+            firmware,
+            bootsector_path,
             ..
         } => {
             // `OD-176`: duong dan EFI theo kien truc dich (BOOTX64/IA32/AA64).
@@ -174,6 +323,31 @@ fn exec_action(
             } else {
                 efi_path.clone()
             };
+            // `OD-176`: Legacy BIOS di duong KHAC HAN (BCD khong co `{fwbootmgr}`
+            // — do that tren VM Win10 x32). Tach o day de nhanh UEFI (OD-174/175)
+            // giu nguyen tung byte da do.
+            #[cfg(not(target_os = "linux"))]
+            if *firmware == crate::bootplan::Firmware::Bios {
+                return boot_entry_legacy_bios(
+                    *timeout_seconds,
+                    bootsector_path,
+                    &efi,
+                    script,
+                    run,
+                    dry_run,
+                    rep,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if *firmware == crate::bootplan::Firmware::Bios {
+                // Legacy BIOS tren Linux = `grub-install` vao MBR dia; Creator
+                // chua lam (va khong duoc phep mo handle tho dia he thong tu
+                // day) ⇒ tu choi tuong minh, khong im lang lam nhanh UEFI.
+                return Err(ExecError::Unsupported(
+                    "boot entry Legacy BIOS chua ho tro tren Linux (OD-176)".to_string(),
+                ));
+            }
+            let _ = (bootsector_path, firmware);
             // Kenh ghi boot entry PHU THUOC NEN. Tren USB thi KHONG can entry
             // (firmware tu do `\EFI\BOOT\BOOTX64.EFI` — do o OD-148); chi ghi
             // ke len o he thong moi bat buoc.
@@ -395,6 +569,20 @@ pub fn boot_entry_efi_path(arch: crate::TargetArch) -> String {
 /// Tên hiển thị của entry Creator trong menu boot Windows (`OD-174`).
 pub const BOOT_ENTRY_DESCRIPTION: &str = "SEZOY Bootstrap";
 
+/// `OD-176`: đường dẫn **file boot sector** trên volume active cho máy Legacy
+/// BIOS (MBR, Win10 x32...).
+///
+/// Vì sao **không** dùng `\bootmgr`: file này là của Windows, ghi đè nó là
+/// chạm boot của máy (owner cấm tuyệt đối). Một file riêng 512 byte:
+///
+/// * `bootmgr` nạp **raw 512 byte** của file, không đòi PE/EFI, không ký số
+///   (đo thật `D:\sezoy-lab\od176\LEGACY_DESIGN.md`, màn hình in `SEZOY-BS DL=80
+///   EXT RD-OK-SIG-OK`);
+/// * rollback = `bcdedit /delete {GUID}` + `del` đúng một file — không mò.
+///
+/// Tên phải **đặc trưng** để `del`/kiểm tra không nhầm với file hệ thống.
+pub const LEGACY_BOOTSECTOR_PATH: &str = r"\sezoy_legacy.bin";
+
 /// Bóc GUID mà `bcdedit /create` in ra.
 ///
 /// Dạng đo được: `The entry {12345678-1234-1234-1234-123456789abc} was
@@ -493,6 +681,7 @@ mod tests {
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,
@@ -701,6 +890,7 @@ mod tests {
             payload_bytes: 4 * 1024 * 1024,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
         })
         .expect("phai cho qua");
         let s = crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc");
@@ -767,6 +957,7 @@ mod tests {
             payload_bytes: 4 * 1024 * 1024,
             boot_timeout_seconds: timeout,
             arch: None,
+            firmware: None,
         })
         .expect("Sidecar tren volume cho qua");
         crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc")
@@ -938,5 +1129,140 @@ mod tests {
                 None => std::env::remove_var(self.key),
             }
         }
+    }
+
+    // --------------- `OD-176`: entry Legacy BIOS (bootsector) ------------------
+
+    fn script_sidecar_bios(mount: &str, timeout: u32) -> WriteScript {
+        let mut d = usb();
+        d.path = mount.to_string();
+        let p = plan_write(&Request {
+            device: d.clone(),
+            intent: Intent::Sidecar,
+            allow_system_disk_sidecar: true,
+            is_admin: true,
+            confirmations: 0,
+            payload_bytes: 4 * 1024 * 1024,
+            boot_timeout_seconds: timeout,
+            arch: Some(crate::TargetArch::I386),
+            firmware: Some(crate::bootplan::Firmware::Bios),
+        })
+        .expect("Sidecar tren volume cho qua");
+        crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc")
+    }
+
+    /// **Bất biến owner (`OD-176`) trên máy Legacy BIOS/MBR.**
+    ///
+    /// 1. Có `bcdedit /create /application bootsector` (đo thật VM Win10 x32).
+    /// 2. `device partition=E:\` + `path \sezoy_legacy.bin` — volume media,
+    ///    **không** `\bootmgr` (không chạm file boot của Windows).
+    /// 3. `{bootmgr} displayorder {GUID} /addlast` — SAU Windows.
+    /// 4. `/timeout <N>`.
+    ///
+    /// Cấm: `{fwbootmgr}` (BIOS không có), `/addfirst`, `{bootmgr} path`,
+    /// `bootsequence` (one-shot đổi lần boot kế của máy người dùng), `default`.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_legacy_bios_uses_bootsector_and_leaves_windows_default() {
+        let _guard = EnvGuard::set("SEZOY_ALLOW_BOOT_ENTRY", "1");
+        let spy = Spy::default();
+        let s = script_sidecar_bios("E:\\", 5);
+        let probe = || {
+            let mut d = usb();
+            d.path = "E:\\".into();
+            Some(d)
+        };
+        let run = |c: &[String]| -> Result<String, String> {
+            spy.cmds.borrow_mut().push(c.join(" "));
+            Ok(
+                "The entry {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} was successfully created."
+                    .to_string(),
+            )
+        };
+        let write = |_d: &str, _n: u64| Ok(());
+        execute(&s, &probe, &run, &write, false).expect("phai xong");
+
+        let joined = spy.cmds.borrow().join("\n");
+        assert!(
+            joined.contains("bcdedit /create /application bootsector /d SEZOY Bootstrap"),
+            "Legacy phai tao entry bootsector:\n{joined}"
+        );
+        assert!(
+            joined.contains("/set {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} device partition=E:\\"),
+            "entry tro volume media:\n{joined}"
+        );
+        assert!(
+            joined.contains("/set {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} path \\sezoy_legacy.bin"),
+            "entry tro file boot sector rieng (KHONG \\bootmgr):\n{joined}"
+        );
+        assert!(
+            joined.contains(
+                "/set {bootmgr} displayorder {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} /addlast"
+            ),
+            "entry dat SAU Windows trong {{bootmgr}}:\n{joined}"
+        );
+        assert!(
+            joined.contains("bcdedit /timeout 5"),
+            "phai dat timeout menu:\n{joined}"
+        );
+        // Cấm — BIOS không có menu firmware; các lệnh này đổi boot người dùng.
+        for xau in [
+            "{fwbootmgr}",
+            "/addfirst",
+            "{bootmgr} path",
+            "bootsequence",
+            "/set {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} default",
+        ] {
+            assert!(!joined.contains(xau), "KHONG duoc chua `{xau}`:\n{joined}");
+        }
+        // UEFI path không được lọt sang nhánh Legacy.
+        assert!(!joined.contains("BOOTIA32.EFI"), "{joined}");
+        assert!(!joined.contains("copy {bootmgr}"), "{joined}");
+    }
+
+    /// Thiếu file boot sector ⇒ **dừng trước khi** tạo entry: một mục menu trỏ
+    /// file không tồn tại là boot hỏng, không phải "gần đúng".
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_legacy_bios_refuses_when_bootsector_file_missing() {
+        let _guard = EnvGuard::set("SEZOY_ALLOW_BOOT_ENTRY", "1");
+        let spy = Spy::default();
+        let s = script_sidecar_bios("E:\\", 3);
+        let probe = || {
+            let mut d = usb();
+            d.path = "E:\\".into();
+            Some(d)
+        };
+        let run = |c: &[String]| -> Result<String, String> {
+            spy.cmds.borrow_mut().push(c.join(" "));
+            if c.first().map(String::as_str) == Some("cmd") && c.iter().any(|a| a == "exist") {
+                return Err("file khong ton tai".to_string());
+            }
+            Ok(
+                "The entry {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} was successfully created."
+                    .to_string(),
+            )
+        };
+        let write = |_d: &str, _n: u64| Ok(());
+        let e = execute(&s, &probe, &run, &write, false).unwrap_err();
+        assert!(e.to_string().contains("boot sector"), "{e}");
+        let joined = spy.cmds.borrow().join("\n");
+        assert!(
+            !joined.contains("/create"),
+            "khong duoc tao entry:\n{joined}"
+        );
+    }
+
+    /// Hằng số đường dẫn: dấu `\` đầu, không `/`, **không** là `\bootmgr`.
+    #[test]
+    fn legacy_bootsector_path_is_private_and_windows_style() {
+        assert!(LEGACY_BOOTSECTOR_PATH.starts_with('\\'));
+        assert!(!LEGACY_BOOTSECTOR_PATH.contains('/'));
+        assert_ne!(LEGACY_BOOTSECTOR_PATH, r"\bootmgr");
+        assert_ne!(LEGACY_BOOTSECTOR_PATH, r"\ntldr");
+        assert!(
+            LEGACY_BOOTSECTOR_PATH.ends_with(".bin"),
+            "phai la file rieng de rollback bang del: {LEGACY_BOOTSECTOR_PATH}"
+        );
     }
 }

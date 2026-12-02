@@ -1284,7 +1284,12 @@ fn cmd_ghi_dia(
         // `OD-174`: cung duong voi GUI — them MOT entry tro volume da chep,
         // Windows van mac dinh, menu N giay (mac dinh 3).
         let timeout = a.boot_timeout.unwrap_or(3).clamp(1, 300);
-        match sezoy_creator::job::tao_boot_entry_sau_khi_chep(&mount, timeout, Some(target.arch)) {
+        match sezoy_creator::job::tao_boot_entry_sau_khi_chep(
+            &mount,
+            timeout,
+            Some(target.arch),
+            Some(target.firmware),
+        ) {
             Ok(()) => {
                 println!("PASS boot-entry  {mount}  timeout={timeout}s (Windows van mac dinh)")
             }

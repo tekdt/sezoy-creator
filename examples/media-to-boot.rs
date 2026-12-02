@@ -247,6 +247,7 @@ fn main() {
         allow_system_disk_sidecar: false,
         boot_timeout_seconds: 3,
         arch: None,
+        firmware: None,
     })
     .expect("plan_write phai cho qua");
 

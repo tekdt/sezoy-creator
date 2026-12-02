@@ -93,6 +93,17 @@ pub enum WriteAction {
         /// i386, `BOOTAA64.EFI` cho arm64. Rỗng ⇒ executor rơi về x86_64
         /// (tương thích với `WriteAction` cũ dựng tay trong test).
         efi_path: String,
+        /// Firmware của máy đích (`OD-176` Legacy). `Uefi` ⇒ entry firmware
+        /// `{fwbootmgr}` như `OD-174`/`OD-175`. `Bios` ⇒ entry **Real-mode Boot
+        /// Sector** trên `{bootmgr}` (`bcdedit /create /application bootsector`),
+        /// trỏ **file boot sector** trên phân vùng active thay cho file EFI.
+        /// Đo thật trong VM Win10 x32: `bootmgr` BIOS chainload raw 512 byte,
+        /// `DL=0x80`, INT 13h ext có (`LEGACY_DESIGN.md`).
+        firmware: crate::bootplan::Firmware,
+        /// Đường dẫn **file boot sector** trên volume đích — chỉ dùng khi
+        /// `firmware == Bios`. Kèm theo `efi_path` (đường file EFI của GRUB)
+        /// như dữ liệu để build ghi ra file boot sector.
+        bootsector_path: String,
     },
     /// **Ghi ké** nội dung media vào một volume **đã gắn** (`OD-171`, owner
     /// chốt hướng A).
@@ -208,6 +219,7 @@ pub fn build_script(
         allow_system_disk_sidecar: plan.allow_system_disk_sidecar,
         boot_timeout_seconds: plan.boot_timeout_seconds,
         arch: plan.arch,
+        firmware: plan.firmware,
     })
     .map_err(WriteError::Refused)?;
 
@@ -253,6 +265,12 @@ pub fn build_script(
                     // `OD-174`: GUI chon so giay; mac dinh 3.
                     timeout_seconds: plan.boot_timeout_seconds,
                     efi_path,
+                    // `OD-176`: UEFI (mac dinh) hay Legacy BIOS — quyet dinh
+                    // nhanh executor. `None` (duong cu) => UEFI de khong doi
+                    // hanh vi da do.
+                    firmware: plan.firmware.unwrap_or(crate::bootplan::Firmware::Uefi),
+                    // Chi co nghia khi BIOS: file 512 byte `bootmgr` nap.
+                    bootsector_path: crate::executor::LEGACY_BOOTSECTOR_PATH.to_string(),
                 });
                 // Ghi ke thi noi dung phai nam trong volume DA GAN — dung volume
                 // `plan_write` da chon (volume trong nhat con du cho).
@@ -386,6 +404,7 @@ mod tests {
             allow_system_disk_sidecar: cho,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: bytes,
@@ -428,6 +447,7 @@ mod tests {
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
         };
         let e = build_script(&forged, &sysdisk(), &sample_files()).unwrap_err();
         assert!(
@@ -489,6 +509,7 @@ mod tests {
             allow_system_disk_sidecar: true,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::NoMountedVolume);
@@ -508,6 +529,7 @@ mod tests {
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
             arch: None,
+            firmware: None,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::SystemDiskSidecarNotAllowed);

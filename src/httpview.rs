@@ -857,6 +857,7 @@ impl<B: AuthBackend> HttpView<B> {
             boot_timeout_seconds: boot_timeout,
             // OD-176: kien truc dich quyet dinh entry tro BOOTX64/IA32/AA64.
             arch: Some(target.arch),
+            firmware: Some(target.firmware),
         }) {
             Ok(p) => p,
             Err(r) => return err_json(409, r.kind(), &r.to_string()),
@@ -900,6 +901,7 @@ impl<B: AuthBackend> HttpView<B> {
             intent,
             boot_timeout_seconds: boot_timeout,
             arch: Some(target.arch),
+            firmware: Some(target.firmware),
             // Volume dich cua `Sidecar` do `assess` chon (rong nhat du cho) — truyen
             // xuong de tang ghi biet chep vao dau.
             mount: if intent == device::Intent::Sidecar {
