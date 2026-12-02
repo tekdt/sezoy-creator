@@ -232,25 +232,35 @@ fn exec_action(
                         "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (OD-174)".to_string(),
                     ));
                 }
-                // (1) Tao entry — `run_capture` de lay GUID vua tao. Moi lenh
-                // `bcdedit` phai qua `cmd /c` (goi thang qua `CreateProcess` bi
-                // tu choi — bay da do o `OD-173`).
-                let create = vec![
+                // (1) Entry **firmware**: `copy {bootmgr}`.
+                //
+                // Windows Boot Manager CO Y khong boot image ngoai (Microsoft
+                // kiem chu ky rat chat), nen entry kieu `bootapp` nam trong
+                // `{bootmgr}` displayorder KHONG hien khong chay — da tra tai
+                // lieu + do that trong VM. Entry firmware thi firmware hien va
+                // nap duoc.
+                //
+                // `copy` thay vi `create`: `bcdedit /create` KHONG co loai
+                // "firmware application" (`/application` chi nhan
+                // bootapp/bootsector/osloader/resume/startup); `copy {bootmgr}`
+                // sinh thang mot entry firmware de ta sua device/path.
+                //
+                // Moi lenh `bcdedit` qua `cmd /c` (bay da do o `OD-173`).
+                let copy = vec![
                     "cmd".to_string(),
                     "/c".to_string(),
                     "bcdedit".to_string(),
-                    "/create".to_string(),
+                    "/copy".to_string(),
+                    "{bootmgr}".to_string(),
                     "/d".to_string(),
                     BOOT_ENTRY_DESCRIPTION.to_string(),
-                    "/application".to_string(),
-                    "bootapp".to_string(),
                 ];
-                let out = run(&create).map_err(|s| ExecError::CommandFailed {
-                    command: create.join(" "),
+                let out = run(&copy).map_err(|s| ExecError::CommandFailed {
+                    command: copy.join(" "),
                     status: s,
                 })?;
                 let guid = boot_entry_guid(&out).ok_or_else(|| ExecError::CommandFailed {
-                    command: create.join(" "),
+                    command: copy.join(" "),
                     status: format!("khong doc duoc GUID trong output: {}", out.trim()),
                 })?;
                 // (2) Tro entry toi volume da chep + file EFI cua media. Hai lenh
@@ -280,13 +290,29 @@ fn exec_action(
                         status: s,
                     })?;
                 }
-                // (3) Entry vao CUOI danh sach boot ⇒ Windows van mac dinh.
+                // (2b) Entry copy thua ke `resumeobject`/`default`/`displayorder`
+                // cua bootmgr — de lai thi entry moi van tro Windows. Xoa, bo
+                // qua loi (entry moi co the khong co truong do).
+                for field in ["resumeobject", "default", "displayorder"] {
+                    let cmd = vec![
+                        "cmd".to_string(),
+                        "/c".to_string(),
+                        "bcdedit".to_string(),
+                        "/deletevalue".to_string(),
+                        braced.clone(),
+                        field.to_string(),
+                    ];
+                    let _ = run(&cmd);
+                }
+                // (3) Firmware duyet entry, dat SAU `{bootmgr}` ⇒ Windows van
+                // mac dinh. `bcdedit /set {fwbootmgr} displayorder <GUID>
+                // /addlast` (khong `/addfirst`).
                 let order = vec![
                     "cmd".to_string(),
                     "/c".to_string(),
                     "bcdedit".to_string(),
                     "/set".to_string(),
-                    "{bootmgr}".to_string(),
+                    "{fwbootmgr}".to_string(),
                     "displayorder".to_string(),
                     braced.clone(),
                     "/addlast".to_string(),
@@ -295,21 +321,30 @@ fn exec_action(
                     command: order.join(" "),
                     status: s,
                 })?;
-                // (4) Menu hien N giay. Chi doi `timeout`, KHONG doi `default`
-                // (van la `{current}` = Windows).
-                let menu = vec![
-                    "cmd".to_string(),
-                    "/c".to_string(),
-                    "bcdedit".to_string(),
-                    "/timeout".to_string(),
-                    timeout.to_string(),
-                ];
-                run(&menu)
-                    .map(|_| ())
-                    .map_err(|s| ExecError::CommandFailed {
-                        command: menu.join(" "),
+                // (4) Menu hien N giay.
+                //
+                // `{fwbootmgr} timeout` dat duoc nhung firmware MOT SO (VMware,
+                // do that `OD-174`) KHONG hien menu — may that co the khac.
+                // `{bootmgr} timeout` (menu Windows) la cho thoi gian cho that
+                // su tac dung; dat ca hai, KHONG doi entry mac dinh (`default`
+                // van `{current}`).
+                for args in [
+                    vec![
+                        "/set".to_string(),
+                        "{fwbootmgr}".to_string(),
+                        "timeout".to_string(),
+                        timeout.to_string(),
+                    ],
+                    vec!["/timeout".to_string(), timeout.to_string()],
+                ] {
+                    let mut cmd = vec!["cmd".to_string(), "/c".to_string(), "bcdedit".to_string()];
+                    cmd.extend(args);
+                    run(&cmd).map_err(|s| ExecError::CommandFailed {
+                        command: cmd.join(" "),
                         status: s,
-                    })
+                    })?;
+                }
+                Ok(())
             }
         }
     }
@@ -360,18 +395,29 @@ pub fn boot_entry_guid(output: &str) -> Option<String> {
     ok.then(|| guid.to_string())
 }
 
-/// Điểm gắn (kèm dấu phân cách cuối) của **ESP trên media đã ghi** — đích của
-/// `bcdboot /s` (`OD-173`).
+/// Điểm gắn của **volume đích** cho boot entry (`OD-173`/`OD-174`).
 ///
-/// `C:\` → `C:\` , `/boot/efi` → `/boot/efi/`
+/// Chỉ chấp nhận **ký tự ổ** (`C:`, `C:\`) — đúng dạng
+/// `bcdedit /set ... device partition=X:` nhận. Mọi thứ khác trả `None`:
 ///
-/// Trả `None` cho đường dẫn thiết bị thô (`\\.\PhysicalDriveN`, `/dev/sdX`) —
-/// thiết bị thô không có điểm gắn. Caller phải **từ chối**, không đoán bừa.
+/// * đường dẫn thiết bị thô (`\\.\PhysicalDriveN`, `/dev/sdX`) — không có điểm
+///   gắn;
+/// * **đường dẫn sâu** (`C:\Users\...\sub`) — không phải volume, và nếu
+///   `bcdedit` chạy trên đó thì là ghi BCD của máy đang chạy. Chặn ở đây là
+///   chốt cuối cho đúng luật owner "không chạm boot của máy này": test chạy job
+///   với volume giả (thư mục temp) phải **không** bao giờ chạm `bcdedit`.
+///
+/// Caller phải **từ chối** khi `None`, không đoán bừa.
 #[cfg(not(target_os = "linux"))]
 pub fn boot_entry_mount(device_path: &str) -> Option<String> {
-    // Thiet bi phai tro toi MOT volume da gan (Sidecar). Khong nhan dia tho.
     let mount = device_path.trim();
-    if mount.is_empty() || mount.starts_with(r"\\") || mount.starts_with("/dev/") {
+    if mount.starts_with(r"\\") || mount.starts_with("/dev/") {
+        return None;
+    }
+    let base = mount.trim_end_matches(['\\', '/']);
+    let bytes = base.as_bytes();
+    // `X:` hoặc `X:\...` ĐÚNG MỘT mức — sau dấu `:` phải hết chuỗi.
+    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return None;
     }
     let sep = std::path::MAIN_SEPARATOR;
@@ -606,6 +652,14 @@ mod tests {
         );
         assert!(boot_entry_mount("/dev/sda1").is_none());
         assert!(boot_entry_mount("").is_none());
+        // Đường dẫn SÂU không được coi là volume: sau `X:` phải hết.
+        // Đây là chốt chặn test/job với volume giả chạm `bcdedit` của máy.
+        assert!(
+            boot_entry_mount(r"C:\Users\x\vol").is_none(),
+            "duong dan sau khong phai volume — phai tu choi"
+        );
+        assert!(boot_entry_mount("/tmp/vol").is_none());
+        assert!(boot_entry_mount(r"E:\sub").is_none());
     }
 
     /// `OD-173`: mặc định PHẢI từ chối — không có biến môi trường thì không ghi.
@@ -705,9 +759,11 @@ mod tests {
 
         let cmds = spy.cmds.borrow();
         let joined = cmds.join("\n");
+        // Entry FIRMWARE (`copy {bootmgr}`), khong phai `bootapp` trong
+        // `{bootmgr}` — Windows Boot Manager khong boot image ngoai.
         assert!(
-            joined.contains("bcdedit /create /d SEZOY Bootstrap /application bootapp"),
-            "phai tao mot entry bootapp:\n{joined}"
+            joined.contains("bcdedit /copy {bootmgr} /d SEZOY Bootstrap"),
+            "phai copy {{bootmgr}} thanh mot entry firmware:\n{joined}"
         );
         assert!(
             joined.contains("/set {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} device partition=E:\\"),
@@ -721,13 +777,18 @@ mod tests {
         );
         assert!(
             joined.contains(
-                "/set {bootmgr} displayorder {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} /addlast"
+                "/set {fwbootmgr} displayorder {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} /addlast"
             ),
-            "entry phai dat SAU Windows:\n{joined}"
+            "entry phai dat SAU {{bootmgr}} trong firmware (/addlast):\n{joined}"
+        );
+        // `{fwbootmgr} timeout` cho menu firmware + `/timeout` cho menu Windows.
+        assert!(
+            joined.contains("/set {fwbootmgr} timeout 7"),
+            "phai dat timeout firmware:\n{joined}"
         );
         assert!(
             joined.contains("bcdedit /timeout 7"),
-            "phai dat timeout tu GUI:\n{joined}"
+            "phai dat timeout menu Windows:\n{joined}"
         );
 
         // Cấm: hai lệnh này sẽ đổi boot mặc định / ghi đè Windows Boot Manager.
@@ -737,7 +798,12 @@ mod tests {
         );
         assert!(
             !joined.contains("{bootmgr} path"),
-            "KHONG duoc dat {{bootmgr}} path (ghi de Windows Boot Manager):\n{joined}"
+            "KHONG duoc dat {{{{bootmgr}}}} path (ghi de Windows Boot Manager):\n{joined}"
+        );
+        // Entry copy thua ke `resumeobject` van tro Windows — phai bi xoa.
+        assert!(
+            joined.contains("/deletevalue {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} resumeobject"),
+            "phai xoa resumeobject thua ke:\n{joined}"
         );
     }
 

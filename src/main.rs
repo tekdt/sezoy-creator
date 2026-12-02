@@ -612,6 +612,10 @@ struct MediaArgs {
     /// Thư mục bộ công cụ GRUB2 (có `grub-mkimage` + module `i386-pc`) để sinh
     /// `core.img`/`boot.img` cho nhánh Legacy khi ghi MBR.
     grub_toolkit: Option<String>,
+    /// `OD-174`: số giây menu boot khi ghi kè lên đĩa hệ thống (mặc định 3).
+    boot_timeout: Option<u32>,
+    /// `OD-174` lab: ghi đè điểm gắn sidecar (`C:`) khi `assess` không chọn được.
+    vol: Option<String>,
 }
 
 fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
@@ -633,6 +637,8 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
         datafs: None,
         confirm: false,
         grub_toolkit: None,
+        boot_timeout: None,
+        vol: None,
     };
     let mut i = 0usize;
     while i < args.len() {
@@ -656,7 +662,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
-            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch]  (--disk tro dia HE THONG bi TU CHOI tru khi them --allow-system-disk-sidecar, chi dung trong may ao/lab — OD-172)".into()),
+            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <giay>]  (--disk tro dia HE THONG bi TU CHOI tru khi them --allow-system-disk-sidecar, chi dung trong may ao/lab — OD-172)".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
             // OD-172: CO NAY CHI DUNG TRONG MAY AO/LAB.
             "--allow-system-disk-sidecar" => a.allow_system_disk = true,
@@ -669,6 +675,14 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
             "--datafs" => a.datafs = Some(v(&mut i)?),
             "--confirm" => a.confirm = true,
             "--grub-toolkit" => a.grub_toolkit = Some(v(&mut i)?),
+            "--vol" => a.vol = Some(v(&mut i)?),
+            "--boot-timeout" => {
+                a.boot_timeout = Some(
+                    v(&mut i)?
+                        .parse::<u32>()
+                        .map_err(|_| "--boot-timeout phai la so nguyen (giay)".to_string())?,
+                )
+            }
             other => return Err(format!("tham so la: {other}")),
         }
         i += 1;
@@ -1220,20 +1234,31 @@ fn cmd_ghi_dia(
         .iter()
         .map(|f| (f.path.clone(), f.data.clone()))
         .collect();
-    let f = match std::fs::OpenOptions::new().read(true).write(true).open(&dev.path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("[build-media] mo {} (can Admin/root): {e}", dev.path);
-            return ExitCode::from(1);
-        }
-    };
     // `Sidecar`: chep cay file vao volume da gan, KHONG dung bang phan vung.
+    // Nhanh nay KHONG mo handle tho cua dia: chep qua diem gan la du, va mo
+    // handle tho tren dia he thong dang chay co the bi tu choi (volume dang
+    // dung). Handle tho chi mo o duong `WholeDevice` ben duoi.
     if sidecar {
-        let Some(vol) = sezoy_creator::assess::best_sidecar_volume(&dev) else {
-            eprintln!("[build-media] dia he thong khong co volume du cho de ghi ke");
-            return ExitCode::from(2);
+        // `--vol <X:>` ghi de diem gan do `assess` chon — dung cho lab khi
+        // khong co volume nao do du 64 MB (may ao nho), van phai la KY TU O.
+        let mount = match a.vol.as_deref() {
+            Some(v) => {
+                let m = v.trim().trim_end_matches(['\\', '/']);
+                let b = m.as_bytes();
+                if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+                    eprintln!("[build-media] --vol phai la ky tu o (vd C:), nhan `{v}`");
+                    return ExitCode::from(2);
+                }
+                format!("{m}\\")
+            }
+            None => {
+                let Some(vol) = sezoy_creator::assess::best_sidecar_volume(&dev) else {
+                    eprintln!("[build-media] dia he thong khong co volume du cho de ghi ke (co the dung --vol <X:> trong lab)");
+                    return ExitCode::from(2);
+                };
+                vol.mount.clone()
+            }
         };
-        let mount = vol.mount.clone();
         let mut n = 0usize;
         for (path, data) in &file_boot {
             let rel = path.trim_start_matches('/');
@@ -1256,8 +1281,27 @@ fn cmd_ghi_dia(
             n += 1;
         }
         println!("PASS ghi-ke   {mount}  ({n} file, khong format, khong dung phan vung)");
+        // `OD-174`: cung duong voi GUI — them MOT entry tro volume da chep,
+        // Windows van mac dinh, menu N giay (mac dinh 3).
+        let timeout = a.boot_timeout.unwrap_or(3).clamp(1, 300);
+        match sezoy_creator::job::tao_boot_entry_sau_khi_chep(&mount, timeout) {
+            Ok(()) => {
+                println!("PASS boot-entry  {mount}  timeout={timeout}s (Windows van mac dinh)")
+            }
+            Err(e) => {
+                eprintln!("[build-media] boot entry: {e}");
+                return ExitCode::from(1);
+            }
+        }
         return ExitCode::SUCCESS;
     }
+    let f = match std::fs::OpenOptions::new().read(true).write(true).open(&dev.path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[build-media] mo {} (can Admin/root): {e}", dev.path);
+            return ExitCode::from(1);
+        }
+    };
     let mut d = sezoy_creator::devicebuf::ThietBiDem::moi(f, dev.size, sezoy_creator::sector::SectorSize::S512);
     let yc = sezoy_creator::mediapipe::YeuCauMedia {
         device: &dev.path,

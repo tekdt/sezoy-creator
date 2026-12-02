@@ -80,7 +80,21 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
                 | crate::assets::AssetKind::IpxeBinaryAa64 => "/EFI/BOOT/IPXE.EFI".into(),
                 _ => continue,
             };
-            push(dest, bytes);
+            // `OD-174`: khi Secure Boot TẮT, firmware nạp thẳng
+            // `\EFI\BOOT\BOOT<ARCH>.EFI`. Nếu chỉ có `grubx64.efi` thì file
+            // đó KHÔNG tồn tại → firmware không nạp được gì (boot entry đúng
+            // sẽ rơi vào lỗi). Chép GRUB core thành `BOOT<ARCH>.EFI` khi
+            // không có shim. (`media::assemble` đã làm đúng; đường thật này
+            // thiếu — đo với entry trỏ `\EFI\BOOT\BOOTX64.EFI` trong VM.)
+            let boot_name = kind == crate::assets::AssetKind::GrubCore
+                && plan.shim_for_grub == bootplan::ShimNeed::NotNeeded
+                && plan.grub != bootplan::GrubFlavor::I386Pc;
+            let copy_to =
+                boot_name.then(|| format!("/EFI/BOOT/{}", yc.target.arch.efi_boot_name()));
+            push(dest, bytes.clone());
+            if let Some(b) = copy_to {
+                push(b, bytes);
+            }
         }
     }
 
@@ -190,4 +204,54 @@ pub fn lap_as_layout(yc: &YeuCauNoiDung<'_>) -> Result<crate::media::MediaLayout
         .map(|(p, d)| crate::mkmedia::MediaFile::new(p, d))
         .collect();
     Ok(crate::media::MediaLayout { files, plan })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::AssetKind;
+    use crate::assetsdir::AssetDir;
+
+    /// `OD-174`: khi Secure Boot TẮT và không có shim, GRUB core **phải** được
+    /// chép thành `\EFI\BOOT\BOOTX64.EFI` (tên firmware nạp), không chỉ ở
+    /// `grubx64.efi`. Đây là lỗi đường thật đo với entry trỏ `\EFI\BOOT\BOOTX64.EFI`.
+    #[test]
+    fn sb_off_copies_grub_core_to_the_firmware_boot_name() {
+        let dir = std::env::temp_dir().join(format!("mb174-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Tên file ghim cho GrubCore/IpxeBinary lấy từ bảng `assets`.
+        let core = b"CORE".to_vec();
+        let ipxe = b"IPXE".to_vec();
+        std::fs::write(dir.join("grubx64.efi"), &core).unwrap();
+        std::fs::write(dir.join("ipxe.efi"), &ipxe).unwrap();
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-nosb").unwrap();
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: Vec::new(),
+            extra: Vec::new(),
+            auth: None,
+            lkrn_path: "/boot/ipxe.lkrn".into(),
+            esp_img_path: None,
+        };
+        let nd = lap(&yc).unwrap();
+        let find = |p: &str| {
+            nd.files
+                .iter()
+                .find(|(k, _)| k == p)
+                .map(|(_, d)| d.clone())
+        };
+        assert_eq!(
+            find("/EFI/BOOT/BOOTX64.EFI").as_deref(),
+            Some(core.as_slice()),
+            "thieu BOOTX64.EFI = GRUB core (firmware nap file nay)"
+        );
+        assert_eq!(
+            find("/EFI/BOOT/grubx64.efi").as_deref(),
+            Some(core.as_slice())
+        );
+        let _ = AssetKind::GrubCore;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

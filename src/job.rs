@@ -362,7 +362,7 @@ where
         // `OD-173`: chep xong moi tao BOOT ENTRY — entry tro toi file vua chep.
         // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
         // `{bootmgr} path`). Chay qua `executor` de dung chung ba lop chot.
-        if let Err(e) = tao_boot_entry(mount, yc.boot_timeout_seconds, store) {
+        if let Err(e) = tao_boot_entry_sau_khi_chep(mount, yc.boot_timeout_seconds) {
             store.dat_loi(&e);
             return Err(WorkflowError::Loi(e));
         }
@@ -375,6 +375,32 @@ where
         Ok(r) => store.dat_hoan_tat_dia(r.clone()),
         Err(WorkflowError::BiHuy(_)) => store.dat_huy(),
         Err(e) => store.dat_loi(&e.to_string()),
+    }
+    kq
+}
+
+/// Đặt `SEZOY_ALLOW_BOOT_ENTRY=1` **chỉ khi** tới đây đã qua hết cổng an toàn
+/// của đường sản phẩm (`device::plan_write` + `writer::final_gate` + xác nhận
+/// người dùng + `--allow-system-disk-sidecar`/flush GUI), rồi gọi `f`.
+///
+/// `executor` đòi biến này để **một** chốt chặn mọi đường không đi qua sản
+/// phẩm. Nếu chính đường sản phẩm không đặt nó thì boot entry **không bao giờ**
+/// chạy được — lỗ hổng đã đo (job luôn kết thúc ở trạng thái lỗi dù file đã
+/// chép xong). Đặt đúng ở đây, không ở `main` hay GUI: chỉ chỗ này mới biết
+/// người dùng đã xác nhận.
+#[cfg(not(target_os = "linux"))]
+pub fn voi_cho_phep_boot_entry<T>(f: impl FnOnce() -> T) -> T {
+    // `set_var` không an toàn về mặt dữ liệu khi luồng khác đọc cùng lúc; tiến
+    // trình Creator chạy đơn luồng phần này (job chạy tuần tự), nhưng vẫn dùng
+    // khoá để chắc chắn.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cu = std::env::var("SEZOY_ALLOW_BOOT_ENTRY").ok();
+    std::env::set_var("SEZOY_ALLOW_BOOT_ENTRY", "1");
+    let kq = f();
+    match cu {
+        Some(v) => std::env::set_var("SEZOY_ALLOW_BOOT_ENTRY", v),
+        None => std::env::remove_var("SEZOY_ALLOW_BOOT_ENTRY"),
     }
     kq
 }
@@ -431,6 +457,23 @@ fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result
     crate::executor::execute(&script, &probe, &run, &write, false)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// `OD-174`: tạo boot entry cho điểm gắn đã chép, mở cổng `executor` có kiểm
+/// soát. Dùng chung cho CLI `build-media --disk` (Sidecar) và đường GUI; mọi
+/// chốt an toàn vẫn đi qua `executor` (bọc `voi_cho_phep_boot_entry`).
+///
+/// Thứ tự quan trọng: `boot_entry_mount` phải từ chối **trước** khi bật cổng.
+/// Bật cổng rồi mới kiểm thì test/host có volume giả (thư mục temp) sẽ bị
+/// chốt "không suy được điểm gắn" thay vì bị chốt cổng — sai thông điệp và
+/// che mất việc cổng chưa được mở. Ở đây kiểm mount trước, rồi mới bật cổng.
+#[cfg(not(target_os = "linux"))]
+pub fn tao_boot_entry_sau_khi_chep(mount: &str, timeout_seconds: u32) -> Result<(), String> {
+    if crate::executor::boot_entry_mount(mount).is_none() {
+        return Err("chua ho tro: khong suy duoc diem gan cua media — khong ghi mu".to_string());
+    }
+    let store = JobStore::moi(CheDo::GhiDia);
+    voi_cho_phep_boot_entry(|| tao_boot_entry(mount, timeout_seconds, &store))
 }
 
 /// Trên Linux, boot entry đi qua `efibootmgr` trong `executor` — cùng chốt.
@@ -917,14 +960,20 @@ mod tests {
         // chu ky ham.
         let mut gia = DiaGia::moi(4096);
         let kq = chay_ghi_dia(&store, &mut gia, &yc);
-        // Tren may host, buoc boot entry bi chot (`{bootmgr}` ton tai) => job
-        // ket thuc o trang thai LOI. Nhung FILE phai da duoc chep xong.
+        // Tren may host, buoc boot entry bi chot => job ket thuc o trang thai
+        // LOI. Nhung FILE phai da duoc chep xong.
+        //
+        // `OD-174`: chot dau tien la **diem gan phai la KY TU O** (`X:`), khong
+        // phai duong dan thu muc. Test dung thu muc temp nen bi chot dung —
+        // day la bat bien an toan: duong co volume gia KHONG duoc cham BCD.
         #[cfg(not(target_os = "linux"))]
         {
             let e = kq.expect_err("tren may host, boot entry phai bi tu choi");
             let msg = e.to_string();
             assert!(
-                msg.contains("SEZOY_ALLOW_BOOT_ENTRY") || msg.contains("{bootmgr}"),
+                msg.contains("SEZOY_ALLOW_BOOT_ENTRY")
+                    || msg.contains("{bootmgr}")
+                    || msg.contains("khong suy duoc diem gan"),
                 "ly do tu choi phai ro: {msg}"
             );
         }
