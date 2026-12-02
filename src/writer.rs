@@ -88,6 +88,11 @@ pub enum WriteAction {
         /// Số giây menu boot chờ (`bcdedit /timeout`). Mặc định 3 — đủ để chọn
         /// entry Creator khi Windows hỏng, không bắt chờ lâu (`OD-174`).
         timeout_seconds: u32,
+        /// Đường dẫn EFI mà entry trỏ tới, đã chọn theo **kiến trúc đích**
+        /// (`OD-176`): `\EFI\BOOT\BOOTX64.EFI` cho x86_64, `BOOTIA32.EFI` cho
+        /// i386, `BOOTAA64.EFI` cho arm64. Rỗng ⇒ executor rơi về x86_64
+        /// (tương thích với `WriteAction` cũ dựng tay trong test).
+        efi_path: String,
     },
     /// **Ghi ké** nội dung media vào một volume **đã gắn** (`OD-171`, owner
     /// chốt hướng A).
@@ -202,6 +207,7 @@ pub fn build_script(
         // (se tu bat chot va vo hieu hoa no).
         allow_system_disk_sidecar: plan.allow_system_disk_sidecar,
         boot_timeout_seconds: plan.boot_timeout_seconds,
+        arch: plan.arch,
     })
     .map_err(WriteError::Refused)?;
 
@@ -235,11 +241,18 @@ pub fn build_script(
                 // (`bcdedit`); kenh Linux (`efibootmgr`) dung `-d`/`-p` tu
                 // duong dan thiet bi, nen truong nay de trong la hop le.
                 let n = physical_drive_number(&plan.device_path).unwrap_or(0);
+                // `OD-176`: ten file EFI theo kien truc dich (BOOTX64/IA32/AA64).
+                // Khong co arch (duong cu) => rong => executor roi ve x86_64.
+                let efi_path = plan
+                    .arch
+                    .map(crate::executor::boot_entry_efi_path)
+                    .unwrap_or_default();
                 boot_entry = Some(WriteAction::BootEntry {
                     disk_number: n,
                     path: String::new(), // caller dien qua `files`
                     // `OD-174`: GUI chon so giay; mac dinh 3.
                     timeout_seconds: plan.boot_timeout_seconds,
+                    efi_path,
                 });
                 // Ghi ke thi noi dung phai nam trong volume DA GAN — dung volume
                 // `plan_write` da chon (volume trong nhat con du cho).
@@ -372,6 +385,7 @@ mod tests {
             intent,
             allow_system_disk_sidecar: cho,
             boot_timeout_seconds: 3,
+            arch: None,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: bytes,
@@ -413,6 +427,7 @@ mod tests {
             warnings: vec![],
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
+            arch: None,
         };
         let e = build_script(&forged, &sysdisk(), &sample_files()).unwrap_err();
         assert!(
@@ -473,6 +488,7 @@ mod tests {
             payload_bytes: 4 * 1024 * 1024,
             allow_system_disk_sidecar: true,
             boot_timeout_seconds: 3,
+            arch: None,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::NoMountedVolume);
@@ -491,6 +507,7 @@ mod tests {
             payload_bytes: 4 * 1024 * 1024,
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
+            arch: None,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::SystemDiskSidecarNotAllowed);

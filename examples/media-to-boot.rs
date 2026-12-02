@@ -246,6 +246,7 @@ fn main() {
         // OD-172: vi du nay khong ghi ke len dia he thong.
         allow_system_disk_sidecar: false,
         boot_timeout_seconds: 3,
+        arch: None,
     })
     .expect("plan_write phai cho qua");
 

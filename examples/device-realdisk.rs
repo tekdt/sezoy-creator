@@ -307,6 +307,7 @@ fn main() {
             // OD-172: cong cu do nay KHONG cho phep ghi ke len dia he thong.
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
+            arch: None,
         };
         let whole = plan_write(&r);
         checked += 1;

@@ -487,6 +487,7 @@ mod tests {
             intent: crate::device::Intent::WholeDevice,
             mount: None,
             boot_timeout_seconds: 3,
+            arch: None,
         };
         let mut f = WebFlow::moi();
         let id = f.bat_dau_ghi_dia(yc).unwrap();

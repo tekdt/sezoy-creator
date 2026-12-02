@@ -164,8 +164,16 @@ fn exec_action(
         WriteAction::BootEntry {
             disk_number,
             timeout_seconds,
+            efi_path,
             ..
         } => {
+            // `OD-176`: duong dan EFI theo kien truc dich (BOOTX64/IA32/AA64).
+            // Rong (WriteAction dung tay / duong cu) => x86_64 de tuong thich.
+            let efi = if efi_path.is_empty() {
+                BOOT_ENTRY_EFI_PATH.to_string()
+            } else {
+                efi_path.clone()
+            };
             // Kenh ghi boot entry PHU THUOC NEN. Tren USB thi KHONG can entry
             // (firmware tu do `\EFI\BOOT\BOOTX64.EFI` — do o OD-148); chi ghi
             // ke len o he thong moi bat buoc.
@@ -187,7 +195,7 @@ fn exec_action(
                     "-L".to_string(),
                     "SEZOY".to_string(),
                     "-l".to_string(),
-                    BOOT_ENTRY_EFI_PATH.to_string(),
+                    efi.clone(),
                 ];
                 return run(&cmd).map_err(|s| ExecError::CommandFailed {
                     command: cmd.join(" "),
@@ -222,7 +230,7 @@ fn exec_action(
                 };
                 let timeout = (*timeout_seconds).max(1);
                 rep.steps.push(format!(
-                    "them entry Creator tro {mount}{BOOT_ENTRY_EFI_PATH} (sau Windows), timeout {timeout}s"
+                    "them entry Creator tro {mount}{efi} (sau Windows), timeout {timeout}s"
                 ));
                 if dry_run {
                     return Ok(());
@@ -280,7 +288,7 @@ fn exec_action(
                         "/set".to_string(),
                         braced.clone(),
                         "path".to_string(),
-                        BOOT_ENTRY_EFI_PATH.to_string(),
+                        efi.clone(),
                     ],
                 ] {
                     let mut cmd = vec!["cmd".to_string(), "/c".to_string(), "bcdedit".to_string()];
@@ -371,6 +379,18 @@ fn exec_action(
 /// dẫn file**. Không dùng `PathBuf::join` (trên Windows sẽ ra `\`, trên Linux ra
 /// `/`) — nối chuỗi thủ công với `\` và ghim bằng test.
 pub const BOOT_ENTRY_EFI_PATH: &str = r"\EFI\BOOT\BOOTX64.EFI";
+
+/// Đường dẫn EFI **theo kiến trúc đích** (`OD-176`).
+///
+/// `OD-175` hardcode `BOOTX64.EFI` cho mọi đích — đúng với x86_64, **sai cho
+/// i386** (firmware UEFI 32-bit nạp `\EFI\BOOT\BOOTIA32.EFI`) và arm64
+/// (`BOOTAA64.EFI`). Tên lấy từ [`crate::TargetArch::efi_boot_name`] để **một
+/// nguồn**: media ghi ra `BOOT<arch>.EFI` thì entry phải trỏ đúng file đó.
+///
+/// Vẫn là **hằng số kiểu UEFI device path** (dấu `\`), không phải đường dẫn OS.
+pub fn boot_entry_efi_path(arch: crate::TargetArch) -> String {
+    format!(r"\EFI\BOOT\{}", arch.efi_boot_name())
+}
 
 /// Tên hiển thị của entry Creator trong menu boot Windows (`OD-174`).
 pub const BOOT_ENTRY_DESCRIPTION: &str = "SEZOY Bootstrap";
@@ -472,6 +492,7 @@ mod tests {
             intent: Intent::WholeDevice,
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
+            arch: None,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,
@@ -679,6 +700,7 @@ mod tests {
             confirmations: 0,
             payload_bytes: 4 * 1024 * 1024,
             boot_timeout_seconds: 3,
+            arch: None,
         })
         .expect("phai cho qua");
         let s = crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc");
@@ -707,6 +729,30 @@ mod tests {
         );
     }
 
+    /// `OD-176`: duong dan EFI theo kien truc — firmware UEFI 32-bit nap
+    /// `BOOTIA32.EFI`, khong phai `BOOTX64.EFI`. Dung chung
+    /// `TargetArch::efi_boot_name` nen media va entry khong the lech ten.
+    #[test]
+    fn boot_entry_efi_path_follows_arch() {
+        use crate::TargetArch;
+        assert_eq!(
+            boot_entry_efi_path(TargetArch::X86_64),
+            r"\EFI\BOOT\BOOTX64.EFI"
+        );
+        assert_eq!(
+            boot_entry_efi_path(TargetArch::I386),
+            r"\EFI\BOOT\BOOTIA32.EFI"
+        );
+        assert_eq!(
+            boot_entry_efi_path(TargetArch::Aarch64),
+            r"\EFI\BOOT\BOOTAA64.EFI"
+        );
+        // Bat bien cu giu nguyen: chi dung '\', khong '/'.
+        for a in [TargetArch::X86_64, TargetArch::I386, TargetArch::Aarch64] {
+            assert!(!boot_entry_efi_path(a).contains('/'));
+        }
+    }
+
     // ---------------- `OD-174`: them MOT entry, Windows van mac dinh ----------
 
     fn script_sidecar_mount(mount: &str, timeout: u32) -> WriteScript {
@@ -720,6 +766,7 @@ mod tests {
             confirmations: 0,
             payload_bytes: 4 * 1024 * 1024,
             boot_timeout_seconds: timeout,
+            arch: None,
         })
         .expect("Sidecar tren volume cho qua");
         crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc")

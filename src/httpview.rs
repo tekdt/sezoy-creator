@@ -855,6 +855,8 @@ impl<B: AuthBackend> HttpView<B> {
             allow_system_disk_sidecar: false,
             // OD-174: so giay menu boot (mac dinh 3; GUI gui len).
             boot_timeout_seconds: boot_timeout,
+            // OD-176: kien truc dich quyet dinh entry tro BOOTX64/IA32/AA64.
+            arch: Some(target.arch),
         }) {
             Ok(p) => p,
             Err(r) => return err_json(409, r.kind(), &r.to_string()),
@@ -897,6 +899,7 @@ impl<B: AuthBackend> HttpView<B> {
             boot_img_440: legacy_boot,
             intent,
             boot_timeout_seconds: boot_timeout,
+            arch: Some(target.arch),
             // Volume dich cua `Sidecar` do `assess` chon (rong nhat du cho) — truyen
             // xuong de tang ghi biet chep vao dau.
             mount: if intent == device::Intent::Sidecar {

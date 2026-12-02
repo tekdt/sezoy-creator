@@ -312,6 +312,9 @@ pub struct YeuCauOwned {
     pub mount: Option<String>,
     /// `OD-174`: so giay menu boot cho. `0` => mac dinh 3 (xem `executor`).
     pub boot_timeout_seconds: u32,
+    /// `OD-176`: kien truc dich — entry tro `BOOTX64`/`BOOTIA32`/`BOOTAA64`.
+    /// `None` => executor roi ve x86_64 (duong cu).
+    pub arch: Option<crate::TargetArch>,
 }
 
 impl YeuCauOwned {
@@ -362,7 +365,7 @@ where
         // `OD-173`: chep xong moi tao BOOT ENTRY — entry tro toi file vua chep.
         // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
         // `{bootmgr} path`). Chay qua `executor` de dung chung ba lop chot.
-        if let Err(e) = tao_boot_entry_sau_khi_chep(mount, yc.boot_timeout_seconds) {
+        if let Err(e) = tao_boot_entry_sau_khi_chep(mount, yc.boot_timeout_seconds, yc.arch) {
             store.dat_loi(&e);
             return Err(WorkflowError::Loi(e));
         }
@@ -414,7 +417,12 @@ pub fn voi_cho_phep_boot_entry<T>(f: impl FnOnce() -> T) -> T {
 /// Trả `Err` kèm lý do thật khi không tạo được — job phải báo lỗi, không được
 /// coi "chép file xong" là đủ.
 #[cfg(not(target_os = "linux"))]
-fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result<(), String> {
+fn tao_boot_entry(
+    mount: &str,
+    timeout_seconds: u32,
+    arch: Option<crate::TargetArch>,
+    store: &JobStore,
+) -> Result<(), String> {
     // `device_path` o day la DIEM GAN (Sidecar), khong phai `\.\PhysicalDriveN`.
     let script = crate::writer::WriteScript {
         device_id: format!("sidecar:{mount}"),
@@ -425,6 +433,9 @@ fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result
             disk_number: 0,
             path: String::new(),
             timeout_seconds,
+            efi_path: arch
+                .map(crate::executor::boot_entry_efi_path)
+                .unwrap_or_default(),
         }],
         payload_bytes: 0,
         warnings: Vec::new(),
@@ -468,17 +479,26 @@ fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result
 /// chốt "không suy được điểm gắn" thay vì bị chốt cổng — sai thông điệp và
 /// che mất việc cổng chưa được mở. Ở đây kiểm mount trước, rồi mới bật cổng.
 #[cfg(not(target_os = "linux"))]
-pub fn tao_boot_entry_sau_khi_chep(mount: &str, timeout_seconds: u32) -> Result<(), String> {
+pub fn tao_boot_entry_sau_khi_chep(
+    mount: &str,
+    timeout_seconds: u32,
+    arch: Option<crate::TargetArch>,
+) -> Result<(), String> {
     if crate::executor::boot_entry_mount(mount).is_none() {
         return Err("chua ho tro: khong suy duoc diem gan cua media — khong ghi mu".to_string());
     }
     let store = JobStore::moi(CheDo::GhiDia);
-    voi_cho_phep_boot_entry(|| tao_boot_entry(mount, timeout_seconds, &store))
+    voi_cho_phep_boot_entry(|| tao_boot_entry(mount, timeout_seconds, arch, &store))
 }
 
 /// Trên Linux, boot entry đi qua `efibootmgr` trong `executor` — cùng chốt.
 #[cfg(target_os = "linux")]
-fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result<(), String> {
+fn tao_boot_entry(
+    mount: &str,
+    timeout_seconds: u32,
+    arch: Option<crate::TargetArch>,
+    store: &JobStore,
+) -> Result<(), String> {
     let script = crate::writer::WriteScript {
         device_id: format!("sidecar:{mount}"),
         device_path: mount.to_string(),
@@ -488,6 +508,9 @@ fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result
             disk_number: 0,
             path: String::new(),
             timeout_seconds,
+            efi_path: arch
+                .map(crate::executor::boot_entry_efi_path)
+                .unwrap_or_default(),
         }],
         payload_bytes: 0,
         warnings: Vec::new(),
@@ -724,6 +747,7 @@ mod tests {
             intent: crate::device::Intent::WholeDevice,
             mount: None,
             boot_timeout_seconds: 3,
+            arch: None,
         }
     }
 

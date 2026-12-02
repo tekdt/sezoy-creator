@@ -101,6 +101,9 @@ pub struct Request {
     pub allow_system_disk_sidecar: bool,
     /// `OD-174`: số giây menu boot chờ. `0` ⇒ dùng mặc định 3.
     pub boot_timeout_seconds: u32,
+    /// `OD-176`: kiến trúc đích — quyết định entry trỏ `BOOTX64`/`BOOTIA32`/
+    /// `BOOTAA64`. `None` ⇒ executor rơi về x86_64 (tương thích đường cũ).
+    pub arch: Option<crate::TargetArch>,
 }
 
 /// Lý do **từ chối**. Không có biến thể nào "vẫn đi tiếp được".
@@ -224,6 +227,9 @@ pub struct WritePlan {
     /// `OD-174`: số giây menu boot chờ trước khi vào entry mặc định (Windows).
     /// Mặc định **3**; GUI cho người dùng chỉnh.
     pub boot_timeout_seconds: u32,
+    /// `OD-176`: kiến trúc đích (mang từ `Request.arch`) — entry trỏ
+    /// `BOOT<arch>.EFI`. `None` ⇒ executor rơi về x86_64.
+    pub arch: Option<crate::TargetArch>,
 }
 
 /// Dung lượng tối thiểu cho chế độ `Sidecar` khi không đo được phân vùng.
@@ -365,6 +371,7 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
         warnings,
         allow_system_disk_sidecar: req.allow_system_disk_sidecar,
         boot_timeout_seconds: req.boot_timeout_seconds,
+        arch: req.arch,
     })
 }
 
@@ -436,6 +443,7 @@ mod tests {
             intent,
             allow_system_disk_sidecar: false,
             boot_timeout_seconds: 3,
+            arch: None,
             is_admin: true,
             confirmations: 2,
             payload_bytes: 100 * 1024 * 1024,
