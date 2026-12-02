@@ -99,6 +99,8 @@ pub struct Request {
     /// Lý do: ghi ké chép `.iso`/`grub.cfg` vào `C:\` của máy đang chạy là
     /// chạm vào đĩa mang HĐH hiện tại. Mặc định phải là **không**.
     pub allow_system_disk_sidecar: bool,
+    /// `OD-174`: số giây menu boot chờ. `0` ⇒ dùng mặc định 3.
+    pub boot_timeout_seconds: u32,
 }
 
 /// Lý do **từ chối**. Không có biến thể nào "vẫn đi tiếp được".
@@ -219,6 +221,9 @@ pub struct WritePlan {
     /// `OD-172`: cờ cho phép ghi ké lên đĩa hệ thống **của quyết định gốc**.
     /// Mang theo để lần kiểm lại trong `build_script` không tự bật lại chốt.
     pub allow_system_disk_sidecar: bool,
+    /// `OD-174`: số giây menu boot chờ trước khi vào entry mặc định (Windows).
+    /// Mặc định **3**; GUI cho người dùng chỉnh.
+    pub boot_timeout_seconds: u32,
 }
 
 /// Dung lượng tối thiểu cho chế độ `Sidecar` khi không đo được phân vùng.
@@ -359,6 +364,7 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
         steps,
         warnings,
         allow_system_disk_sidecar: req.allow_system_disk_sidecar,
+        boot_timeout_seconds: req.boot_timeout_seconds,
     })
 }
 
@@ -429,6 +435,7 @@ mod tests {
             device,
             intent,
             allow_system_disk_sidecar: false,
+            boot_timeout_seconds: 3,
             is_admin: true,
             confirmations: 2,
             payload_bytes: 100 * 1024 * 1024,

@@ -313,7 +313,10 @@ function wireStep4() {
   $('jstart') && ($('jstart').onclick = async () => {
     // Media da arch: target suy ra tu arch (UEFI+SB; grub.cfg re nhanh luc chay).
     const target = targetFor(S.arch) || '';
-    const [s, v] = await j('POST', '/api/job/start', { mode: 'cay-file', target: target });
+    const [s, v] = await j('POST', '/api/job/start', {
+    mode: 'cay-file', target: target,
+    boot_timeout: Number(($('btimeout') || {}).value) || 3,
+  });
     if (s >= 400) { jtext().textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); return; }
     lastJob = v.job || null; renderJob(); startJobPoll();
   });

@@ -1,48 +1,52 @@
-//! `examples/bootentry-lab.rs` — đo đường **boot entry của `Sidecar`** (`OD-173`).
+//! `examples/bootentry-lab.rs` — đo đường **boot entry của `Sidecar`** (`OD-173`/`OD-174`).
 //!
-//! # Vì sao công cụ này từ chối chạy trên Windows cài đặt
+//! # Thiết kế đã chốt (owner)
 //!
-//! `bcdboot` và `bcdedit /set {fwbootmgr}` sửa **NVRAM của firmware** và boot
-//! của máy đang chạy. Trỏ chúng vào máy host là chạm boot của chính máy đó —
-//! luật owner (`OD-172`) cấm tuyệt đối. Vì vậy công cụ:
+//! Creator **chạy trên Windows full** và chỉ **thêm MỘT entry** trỏ tới volume
+//! đã chép file:
 //!
-//! 1. Mặc định **dry-run**: chỉ in ra đúng lệnh sản phẩm sẽ chạy.
-//! 2. `--apply` **vẫn từ chối** nếu `{bootmgr}` của máy hiện tại tồn tại (tức
-//!    là đang ở Windows cài đặt, không phải WinPE).
-//! 3. Chỉ dùng cách của sản phẩm (`WinPE/Modules/_WORKFLOW.au3:687-707`):
-//!    `bcdboot <Windows> /s <ESP> /f UEFI` rồi
-//!    `bcdedit /set {fwbootmgr} displayorder {bootmgr} /addfirst`.
-//!    **Không** đặt `{bootmgr} path` — đó là ghi đè Windows Boot Manager.
+//! 1. `bcdedit /create /d "SEZOY Bootstrap" /application bootapp` — entry mới.
+//! 2. `bcdedit /set {GUID} device partition=<mount>` — trỏ volume media.
+//! 3. `bcdedit /set {GUID} path \EFI\BOOT\BOOTX64.EFI` — trỏ file EFI của media.
+//! 4. `bcdedit /set {bootmgr} displayorder {GUID} /addlast` — đặt **SAU** Windows.
+//! 5. `bcdedit /timeout <N>` — menu hiện N giây (mặc định 3).
 //!
-//! # Chạy (trong WinPE, ESP đã gắn ví dụ `Z:`)
+//! **CẤM:** `bcdedit /set {bootmgr} path ...` (ghi đè Windows Boot Manager) và
+//! `... displayorder ... /addfirst` (đổi entry mặc định). Entry Windows cũ
+//! **còn nguyên**, vẫn là mặc định. Cú pháp đã đo thật trong VM (`OD-174`).
+//!
+//! # Chạy
 //!
 //! ```text
-//! bootentry-lab --windows C:\Windows --esp Z:\            # dry-run
-//! bootentry-lab --windows C:\Windows --esp Z:\ --apply    # ghi thật (WinPE)
+//! bootentry-lab --mount E:\                       # dry-run (in lệnh)
+//! bootentry-lab --mount E:\ --timeout 3 --apply   # ghi thật — CHỈ trong VM
 //! ```
+//!
+//! `--apply` cần thêm biến `SEZOY_ALLOW_BOOT_ENTRY=1` (cùng chốt với sản phẩm);
+//! công cụ **không** tự bật.
 
 use std::process::Command;
 
 fn main() -> std::process::ExitCode {
-    let mut windows = r"C:\Windows".to_string();
-    let mut esp = r"Z:\".to_string();
+    let mut mount = r"E:\".to_string();
+    let mut timeout: u32 = 3;
     let mut apply = false;
 
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
         match a[i].as_str() {
-            "--windows" => {
+            "--mount" => {
                 i += 1;
                 match a.get(i) {
-                    Some(v) => windows = v.clone(),
+                    Some(v) => mount = v.clone(),
                     None => return usage(),
                 }
             }
-            "--esp" => {
+            "--timeout" => {
                 i += 1;
-                match a.get(i) {
-                    Some(v) => esp = v.clone(),
+                match a.get(i).and_then(|v| v.parse().ok()) {
+                    Some(v) => timeout = v,
                     None => return usage(),
                 }
             }
@@ -51,63 +55,110 @@ fn main() -> std::process::ExitCode {
         }
         i += 1;
     }
+    if timeout == 0 {
+        return usage();
+    }
+    // Chuan hoa: `bcdedit device partition=<X>` nhan ca `E:` va `E:\`.
+    let mount = mount.trim_end_matches(['\\', '/']).to_string() + "\\";
 
-    // (1) Lenh se chay — dung dung cach cua san pham.
-    let bcdboot = vec![
-        "bcdboot".to_string(),
-        windows.clone(),
-        "/s".to_string(),
-        esp.clone(),
-        "/f".to_string(),
-        "UEFI".to_string(),
-    ];
-    let order = vec![
-        "bcdedit".to_string(),
-        "/set".to_string(),
-        "{fwbootmgr}".to_string(),
-        "displayorder".to_string(),
-        "{bootmgr}".to_string(),
-        "/addfirst".to_string(),
-    ];
-    println!("## lenh san pham se chay");
-    println!("   1) {}", bcdboot.join(" "));
-    println!("   2) {}", order.join(" "));
-    println!("## KHONG dat `{{bootmgr}} path` — do la ghi de boot cua MAY (OD-172)");
+    println!("## lenh san pham se chay (mount={mount}, timeout={timeout}s)");
+    println!("   bcdedit /create /d \"SEZOY Bootstrap\" /application bootapp   (lay {{GUID}})");
+    println!("   bcdedit /set {{GUID}} device partition={mount}");
+    println!("   bcdedit /set {{GUID}} path \\EFI\\BOOT\\BOOTX64.EFI");
+    println!("   bcdedit /set {{bootmgr}} displayorder {{GUID}} /addlast");
+    println!("   bcdedit /timeout {timeout}");
+    println!("## KHONG dat `{{bootmgr}} path` va KHONG `/addfirst` — Windows van mac dinh");
 
     if !apply {
-        println!("## dry-run: chua chay (them --apply khi dang o WinPE)");
+        println!("## dry-run: chua chay (them --apply; CHI trong may ao)");
         return std::process::ExitCode::SUCCESS;
     }
-
-    // (2) Chot: chi chay khi KHONG phai Windows cai dat.
-    if run("bcdedit", &["/enum".to_string(), "{bootmgr}".to_string()]).is_ok() {
-        eprintln!(
-            "## TU CHOI: {{bootmgr}} ton tai => dang o Windows cai dat, khong phai WinPE (OD-172/OD-173)"
-        );
+    if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
+        eprintln!("## TU CHOI: can SEZOY_ALLOW_BOOT_ENTRY=1 (cung chot voi san pham)");
         return std::process::ExitCode::from(1);
     }
 
-    // (3) Chay that.
-    for cmd in [&bcdboot, &order] {
-        if let Err(e) = run(&cmd[0], &cmd[1..]) {
+    // (1) Tao entry, lay GUID.
+    let out = match run(
+        "bcdedit",
+        &[
+            "/create",
+            "/d",
+            "SEZOY Bootstrap",
+            "/application",
+            "bootapp",
+        ],
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("## that bai: {e}");
+            return std::process::ExitCode::from(1);
+        }
+    };
+    let Some(guid) = guid_from(&out) else {
+        eprintln!(
+            "## TU CHOI: khong doc duoc GUID trong output: {}",
+            out.trim()
+        );
+        return std::process::ExitCode::from(1);
+    };
+    let braced = format!("{{{guid}}}");
+
+    // (2)..(5) Cung dung bac san pham dung.
+    let dev_arg = format!("partition={mount}");
+    let timeout_arg = timeout.to_string();
+    let steps: [&[&str]; 4] = [
+        &["/set", braced.as_str(), "device", dev_arg.as_str()],
+        &["/set", braced.as_str(), "path", r"\EFI\BOOT\BOOTX64.EFI"],
+        &[
+            "/set",
+            "{bootmgr}",
+            "displayorder",
+            braced.as_str(),
+            "/addlast",
+        ],
+        &["/timeout", timeout_arg.as_str()],
+    ];
+    for args in steps {
+        if let Err(e) = run("bcdedit", args) {
             eprintln!("## that bai: {e}");
             return std::process::ExitCode::from(1);
         }
     }
-    println!("## PASS — da tao boot entry (kiem lai bang `bcdedit /enum firmware`)");
+    println!("## PASS — da them entry {braced}; kiem: `bcdedit /enum {{bootmgr}}`");
     std::process::ExitCode::SUCCESS
 }
 
 fn usage() -> std::process::ExitCode {
-    eprintln!("dung: bootentry-lab [--windows <dir>] [--esp <mount>] [--apply]");
+    eprintln!("dung: bootentry-lab [--mount E:\\] [--timeout 3] [--apply]");
     std::process::ExitCode::from(2)
 }
 
-fn run(prog: &str, args: &[String]) -> Result<String, String> {
-    let out = Command::new(prog)
-        .args(args)
+/// Bóc GUID `{...}` đầu tiên. Sai khuôn ⇒ `None` (không đoán).
+fn guid_from(out: &str) -> Option<String> {
+    let start = out.find('{')? + 1;
+    let end = out[start..].find('}')? + start;
+    let g = out[start..end].trim();
+    let ok = g.len() == 36
+        && g.chars().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    ok.then(|| g.to_string())
+}
+
+/// Chạy `bcdedit` **qua `cmd /c`** — đúng như `executor.rs` làm.
+///
+/// Lý do (bẫy đã đo, `OD-173`): gọi `bcdedit` thẳng qua `CreateProcess` với
+/// tham số bắt đầu bằng `/` bị chính nó từ chối; đi qua `cmd /c` thì chạy.
+/// Công cụ lab phải khớp đường sản phẩm, nếu không đo được thứ khác.
+fn run(prog: &str, args: &[&str]) -> Result<String, String> {
+    let mut full: Vec<&str> = vec!["/c", prog];
+    full.extend_from_slice(args);
+    let out = Command::new("cmd")
+        .args(&full)
         .output()
-        .map_err(|e| format!("chay {prog}: {e}"))?;
+        .map_err(|e| format!("chay cmd /c {prog}: {e}"))?;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {

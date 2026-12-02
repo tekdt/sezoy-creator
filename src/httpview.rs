@@ -22,9 +22,9 @@
 //! `GET /` cố ý **không** đòi [`REQ_HEADER`] vì đó là trang cấp header đó cho
 //! JavaScript; nhưng vẫn chịu kiểm `Host`.
 
-use crate::assess::{self, DeviceSnapshot, Verdict};
 #[cfg(test)]
 use crate::assess::MountedVolume;
+use crate::assess::{self, DeviceSnapshot, Verdict};
 use crate::assetsdir::{self, AssetDir};
 use crate::auth::{AuthBackend, AuthEngine, AuthState, ClientSpec};
 use crate::bootplan;
@@ -230,7 +230,9 @@ impl<B: AuthBackend> HttpView<B> {
 
         let known = matches!(
             path,
-            "/" | "/app.css" | "/app.js" | "/api/status"
+            "/" | "/app.css"
+                | "/app.js"
+                | "/api/status"
                 | "/api/i18n"
                 | "/api/auth/device/begin"
                 | "/api/auth/device/poll"
@@ -249,8 +251,16 @@ impl<B: AuthBackend> HttpView<B> {
         );
         match (req.method.as_str(), path) {
             ("GET", "/") => HttpResponse::html(200, index_html()),
-            ("GET", "/app.css") => HttpResponse { status: 200, content_type: "text/css; charset=utf-8", body: APP_CSS.as_bytes().to_vec() },
-            ("GET", "/app.js") => HttpResponse { status: 200, content_type: "application/javascript; charset=utf-8", body: app_js().into_bytes() },
+            ("GET", "/app.css") => HttpResponse {
+                status: 200,
+                content_type: "text/css; charset=utf-8",
+                body: APP_CSS.as_bytes().to_vec(),
+            },
+            ("GET", "/app.js") => HttpResponse {
+                status: 200,
+                content_type: "application/javascript; charset=utf-8",
+                body: app_js().into_bytes(),
+            },
             ("GET", "/api/status") => HttpResponse::json(200, &self.snapshot()),
             ("GET", "/api/i18n") => self.locale(&req.path),
             ("POST", "/api/auth/device/begin") => self.begin_device(),
@@ -674,6 +684,14 @@ impl<B: AuthBackend> HttpView<B> {
         if have < required {
             return err_json(409, "insufficient_confirmations", "chua xac nhan du");
         }
+        // `OD-174`: so giay menu boot. Mac dinh 3; chan tren de khong bat
+        // nguoi dung cho vo han (toi da 300 s).
+        let boot_timeout: u32 = v
+            .get("boot_timeout")
+            .and_then(Value::as_u64)
+            .map(|n| n.min(300) as u32)
+            .filter(|n| *n > 0)
+            .unwrap_or(3);
         // `OD-172` CHOT CUOI: du `selected` bi dat tay thi cung khong ghi ke
         // len dia he thong qua HTTP duoc.
         if dev.system_disk {
@@ -835,6 +853,8 @@ impl<B: AuthBackend> HttpView<B> {
             payload_bytes,
             // OD-172: GUI KHONG bao gio cho ghi ke len dia he thong dang chay.
             allow_system_disk_sidecar: false,
+            // OD-174: so giay menu boot (mac dinh 3; GUI gui len).
+            boot_timeout_seconds: boot_timeout,
         }) {
             Ok(p) => p,
             Err(r) => return err_json(409, r.kind(), &r.to_string()),
@@ -851,16 +871,15 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(409, "final_gate", &e.to_string());
         }
 
-        let (legacy_core, legacy_boot) =
-            match (table, self.grub_toolkit.as_deref()) {
-                (crate::table::TableKind::Mbr, Some(dir)) => {
-                    match crate::mediabuild::sinh_legacy(dir, table) {
-                        Some((c, b)) => (Some(c), Some(b)),
-                        None => (None, None),
-                    }
+        let (legacy_core, legacy_boot) = match (table, self.grub_toolkit.as_deref()) {
+            (crate::table::TableKind::Mbr, Some(dir)) => {
+                match crate::mediabuild::sinh_legacy(dir, table) {
+                    Some((c, b)) => (Some(c), Some(b)),
+                    None => (None, None),
                 }
-                _ => (None, None),
-            };
+            }
+            _ => (None, None),
+        };
         let yc = YeuCauOwned {
             device: dev.path.clone(),
             total_byte: dev.size,
@@ -877,6 +896,7 @@ impl<B: AuthBackend> HttpView<B> {
             core_img: legacy_core,
             boot_img_440: legacy_boot,
             intent,
+            boot_timeout_seconds: boot_timeout,
             // Volume dich cua `Sidecar` do `assess` chon (rong nhat du cho) — truyen
             // xuong de tang ghi biet chep vao dau.
             mount: if intent == device::Intent::Sidecar {
@@ -1510,7 +1530,12 @@ mod tests {
         assert!(js.contains("device/poll"), "js thieu device/poll");
         assert!(js.contains("api/auth"), "js thieu api/auth");
         // Route tinh tra dung content-type.
-        let css = v.handle(&req_h("GET", "/app.css", "", &[("host", "localhost:18766")]));
+        let css = v.handle(&req_h(
+            "GET",
+            "/app.css",
+            "",
+            &[("host", "localhost:18766")],
+        ));
         assert_eq!(css.status, 200);
         assert!(css.content_type.starts_with("text/css"));
         assert!(!css.body.is_empty());
@@ -1554,6 +1579,31 @@ mod tests {
         assert!(h.contains("id=\"qbar\""), "thieu thanh tien trinh");
         assert!(js.contains("$('qbar').max"), "thieu dat qbar.max");
         assert!(js.contains("$('qbar').value"), "thieu dat qbar.value");
+    }
+
+    /// `OD-174` (owner): menu boot có ô nhập số giây, mặc định **3**, và giá
+    /// trị đó phải đi lên `POST /api/job/start` dưới khoá `boot_timeout`.
+    #[test]
+    fn index_html_has_boot_timeout_control_defaulting_to_three() {
+        let h = index_html();
+        let js = app_js();
+        assert!(h.contains("id=\"btimeout\""), "thieu o nhap timeout");
+        assert!(
+            h.contains("id=\"btimeout\" type=\"number\" min=\"1\" max=\"300\" value=\"3\""),
+            "o timeout phai la number 1..300 va mac dinh 3"
+        );
+        assert!(
+            h.contains("data-i18n=\"boot_timeout\""),
+            "nhan o timeout phai qua i18n"
+        );
+        assert!(
+            h.contains("data-i18n=\"boot_timeout_hint\""),
+            "thieu dong giai thich (Windows van mac dinh)"
+        );
+        assert!(
+            js.contains("boot_timeout: Number(($('btimeout') || {}).value) || 3"),
+            "gia tri o timeout phai di len job/start"
+        );
     }
 
     #[test]
@@ -1790,7 +1840,10 @@ mod tests {
         let js = app_js();
         assert!(h.contains("id=\"devlist\""), "thieu danh sach thiet bi");
         assert!(js.contains("/api/devices"), "thieu loi goi /api/devices");
-        assert!(h.contains("id=\"cf1\"") && h.contains("id=\"cf2\""), "thieu xac nhan 2 buoc");
+        assert!(
+            h.contains("id=\"cf1\"") && h.contains("id=\"cf2\""),
+            "thieu xac nhan 2 buoc"
+        );
     }
 
     #[test]

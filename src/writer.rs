@@ -82,7 +82,13 @@ pub enum WriteAction {
     /// `\EFI\BOOT\BOOTX64.EFI` (`OD-148` đo trên OVMF x86_64: tự nạp, NVRAM mới,
     /// không boot entry). Ghi ké lên ổ hệ thống thì **bắt buộc** có entry, nếu
     /// không máy vẫn khởi động vào OS cũ.
-    BootEntry { disk_number: u32, path: String },
+    BootEntry {
+        disk_number: u32,
+        path: String,
+        /// Số giây menu boot chờ (`bcdedit /timeout`). Mặc định 3 — đủ để chọn
+        /// entry Creator khi Windows hỏng, không bắt chờ lâu (`OD-174`).
+        timeout_seconds: u32,
+    },
     /// **Ghi ké** nội dung media vào một volume **đã gắn** (`OD-171`, owner
     /// chốt hướng A).
     ///
@@ -195,6 +201,7 @@ pub fn build_script(
         // OD-172: dung lai DUNG quyet dinh goc. Khong dat `now.system_disk`
         // (se tu bat chot va vo hieu hoa no).
         allow_system_disk_sidecar: plan.allow_system_disk_sidecar,
+        boot_timeout_seconds: plan.boot_timeout_seconds,
     })
     .map_err(WriteError::Refused)?;
 
@@ -231,6 +238,8 @@ pub fn build_script(
                 boot_entry = Some(WriteAction::BootEntry {
                     disk_number: n,
                     path: String::new(), // caller dien qua `files`
+                    // `OD-174`: GUI chon so giay; mac dinh 3.
+                    timeout_seconds: plan.boot_timeout_seconds,
                 });
                 // Ghi ke thi noi dung phai nam trong volume DA GAN — dung volume
                 // `plan_write` da chon (volume trong nhat con du cho).
@@ -362,6 +371,7 @@ mod tests {
             device: d,
             intent,
             allow_system_disk_sidecar: cho,
+            boot_timeout_seconds: 3,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: bytes,
@@ -402,6 +412,7 @@ mod tests {
             steps: sidecar.steps.clone(),
             warnings: vec![],
             allow_system_disk_sidecar: false,
+            boot_timeout_seconds: 3,
         };
         let e = build_script(&forged, &sysdisk(), &sample_files()).unwrap_err();
         assert!(
@@ -461,6 +472,7 @@ mod tests {
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,
             allow_system_disk_sidecar: true,
+            boot_timeout_seconds: 3,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::NoMountedVolume);
@@ -478,6 +490,7 @@ mod tests {
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,
             allow_system_disk_sidecar: false,
+            boot_timeout_seconds: 3,
         })
         .unwrap_err();
         assert_eq!(e, Refusal::SystemDiskSidecarNotAllowed);

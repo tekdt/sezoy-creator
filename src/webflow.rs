@@ -486,6 +486,7 @@ mod tests {
             device_bi_de_assign_ky_tu: None,
             intent: crate::device::Intent::WholeDevice,
             mount: None,
+            boot_timeout_seconds: 3,
         };
         let mut f = WebFlow::moi();
         let id = f.bat_dau_ghi_dia(yc).unwrap();

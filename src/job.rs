@@ -310,6 +310,8 @@ pub struct YeuCauOwned {
     /// Volume dich khi `intent == Sidecar` (`C:\`, `/boot/efi`). Bo qua khi
     /// `WholeDevice`.
     pub mount: Option<String>,
+    /// `OD-174`: so giay menu boot cho. `0` => mac dinh 3 (xem `executor`).
+    pub boot_timeout_seconds: u32,
 }
 
 impl YeuCauOwned {
@@ -360,7 +362,7 @@ where
         // `OD-173`: chep xong moi tao BOOT ENTRY — entry tro toi file vua chep.
         // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
         // `{bootmgr} path`). Chay qua `executor` de dung chung ba lop chot.
-        if let Err(e) = tao_boot_entry(mount, store) {
+        if let Err(e) = tao_boot_entry(mount, yc.boot_timeout_seconds, store) {
             store.dat_loi(&e);
             return Err(WorkflowError::Loi(e));
         }
@@ -386,7 +388,7 @@ where
 /// Trả `Err` kèm lý do thật khi không tạo được — job phải báo lỗi, không được
 /// coi "chép file xong" là đủ.
 #[cfg(not(target_os = "linux"))]
-fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
+fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result<(), String> {
     // `device_path` o day la DIEM GAN (Sidecar), khong phai `\.\PhysicalDriveN`.
     let script = crate::writer::WriteScript {
         device_id: format!("sidecar:{mount}"),
@@ -396,6 +398,7 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
         post: vec![crate::writer::WriteAction::BootEntry {
             disk_number: 0,
             path: String::new(),
+            timeout_seconds,
         }],
         payload_bytes: 0,
         warnings: Vec::new(),
@@ -410,7 +413,7 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
             volumes: Vec::new(),
         })
     };
-    let run = |c: &[String]| -> Result<(), String> {
+    let run = |c: &[String]| -> Result<String, String> {
         let (prog, args) = c.split_first().ok_or("lenh rong")?;
         let out = std::process::Command::new(prog)
             .args(args)
@@ -418,7 +421,8 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
             .map_err(|e| format!("chay {prog}: {e}"))?;
         if out.status.success() {
             store.dat_tien_do_cay(1, 1);
-            Ok(())
+            // `bcdedit /create` in GUID ra stdout — phai chuyen tiep, khong nuot.
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
@@ -431,7 +435,7 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
 
 /// Trên Linux, boot entry đi qua `efibootmgr` trong `executor` — cùng chốt.
 #[cfg(target_os = "linux")]
-fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
+fn tao_boot_entry(mount: &str, timeout_seconds: u32, store: &JobStore) -> Result<(), String> {
     let script = crate::writer::WriteScript {
         device_id: format!("sidecar:{mount}"),
         device_path: mount.to_string(),
@@ -440,6 +444,7 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
         post: vec![crate::writer::WriteAction::BootEntry {
             disk_number: 0,
             path: String::new(),
+            timeout_seconds,
         }],
         payload_bytes: 0,
         warnings: Vec::new(),
@@ -454,7 +459,7 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
             volumes: Vec::new(),
         })
     };
-    let run = |c: &[String]| -> Result<(), String> {
+    let run = |c: &[String]| -> Result<String, String> {
         let (prog, args) = c.split_first().ok_or("lenh rong")?;
         let out = std::process::Command::new(prog)
             .args(args)
@@ -462,7 +467,8 @@ fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
             .map_err(|e| format!("chay {prog}: {e}"))?;
         if out.status.success() {
             store.dat_tien_do_cay(1, 1);
-            Ok(())
+            // `bcdedit /create` in GUID ra stdout — phai chuyen tiep, khong nuot.
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
@@ -674,6 +680,7 @@ mod tests {
             boot_img_440: None,
             intent: crate::device::Intent::WholeDevice,
             mount: None,
+            boot_timeout_seconds: 3,
         }
     }
 

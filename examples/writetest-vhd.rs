@@ -249,6 +249,7 @@ fn main() {
         payload_bytes: PAYLOAD_BODY.len() as u64,
         // OD-172: vi du nay khong ghi ke len dia he thong.
         allow_system_disk_sidecar: false,
+        boot_timeout_seconds: 3,
     })
     .expect("plan_write phai cho qua");
 
@@ -286,7 +287,7 @@ fn main() {
     };
 
     // `run`: chay `diskpart /s` nhu executor sinh ra.
-    let run = |cmd: &[String]| -> Result<(), String> {
+    let run = |cmd: &[String]| -> Result<String, String> {
         let out = Command::new(&cmd[0])
             .args(&cmd[1..])
             .output()
@@ -297,7 +298,7 @@ fn main() {
             String::from_utf8_lossy(&out.stderr)
         );
         if out.status.success() && !text.contains("Virtual Disk Service error") {
-            Ok(())
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             Err(text.trim().replace('\n', " | "))
         }

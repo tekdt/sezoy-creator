@@ -90,6 +90,8 @@
     "mode_sidecar": "复制到 {mount}，不动分区",
     "mode_whole_device": "创建新分区表（会格式化）",
     "confirm2_sidecar": "我确认这只复制文件，不格式化任何分区",
-    "verdict_system_disk": "系统磁盘 — 已拒绝（永不写入）"
+    "verdict_system_disk": "系统磁盘 — 已拒绝（永不写入）",
+    "boot_timeout": "引导菜单超时（秒）",
+    "boot_timeout_hint": "Windows 仍为默认项。仅在 N 秒内显示菜单，以便 Windows 故障时选择 Creator 项。"
   }
 }

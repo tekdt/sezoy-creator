@@ -69,7 +69,8 @@ pub struct Report {
 ///
 /// * `probe` — đọc lại thiết bị tại chỗ. `None` ⇒ **dừng ngay** (không đọc
 ///   được trạng thái thì không được phép ghi).
-/// * `run` — chạy một lệnh ngoài; `Err` kèm mô tả khi mã thoát khác 0.
+/// * `run` — chạy một lệnh ngoài, trả **stdout** (cần cho `bcdedit /create`,
+///   lệnh in ra GUID của entry vừa tạo); `Err` kèm mô tả khi mã thoát khác 0.
 /// * `ghi` — **ghi bảng phân vùng + nội dung qua offset byte** (thuần Rust,
 ///   không gán ký tự ổ đĩa). Nhận `(đường dẫn thiết bị, số byte phân vùng)`.
 ///   Nội dung cụ thể do tầng trên đóng lại trong closure — tầng này không cần
@@ -78,7 +79,7 @@ pub struct Report {
 pub fn execute(
     script: &WriteScript,
     probe: &dyn Fn() -> Option<Device>,
-    run: &dyn Fn(&[String]) -> Result<(), String>,
+    run: &dyn Fn(&[String]) -> Result<String, String>,
     write: &dyn Fn(&str, u64) -> Result<(), String>,
     dry_run: bool,
 ) -> Result<Report, ExecError> {
@@ -125,7 +126,7 @@ pub fn execute(
 fn exec_action(
     a: &WriteAction,
     script: &WriteScript,
-    run: &dyn Fn(&[String]) -> Result<(), String>,
+    run: &dyn Fn(&[String]) -> Result<String, String>,
     write: &dyn Fn(&str, u64) -> Result<(), String>,
     dry_run: bool,
     rep: &mut Report,
@@ -160,7 +161,11 @@ fn exec_action(
                 reason,
             })
         }
-        WriteAction::BootEntry { disk_number, .. } => {
+        WriteAction::BootEntry {
+            disk_number,
+            timeout_seconds,
+            ..
+        } => {
             // Kenh ghi boot entry PHU THUOC NEN. Tren USB thi KHONG can entry
             // (firmware tu do `\EFI\BOOT\BOOTX64.EFI` — do o OD-148); chi ghi
             // ke len o he thong moi bat buoc.
@@ -191,83 +196,120 @@ fn exec_action(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                // Windows: `bcdedit` sửa **BCD store**, nên bị giới hạn chặt
-                // (`OD-173`). Ba lớp chốt, thiếu một lớp là từ chối:
+                // Windows: Creator chay tren **Windows full** (`OD-174`) — owner
+                // chot pham vi: *"Nó chỉ hoạt động trên Windows full để ghi ổ
+                // đĩa/phân vùng thôi"* — va chi **THEM MOT entry** tro volume da
+                // ghi ke, dat SAU entry Windows.
                 //
-                //  1. Người vận hành phải bật `SEZOY_ALLOW_BOOT_ENTRY=1`.
-                //  2. `{bootmgr}` của máy hiện tại phải KHÔNG tồn tại — tức là
-                //     đang chạy WinPE, không phải Windows cài đặt. Trên Windows
-                //     cài đặt, mọi lệnh sẽ đụng boot của chính máy ⇒ từ chối.
-                //  3. Luôn dùng `/store <BCD>` trỏ vào store của media đã ghi;
-                //     KHÔNG BAO GIỜ gọi `bcdedit` không có `/store`.
+                // Bat bien (owner chot):
+                //  1. KHONG dat `{bootmgr} path`, KHONG dua entry nao len truoc
+                //     ⇒ entry mac dinh VAN la Windows.
+                //  2. Chi doi `timeout` = N giay (mac dinh 3) de menu hien ra,
+                //     nguoi dung chon duoc entry Creator khi Windows hong.
+                //  3. Entry Creator dat SAU (`displayorder ... /addlast`).
+                //  4. Can xac nhan tuong minh: `SEZOY_ALLOW_BOOT_ENTRY=1` (cham
+                //     BCD cua may). Duong san pham dat bien nay vi nguoi dung da
+                //     bam xac nhan tren GUI.
+                //
+                // Entry la `bootapp` tro THANG file EFI tren volume da chep —
+                // KHONG `bcdboot` (bcdboot sinh them bootloader + entry rieng,
+                // qua muc so voi yeu cau "them mot entry").
                 let _ = disk_number;
+                let Some(mount) = boot_entry_mount(&script.device_path) else {
+                    return Err(ExecError::Unsupported(
+                        "khong suy duoc diem gan cua media — khong ghi mu".to_string(),
+                    ));
+                };
+                let timeout = (*timeout_seconds).max(1);
                 rep.steps.push(format!(
-                    "boot entry UEFI bang bcdedit /store {BOOT_ENTRY_EFI_PATH} ({})",
-                    script.device_path
+                    "them entry Creator tro {mount}{BOOT_ENTRY_EFI_PATH} (sau Windows), timeout {timeout}s"
                 ));
                 if dry_run {
                     return Ok(());
                 }
                 if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
                     return Err(ExecError::Unsupported(
-                        "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (chi dung trong may ao/lab, OD-173)".to_string(),
+                        "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (OD-174)".to_string(),
                     ));
                 }
-                let (co_bootmgr, _out) = run_capture(&[
-                    "bcdedit".to_string(),
-                    "/enum".to_string(),
-                    "{bootmgr}".to_string(),
-                ])
-                .map_err(|s| ExecError::CommandFailed {
-                    command: "bcdedit /enum {bootmgr}".to_string(),
-                    status: s,
-                })?;
-                if co_bootmgr {
-                    return Err(ExecError::Unsupported(
-                        "DANG CHAY TREN WINDOWS CAI DAT ({bootmgr} ton tai) — TU CHOI sua boot cua may nay (OD-172/OD-173)".to_string(),
-                    ));
-                }
-                let Some(mount) = boot_entry_mount(&script.device_path) else {
-                    return Err(ExecError::Unsupported(
-                        "khong suy duoc diem gan cua media — khong ghi mu".to_string(),
-                    ));
-                };
-                // CACH CUA SAN PHAM (`WinPE/Modules/_WORKFLOW.au3:687-707`):
-                // `bcdboot` ghi vao NVRAM THAT cua firmware — do la ly do con
-                // phai co `SEZOY_ALLOW_BOOT_ENTRY` (kiem o tren).
-                // `bcdboot <ESP> /f UEFI` tao bootloader + entry firmware, roi
-                // `{fwbootmgr} displayorder {bootmgr} /addfirst` dua len dau.
-                //
-                // KHONG dat `{bootmgr} path` — do la ghi de Windows Boot
-                // Manager cua MAY, dung cai ma OD-172 cam (`OD-173` sua lai).
-                let bcdboot = vec![
+                // (1) Tao entry — `run_capture` de lay GUID vua tao. Moi lenh
+                // `bcdedit` phai qua `cmd /c` (goi thang qua `CreateProcess` bi
+                // tu choi — bay da do o `OD-173`).
+                let create = vec![
                     "cmd".to_string(),
                     "/c".to_string(),
-                    "bcdboot".to_string(),
-                    format!("{mount}Windows"),
-                    "/s".to_string(),
-                    mount.clone(),
-                    "/f".to_string(),
-                    "UEFI".to_string(),
+                    "bcdedit".to_string(),
+                    "/create".to_string(),
+                    "/d".to_string(),
+                    BOOT_ENTRY_DESCRIPTION.to_string(),
+                    "/application".to_string(),
+                    "bootapp".to_string(),
                 ];
-                run(&bcdboot).map_err(|s| ExecError::CommandFailed {
-                    command: bcdboot.join(" "),
+                let out = run(&create).map_err(|s| ExecError::CommandFailed {
+                    command: create.join(" "),
                     status: s,
                 })?;
+                let guid = boot_entry_guid(&out).ok_or_else(|| ExecError::CommandFailed {
+                    command: create.join(" "),
+                    status: format!("khong doc duoc GUID trong output: {}", out.trim()),
+                })?;
+                // (2) Tro entry toi volume da chep + file EFI cua media. Hai lenh
+                // RIENG (khong gop) de thong bao loi chi dung tham so hong.
+                // `bcdedit /set` chi nhan GUID co ngoac nhon (`{...}`) — do
+                // that trong VM: thieu ngoac => "The specified entry is not
+                // valid". `boot_entry_guid` tra GUID tran nen boc lai o day.
+                let braced = format!("{{{guid}}}");
+                for args in [
+                    [
+                        "/set".to_string(),
+                        braced.clone(),
+                        "device".to_string(),
+                        format!("partition={mount}"),
+                    ],
+                    [
+                        "/set".to_string(),
+                        braced.clone(),
+                        "path".to_string(),
+                        BOOT_ENTRY_EFI_PATH.to_string(),
+                    ],
+                ] {
+                    let mut cmd = vec!["cmd".to_string(), "/c".to_string(), "bcdedit".to_string()];
+                    cmd.extend(args);
+                    run(&cmd).map_err(|s| ExecError::CommandFailed {
+                        command: cmd.join(" "),
+                        status: s,
+                    })?;
+                }
+                // (3) Entry vao CUOI danh sach boot ⇒ Windows van mac dinh.
                 let order = vec![
                     "cmd".to_string(),
                     "/c".to_string(),
                     "bcdedit".to_string(),
                     "/set".to_string(),
-                    "{fwbootmgr}".to_string(),
-                    "displayorder".to_string(),
                     "{bootmgr}".to_string(),
-                    "/addfirst".to_string(),
+                    "displayorder".to_string(),
+                    braced.clone(),
+                    "/addlast".to_string(),
                 ];
                 run(&order).map_err(|s| ExecError::CommandFailed {
                     command: order.join(" "),
                     status: s,
-                })
+                })?;
+                // (4) Menu hien N giay. Chi doi `timeout`, KHONG doi `default`
+                // (van la `{current}` = Windows).
+                let menu = vec![
+                    "cmd".to_string(),
+                    "/c".to_string(),
+                    "bcdedit".to_string(),
+                    "/timeout".to_string(),
+                    timeout.to_string(),
+                ];
+                run(&menu)
+                    .map(|_| ())
+                    .map_err(|s| ExecError::CommandFailed {
+                        command: menu.join(" "),
+                        status: s,
+                    })
             }
         }
     }
@@ -295,6 +337,29 @@ fn exec_action(
 /// `/`) — nối chuỗi thủ công với `\` và ghim bằng test.
 pub const BOOT_ENTRY_EFI_PATH: &str = r"\EFI\BOOT\BOOTX64.EFI";
 
+/// Tên hiển thị của entry Creator trong menu boot Windows (`OD-174`).
+pub const BOOT_ENTRY_DESCRIPTION: &str = "SEZOY Bootstrap";
+
+/// Bóc GUID mà `bcdedit /create` in ra.
+///
+/// Dạng đo được: `The entry {12345678-1234-1234-1234-123456789abc} was
+/// successfully created.` — GUID **luôn** nằm trong `{...}` **đầu tiên** của
+/// dòng đầu; dòng sau (`The operation completed successfully.`) không chứa GUID.
+/// Trả `None` khi không thấy ⇒ caller **dừng**, không đoán.
+#[cfg(not(target_os = "linux"))]
+pub fn boot_entry_guid(output: &str) -> Option<String> {
+    let start = output.find('{')? + 1;
+    let end = output[start..].find('}')? + start;
+    let guid = output[start..end].trim();
+    // GUID chuẩn 36 ký tự (`8-4-4-4-12`). Sai khuôn ⇒ coi như không đọc được.
+    let ok = guid.len() == 36
+        && guid.chars().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    ok.then(|| guid.to_string())
+}
+
 /// Điểm gắn (kèm dấu phân cách cuối) của **ESP trên media đã ghi** — đích của
 /// `bcdboot /s` (`OD-173`).
 ///
@@ -310,29 +375,11 @@ pub fn boot_entry_mount(device_path: &str) -> Option<String> {
         return None;
     }
     let sep = std::path::MAIN_SEPARATOR;
-    let base = mount.trim_end_matches(|c| c == '\\' || c == '/');
+    let base = mount.trim_end_matches(['\\', '/']);
     if base.is_empty() {
         return None;
     }
     Some(format!("{base}{sep}"))
-}
-
-/// Chạy một lệnh Windows và **đọc stdout**, trả `(thanh_cong, stdout)`.
-///
-/// Dùng cho phép **dò trạng thái** trước khi ghi (ví dụ `bcdedit /enum
-/// {bootmgr}` để biết đang ở Windows cài đặt hay WinPE). Không dùng cho lệnh
-/// ghi — lệnh ghi đi qua `run` của nền tảng để tầng trên kiểm soát được.
-#[cfg(not(target_os = "linux"))]
-fn run_capture(cmd: &[String]) -> Result<(bool, String), String> {
-    let (prog, args) = cmd.split_first().ok_or("lenh rong")?;
-    let out = std::process::Command::new(prog)
-        .args(args)
-        .output()
-        .map_err(|e| format!("chay {prog}: {e}"))?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    ))
 }
 
 #[cfg(test)]
@@ -378,6 +425,7 @@ mod tests {
             device: d.clone(),
             intent: Intent::WholeDevice,
             allow_system_disk_sidecar: false,
+            boot_timeout_seconds: 3,
             is_admin: true,
             confirmations: crate::device::MIN_CONFIRMATIONS_WHOLE_DEVICE,
             payload_bytes: 4 * 1024 * 1024,
@@ -393,10 +441,14 @@ mod tests {
         write: RefCell<Vec<String>>,
     }
 
-    fn run_spy(spy: &Spy) -> impl Fn(&[String]) -> Result<(), String> + '_ {
+    fn run_spy(spy: &Spy) -> impl Fn(&[String]) -> Result<String, String> + '_ {
         move |c: &[String]| {
             spy.cmds.borrow_mut().push(c.join(" "));
-            Ok(())
+            // Tra GUID gia cho `bcdedit /create` de duong tao entry test duoc.
+            Ok(
+                "The entry {11111111-2222-3333-4444-555555555555} was successfully created."
+                    .to_string(),
+            )
         }
     }
 
@@ -512,7 +564,7 @@ mod tests {
     fn failing_write_stops_with_error() {
         let s = script_whole_dev(usb());
         let probe = || Some(usb());
-        let noop = |_c: &[String]| Ok(());
+        let noop = |_c: &[String]| Ok(String::new());
         let fail = |_d: &str, _b: u64| Err("o dia loi".to_string());
         let e = execute(&s, &probe, &noop, &fail, false).unwrap_err();
         assert!(matches!(e, ExecError::WriteFailed { .. }), "{e:?}");
@@ -541,9 +593,7 @@ mod tests {
     /// Đây là UEFI device path, không phải đường dẫn hệ điều hành. Ghim để ai
     /// đó không "sửa" nó thành `std::path::MAIN_SEPARATOR` (trên Linux sẽ ra
     /// `/`) — làm vậy thì firmware không tìm thấy file.
-    #[test]
-    /// `OD-173`: đường BCD store phải suy từ điểm gắn và KHÔNG bao giờ nhận
-    /// đường dẫn thiết bị thô (thiết bị thô không có store để sửa).
+    /// `OD-174`: điểm gắn suy được từ đường dẫn; thiết bị thô thì **không**.
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn boot_entry_mount_is_derived_from_a_mount_only() {
@@ -562,7 +612,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn boot_entry_is_refused_without_the_explicit_env() {
-        std::env::remove_var("SEZOY_ALLOW_BOOT_ENTRY");
+        let _guard = EnvGuard::unset("SEZOY_ALLOW_BOOT_ENTRY");
         let spy = Spy::default();
         let mut d = sysdisk();
         d.system_disk = false; // gia lap: media tren mot volume
@@ -574,6 +624,7 @@ mod tests {
             is_admin: true,
             confirmations: 0,
             payload_bytes: 4 * 1024 * 1024,
+            boot_timeout_seconds: 3,
         })
         .expect("phai cho qua");
         let s = crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc");
@@ -588,6 +639,8 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
     fn boot_entry_efi_path_always_uses_backslash_on_every_platform() {
         assert_eq!(BOOT_ENTRY_EFI_PATH, r"\EFI\BOOT\BOOTX64.EFI");
         assert!(
@@ -598,5 +651,179 @@ mod tests {
             BOOT_ENTRY_EFI_PATH.starts_with('\\'),
             "phai bat dau bang '\\': {BOOT_ENTRY_EFI_PATH}"
         );
+    }
+
+    // ---------------- `OD-174`: them MOT entry, Windows van mac dinh ----------
+
+    fn script_sidecar_mount(mount: &str, timeout: u32) -> WriteScript {
+        let mut d = usb();
+        d.path = mount.to_string();
+        let p = plan_write(&Request {
+            device: d.clone(),
+            intent: Intent::Sidecar,
+            allow_system_disk_sidecar: true,
+            is_admin: true,
+            confirmations: 0,
+            payload_bytes: 4 * 1024 * 1024,
+            boot_timeout_seconds: timeout,
+        })
+        .expect("Sidecar tren volume cho qua");
+        crate::writer::build_script(&p, &d, &files()).expect("phai dung duoc")
+    }
+
+    /// **Bất biến owner chốt (`OD-174`).** Bốn điều kiện, ghim từng lệnh:
+    ///
+    /// 1. Có `bcdedit /create ... /application bootapp` (một entry mới).
+    /// 2. Có `device partition=E:\` và `path \EFI\BOOT\BOOTX64.EFI` — trỏ vào
+    ///    **volume media**, không trỏ Windows.
+    /// 3. Có `{bootmgr} displayorder {GUID} /addlast` — đặt SAU Windows.
+    /// 4. Có `/timeout <N>` lấy từ GUI.
+    ///
+    /// Và **cấm tuyệt đối** hai thứ sẽ đụng boot Windows: `{bootmgr} path ...`
+    /// và `/addfirst`.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_adds_one_trailing_entry_and_never_touches_windows() {
+        let _guard = EnvGuard::set("SEZOY_ALLOW_BOOT_ENTRY", "1");
+        let spy = Spy::default();
+        let s = script_sidecar_mount("E:\\", 7);
+        let probe = || {
+            let mut d = usb();
+            d.path = "E:\\".into();
+            Some(d)
+        };
+        // `bcdedit /create` in GUID ra stdout — runner gia phai tra dung dang.
+        let run = |c: &[String]| -> Result<String, String> {
+            spy.cmds.borrow_mut().push(c.join(" "));
+            Ok(
+                "The entry {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} was successfully created."
+                    .to_string(),
+            )
+        };
+        let write = |_d: &str, _n: u64| Ok(());
+        execute(&s, &probe, &run, &write, false).expect("phai xong");
+
+        let cmds = spy.cmds.borrow();
+        let joined = cmds.join("\n");
+        assert!(
+            joined.contains("bcdedit /create /d SEZOY Bootstrap /application bootapp"),
+            "phai tao mot entry bootapp:\n{joined}"
+        );
+        assert!(
+            joined.contains("/set {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} device partition=E:\\"),
+            "entry phai tro volume media, khong tro Windows:\n{joined}"
+        );
+        assert!(
+            joined.contains(
+                "/set {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} path \\EFI\\BOOT\\BOOTX64.EFI"
+            ),
+            "entry phai tro file EFI cua media:\n{joined}"
+        );
+        assert!(
+            joined.contains(
+                "/set {bootmgr} displayorder {AAAABBBB-CCCC-DDDD-EEEE-FFFF00001111} /addlast"
+            ),
+            "entry phai dat SAU Windows:\n{joined}"
+        );
+        assert!(
+            joined.contains("bcdedit /timeout 7"),
+            "phai dat timeout tu GUI:\n{joined}"
+        );
+
+        // Cấm: hai lệnh này sẽ đổi boot mặc định / ghi đè Windows Boot Manager.
+        assert!(
+            !joined.contains("/addfirst"),
+            "KHONG duoc dua entry len truoc:\n{joined}"
+        );
+        assert!(
+            !joined.contains("{bootmgr} path"),
+            "KHONG duoc dat {{bootmgr}} path (ghi de Windows Boot Manager):\n{joined}"
+        );
+    }
+
+    /// Không có GUID ⇒ **dừng**, không được coi "tạo xong" rồi đi tiếp ghi bừa.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_aborts_when_create_prints_no_guid() {
+        let _guard = EnvGuard::set("SEZOY_ALLOW_BOOT_ENTRY", "1");
+        let spy = Spy::default();
+        let s = script_sidecar_mount("E:\\", 3);
+        let probe = || {
+            let mut d = usb();
+            d.path = "E:\\".into();
+            Some(d)
+        };
+        let run = |c: &[String]| -> Result<String, String> {
+            spy.cmds.borrow_mut().push(c.join(" "));
+            Ok("The operation completed successfully.".to_string())
+        };
+        let write = |_d: &str, _n: u64| Ok(());
+        let e = execute(&s, &probe, &run, &write, false).unwrap_err();
+        assert!(e.to_string().contains("GUID"), "{e}");
+        // Không được chạy bước `displayorder`/`timeout` khi chưa có GUID.
+        let joined = spy.cmds.borrow().join("\n");
+        assert!(!joined.contains("displayorder"), "{joined}");
+        assert!(!joined.contains("/timeout"), "{joined}");
+    }
+
+    /// `boot_entry_guid` chấp nhận dạng `bcdedit` in ra và **từ chối** chuỗi
+    /// rác — sai khuôn GUID thì trả `None` (không đoán).
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn boot_entry_guid_parses_only_a_real_guid() {
+        let ok = "The entry {03d45432-ee49-11f1-bdc7-000c298c5586} was successfully created.";
+        assert_eq!(
+            boot_entry_guid(ok).as_deref(),
+            Some("03d45432-ee49-11f1-bdc7-000c298c5586")
+        );
+        assert!(boot_entry_guid("The operation completed successfully.").is_none());
+        assert!(boot_entry_guid("The entry {not-a-guid} was created.").is_none());
+        assert!(boot_entry_guid("").is_none());
+    }
+
+    /// Biến môi trường là **toàn tiến trình** còn `cargo test` chạy test
+    /// song song ⇒ mọi test chạm `SEZOY_ALLOW_BOOT_ENTRY` phải đi qua khoá này,
+    /// nếu không test này bật cờ trong lúc test kia đang kiểm "thiếu cờ thì
+    /// từ chối" (hồi quy đã gặp).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Giữ khoá + đặt biến, **trả lại như cũ** kể cả khi panic.
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self {
+                key,
+                old,
+                _lock: lock,
+            }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self {
+                key,
+                old,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
     }
 }

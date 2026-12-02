@@ -245,6 +245,7 @@ fn main() {
         payload_bytes: payload,
         // OD-172: vi du nay khong ghi ke len dia he thong.
         allow_system_disk_sidecar: false,
+        boot_timeout_seconds: 3,
     })
     .expect("plan_write phai cho qua");
 
@@ -275,7 +276,7 @@ fn main() {
             volumes: vec![],
         })
     };
-    let run = |cmd: &[String]| -> Result<(), String> {
+    let run = |cmd: &[String]| -> Result<String, String> {
         let o = Command::new(&cmd[0])
             .args(&cmd[1..])
             .output()
@@ -286,7 +287,7 @@ fn main() {
             String::from_utf8_lossy(&o.stderr)
         );
         if o.status.success() && !text.contains("Virtual Disk Service error") {
-            Ok(())
+            Ok(String::from_utf8_lossy(&o.stdout).into_owned())
         } else {
             Err(text.trim().replace('\n', " | "))
         }
@@ -338,16 +339,17 @@ fn main() {
     // ma ta vua ghi, va cung la cach chung minh "khong can ky tu o dia".
     println!();
     println!("## KIEM: doc lai noi dung QUA OFFSET (khong mount)");
-    let missing = match sezoy_creator::ghidja::read_back_count(&format!(r"\\.\PhysicalDrive{dn}"), 0) {
-        Ok((so, total)) => {
-            println!("   doc lai: {so} file / {total} B");
-            0
-        }
-        Err(e) => {
-            println!("FAIL  khong doc lai duoc: {e}");
-            1
-        }
-    };
+    let missing =
+        match sezoy_creator::ghidja::read_back_count(&format!(r"\\.\PhysicalDrive{dn}"), 0) {
+            Ok((so, total)) => {
+                println!("   doc lai: {so} file / {total} B");
+                0
+            }
+            Err(e) => {
+                println!("FAIL  khong doc lai duoc: {e}");
+                1
+            }
+        };
     println!(
         "{}{} file tren phan vung",
         if missing == 0 { "PASS  " } else { "FAIL  " },

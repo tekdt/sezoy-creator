@@ -90,6 +90,8 @@
     "mode_sidecar": "chép vào {mount}, không đụng phân vùng",
     "mode_whole_device": "tạo bảng phân vùng mới (có format)",
     "confirm2_sidecar": "Tôi hiểu thao tác này chỉ chép file — không format phân vùng nào",
-    "verdict_system_disk": "đĩa hệ thống — từ chối (không bao giờ ghi)"
+    "verdict_system_disk": "đĩa hệ thống — từ chối (không bao giờ ghi)",
+    "boot_timeout": "Thời gian menu boot (giây)",
+    "boot_timeout_hint": "Windows vẫn là mục mặc định. Chỉ hiện menu N giây để chọn entry Creator khi Windows hỏng."
   }
 }
