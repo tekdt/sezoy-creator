@@ -583,6 +583,17 @@ pub const BOOT_ENTRY_DESCRIPTION: &str = "SEZOY Bootstrap";
 /// Tên phải **đặc trưng** để `del`/kiểm tra không nhầm với file hệ thống.
 pub const LEGACY_BOOTSECTOR_PATH: &str = r"\sezoy_legacy.bin";
 
+/// `OD-176`: tên file `core.img` trên volume sidecar (Legacy BIOS).
+///
+/// `bootmgr` nạp `LEGACY_BOOTSECTOR_PATH` (512 B); mã boot trong đó nạp sector
+/// đầu của **file này**, rồi `diskboot.S` đọc các sector còn lại theo
+/// blocklist — blocklist trỏ LBA thật của file, đo bằng
+/// `diskprobe::file_clusters`.
+///
+/// KHÔNG đặt ở `\bootmgr`/`\grldr`: đó là file của Windows/GRUB và ghi đè là
+/// chạm boot của máy (owner cấm tuyệt đối).
+pub const LEGACY_CORE_IMG_NAME: &str = "sezoy_grub_core.img";
+
 /// Bóc GUID mà `bcdedit /create` in ra.
 ///
 /// Dạng đo được: `The entry {12345678-1234-1234-1234-123456789abc} was

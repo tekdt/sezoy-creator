@@ -116,6 +116,11 @@ pub enum LegacyError {
     Io(String),
     /// `grub-mkimage` thất bại.
     MkImage(String),
+    /// `OD-176`: file `core.img` bị **phân mảnh** — blocklist GRUB một dãy
+    /// không mô tả được; phải dừng, không ghi bừa.
+    PhanManh { so_manh: usize, chi_tiet: String },
+    /// `OD-176`: blocklist dựng ra không trỏ đúng LBA của `core.img`.
+    BlocklistSai { mong_doi: u64, thuc_te: u64 },
 }
 
 impl core::fmt::Display for LegacyError {
@@ -135,6 +140,14 @@ impl core::fmt::Display for LegacyError {
             }
             LegacyError::Io(m) => write!(f, "loi vao/ra: {m}"),
             LegacyError::MkImage(m) => write!(f, "grub-mkimage: {m}"),
+            LegacyError::PhanManh { so_manh, chi_tiet } => write!(
+                f,
+                "core.img bi phan manh ({so_manh} manh): blocklist mot day khong dung duoc — {chi_tiet}"
+            ),
+            LegacyError::BlocklistSai { mong_doi, thuc_te } => write!(
+                f,
+                "blocklist sai: phai tro LBA {mong_doi}, dang tro {thuc_te}"
+            ),
         }
     }
 }
@@ -409,6 +422,207 @@ pub fn read_file(p: &str) -> Result<Vec<u8>, LegacyError> {
     })
 }
 
+/// **`OD-176` Legacy sidecar:** `core.img` nằm trong **volume thường** (không
+/// phải MBR gap / BIOS Boot Partition) ⇒ blocklist phải trỏ tới cluster thật
+/// của file, và boot sector phải tự nạp sector đầu từ LBA thật.
+///
+/// # Vì sao đọc `setup.c` của GRUB chứ không tự nghĩ
+///
+/// Bản trước của tôi giả định "blocklist chỉ có một dãy ⇒ từ chối file phân
+/// mảnh". **Sai.** Đọc `grub-2.16/util/setup.c:150-199` (`save_blocklists`):
+/// blocklist là **mảng 12 byte** nằm ở cuối sector đầu, `first_block` tại
+/// `512 - 12 = 0x1F4`, và `bl->block--` lùi dần khi file bị phân mảnh. Mỗi mục:
+///
+/// ```text
+/// 0  start   u64   LBA tuyệt đối
+/// 8  len     u16   số sector
+/// 10 segment u16   segment đích (tăng dần theo sector đã nạp)
+/// ```
+///
+/// `diskboot.S:366` bắt đầu từ mục CUỐI (thấp nhất) rồi cộng `+12` mỗi vòng,
+/// nên thứ tự trên đĩa là **từ cuối file lùi về đầu**. `segment` của mục đầu
+/// là `0x820` (kernel), mỗi `seclen` sector thì tăng `seclen << 5` paragraph
+/// (`setup.c:197`, `GRUB_DISK_SECTOR_BITS - 4`) — track 32 sector thì +`0x400`.
+///
+/// Sector đầu của `core.img` do `boot.img` nạp riêng (không nằm trong
+/// blocklist) — vì vậy blocklist mô tả phần từ sector thứ **1** trở đi, còn
+/// `segment` tính từ `0x820` (đó là mục ĐẦU, do `boot.img` đã nạp sector 0
+/// vào `0x8000`).
+///
+/// Với cluster: nếu file liên tục, mọi sector nằm ở một dãy và số mục là
+/// `ceil(512 × (len-1) / 65535)`; file phân mảnh thì gộp mảnh liền kề như
+/// `save_blocklists` (dòng 183-191).
+
+/// `GRUB_BOOT_MACHINE_KERNEL_SEG` — segment gốc của vùng kernel, tức nơi
+/// `boot.img` chép **sector đầu** của `core.img`
+/// (`GRUB_BOOT_MACHINE_KERNEL_ADDR = KERNEL_SEG << 4`).
+///
+/// ⚠️ **`0x800`, không phải `0x820`.** Đo trực tiếp trên `diskboot.img` thật:
+/// 12 byte cuối sector (offset `0x1F4`) là `start=2, len=0, segment=0x0820`;
+/// `diskboot.S` khai mục mặc định đó bằng `(GRUB_BOOT_MACHINE_KERNEL_SEG +
+/// 0x20)` ⇒ `KERNEL_SEG = 0x800`. Bản trước đặt `0x820` rồi **cộng thêm**
+/// `0x20` ⇒ `0x840`: `diskboot` chép kernel vào `0x8400` thay vì `0x8200`,
+/// để lại 512 byte rác ở `0x8200` và **lệch toàn bộ kernel** ⇒ entry Legacy
+/// BIOS nạp hỏng (`OD-176`, đo trong VM: rơi vào Automatic Repair).
+pub const KERNEL_SEG: u16 = 0x800;
+/// Số mục blocklist tối đa chứa được trong sector đầu — để lại chỗ cho phần
+/// kernel header (`GRUB_KERNEL_I386_PC_*`) mà `grub-mkimage` đã tính.
+///
+/// `grub-mkimage` đặt `len` ở mục cuối (`mkimage.c`, `num = 0` lúc đó) rồi
+/// `setup.c` điền; vùng an toàn cho ta là từ `0x1F4` lùi tới `0x200 − header`.
+/// Đo trên `core.img` thật (2 136 B): header kết thúc trước `0x1F4` rất xa.
+const BL_SLOT_BYTES: usize = 12;
+/// Offset đầu mảng blocklist trong sector đầu của `core.img`.
+const BL_FIRST: usize = 512 - BL_SLOT_BYTES;
+
+/// Dựng **boot sector 512 byte** cho file `core.img` nằm trên volume thường.
+///
+/// `boot_code` là 440 byte mã boot lấy từ `boot.img` của gói GRUB (phần chịu
+/// trách nhiệm nạp sector đầu của `core.img`, rồi `diskboot.S` đọc nốt theo
+/// blocklist).
+///
+/// `kernel_sector` của `boot.img` **bị ghi đè** bằng `lba_core` thật (file
+/// không nằm ngay sau MBR). `boot_drive` = `0xFF` để `boot.S:244` dùng `%dl`
+/// mà firmware truyền — không hardcode `0x80`.
+///
+/// Chữ ký `55AA` đặt tường minh: file này không có bảng phân vùng đi kèm.
+pub fn bootsector_cho_core_file(
+    boot_code: &[u8],
+    lba_core: u64,
+) -> Result<Vec<u8>, LegacyError> {
+    if boot_code.len() < 440 {
+        return Err(LegacyError::Io(format!(
+            "boot.img code phai >= 440 byte, duoc {}",
+            boot_code.len()
+        )));
+    }
+    let mut s = vec![0u8; 512];
+    s[..440].copy_from_slice(&boot_code[..440]);
+    s[KERNEL_SECTOR_LO..KERNEL_SECTOR_LO + 4]
+        .copy_from_slice(&((lba_core & 0xFFFF_FFFF) as u32).to_le_bytes());
+    s[KERNEL_SECTOR_HI..KERNEL_SECTOR_HI + 4]
+        .copy_from_slice(&(((lba_core >> 32) & 0xFFFF_FFFF) as u32).to_le_bytes());
+    s[BOOT_DRIVE_OFF] = BOOT_DRIVE_FIRMWARE;
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    Ok(s)
+}
+
+/// Một dãy **sector** liên tiếp trên đĩa mà `core.img` chiếm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManhCore {
+    /// LBA tuyệt đối (sector 512 B) của sector đầu mảnh.
+    pub lba: u64,
+    /// Số sector liên tiếp trong mảnh.
+    pub so_sector: u16,
+}
+
+/// Gộp các cluster (đã đổi sang LBA) thành **dãy liên tiếp** — đúng cách
+/// `save_blocklists` (`setup.c:183-191`) gộp hai mục khi liền nhau.
+///
+/// `lba_theo_sector` là LBA tuyệt đối của (các) sector của file, **đã bỏ
+/// sector 0** (sector đầu do `boot.img` nạp riêng). Mỗi phần tử được coi là
+/// một sector.
+///
+/// Trả `PhanManh` khi số dãy khiến blocklist tràn sector đầu, hoặc có mảnh
+/// `> u16::MAX` sector (không xảy ra với file ≤ 32 MiB, nhưng chặn tường minh).
+pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
+    if lba_theo_sector.is_empty() {
+        return Err(LegacyError::Io("blocklist rong".into()));
+    }
+    let mut manh: Vec<ManhCore> = Vec::with_capacity(8);
+    for &lba in lba_theo_sector {
+        let cuoi = manh.last().copied();
+        match cuoi {
+            // Nối vào mảnh trước nếu liền sector và chưa tràn `u16`.
+            Some(m) if m.lba + m.so_sector as u64 == lba && m.so_sector < u16::MAX => {
+                let last = manh.last_mut().expect("vua kiem");
+                last.so_sector += 1;
+            }
+            _ => manh.push(ManhCore { lba, so_sector: 1 }),
+        }
+    }
+    // Mỗi mục 12 byte nên địa chỉ vùng blocklist co lại theo số mục.
+    let dung = manh.len() * BL_SLOT_BYTES;
+    if BL_FIRST + BL_SLOT_BYTES > 512 || dung > BL_FIRST {
+        return Err(LegacyError::PhanManh {
+            so_manh: manh.len(),
+            chi_tiet: format!(
+                "{dung} byte blocklist > {BL_FIRST} byte còn trống trong sector đầu"
+            ),
+        });
+    }
+    Ok(manh)
+}
+
+/// Vá **cả mảng blocklist** của `core.img` theo các mảnh thật trên đĩa.
+///
+/// Thứ tự ghi: mục **đầu** tiên (LBA thấp nhất của mảng, `0x1F4`) là mảnh
+/// **CUỐI** của file — vì `diskboot.S` đọc từ `LOCAL(firstlist)` rồi `+12`,
+/// còn `setup.c` thì điền `bl->block` từ `first_block` **lùi xuống**.
+pub fn patch_blocklist_nhieu_manh(
+    core: &mut [u8],
+    manh: &[ManhCore],
+) -> Result<(), LegacyError> {
+    if core.len() < 512 {
+        return Err(LegacyError::Io(format!(
+            "core.img phai >= 1 sector, duoc {} byte",
+            core.len()
+        )));
+    }
+    if manh.is_empty() {
+        return Err(LegacyError::Io("khong co manh nao".into()));
+    }
+    let dung = manh.len() * BL_SLOT_BYTES;
+    if dung > BL_FIRST {
+        return Err(LegacyError::PhanManh {
+            so_manh: manh.len(),
+            chi_tiet: format!("{dung} byte > {BL_FIRST} byte con trong"),
+        });
+    }
+    // Segment tăng 0x200 mỗi 32 sector — đúng `setup.c:196`.
+    let mut seg = KERNEL_SEG + 0x20;
+    // `diskboot.S` đọc mục 0x1F4 trước rồi lùi 12 byte ⇒ mục 0x1F4 là mảnh
+    // ĐẦU của file, các mục sau nằm ở offset THẤP hơn.
+    for (i, m) in manh.iter().enumerate() {
+        let slot = BL_FIRST - i * BL_SLOT_BYTES;
+        if slot < 8 + 2 {
+            return Err(LegacyError::PhanManh {
+                so_manh: manh.len(),
+                chi_tiet: "blocklist lui qua dau sector core.img".into(),
+            });
+        }
+        core[slot..slot + 8].copy_from_slice(&m.lba.to_le_bytes());
+        core[slot + 8..slot + 10].copy_from_slice(&m.so_sector.to_le_bytes());
+        core[slot + 10..slot + 12].copy_from_slice(&seg.to_le_bytes());
+        seg = seg.saturating_add((m.so_sector as u16) << 5);
+    }
+    // KHÔNG ghi thêm "mục kết thúc": `grub-mkimage` để `len = 0` cho phần
+    // sau mục đã dùng (vùng đệm vốn toàn 0), và `diskboot.S` thoát vòng khi
+    // `len == 0`. Ghi đè vào đây là xoá `len` của CHÍNH mục vừa vá.
+    Ok(())
+}
+
+/// Kiểm blocklist vừa vá bằng chính byte trên đĩa: từng mục phải khớp mảnh.
+pub fn kiem_blocklist(core: &[u8], manh: &[ManhCore]) -> Result<(), LegacyError> {
+    if core.len() < 512 {
+        return Err(LegacyError::Io("core.img qua nho".into()));
+    }
+    for (i, m) in manh.iter().enumerate() {
+        let slot = BL_FIRST - i * BL_SLOT_BYTES;
+        let lba = u64::from_le_bytes(core[slot..slot + 8].try_into().unwrap());
+        let len = u16::from_le_bytes(core[slot + 8..slot + 10].try_into().unwrap());
+        if lba != m.lba || len != m.so_sector {
+            // (thong bao dung byte that, de chan doan nhanh)
+            return Err(LegacyError::BlocklistSai {
+                mong_doi: m.lba,
+                thuc_te: lba,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Ghi `core.img` vào sector đầu của phân vùng BIOS Boot (**trước** khi gọi
 /// [`nhung_legacy`], vì hàm đó đọc lại từ đĩa để patch).
 pub fn write_core_img<D: Write + Seek>(
@@ -602,5 +816,118 @@ mod tests {
             before,
             "khong duoc ghi khi thieu phan vung"
         );
+    }
+
+    // ---------------- `OD-176`: Legacy sidecar tren volume thuong -------------
+
+
+
+
+
+
+    // ------------- `OD-176`: blocklist sidecar (nhieu manh) -------------------
+
+    /// Boot sector phai mang **LBA that** cua core.img, khong phai `1` nhu
+    /// `boot.img` goc (file nam trong volume, khong nam sau MBR).
+    #[test]
+    fn bootsector_cho_file_dung_lba_that() {
+        let s = bootsector_cho_core_file(&boot_img_gia()[..440], (1u64 << 32) | 0x1234).unwrap();
+        assert_eq!(s.len(), 512);
+        assert_eq!(
+            u32::from_le_bytes(s[KERNEL_SECTOR_LO..KERNEL_SECTOR_LO + 4].try_into().unwrap()),
+            0x1234
+        );
+        assert_eq!(
+            u32::from_le_bytes(s[KERNEL_SECTOR_HI..KERNEL_SECTOR_HI + 4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(s[BOOT_DRIVE_OFF], BOOT_DRIVE_FIRMWARE, "phai de firmware chon dia");
+        assert_eq!((s[510], s[511]), (0x55, 0xAA));
+    }
+
+    #[test]
+    fn bootsector_refuses_short_boot_code() {
+        assert!(matches!(
+            bootsector_cho_core_file(&[0u8; 100], 2048),
+            Err(LegacyError::Io(_))
+        ));
+    }
+
+    /// File **lien tuc** ⇒ MOT manh, `len` = so sector - 1.
+    #[test]
+    fn gop_manh_gop_file_lien_tuc() {
+        let m = gop_manh(&[100, 101, 102, 103]).unwrap();
+        assert_eq!(m, vec![ManhCore { lba: 100, so_sector: 4 }]);
+    }
+
+    /// File **phan manh** ⇒ nhieu manh, moi manh giu so sector cua no.
+    #[test]
+    fn gop_manh_giu_file_phan_manh() {
+        let m = gop_manh(&[100, 101, 500, 501, 502, 900]).unwrap();
+        assert_eq!(
+            m,
+            vec![
+                ManhCore { lba: 100, so_sector: 2 },
+                ManhCore { lba: 500, so_sector: 3 },
+                ManhCore { lba: 900, so_sector: 1 },
+            ]
+        );
+    }
+
+    /// Vá blocklist nhieu manh: muc CUOI cua mang la manh DAU cua file.
+    /// Doc lai phai ra dung tung manh.
+    #[test]
+    fn patch_nhieu_manh_ghi_nguoc_va_kiem_lai() {
+        let manh = [
+            ManhCore { lba: 100, so_sector: 2 },
+            ManhCore { lba: 500, so_sector: 3 },
+        ];
+        let mut core = vec![0u8; 1024];
+        patch_blocklist_nhieu_manh(&mut core, &manh).unwrap();
+        kiem_blocklist(&core, &manh).unwrap();
+        // `diskboot.S` đọc `firstlist` (0x1F4) TRƯỚC rồi `subw $12, %di`
+        // (lùi 12 byte) mỗi vòng ⇒ mục 0x1F4 là mảnh ĐẦU của file.
+        let first = BL_FIRST;
+        assert_eq!(
+            u64::from_le_bytes(core[first..first + 8].try_into().unwrap()),
+            100,
+            "muc 0x1F4 phai la manh DAU cua file"
+        );
+        assert_eq!(u16::from_le_bytes(core[first + 8..first + 10].try_into().unwrap()), 2);
+        // Mục kế tiếp nằm LÙI 12 byte.
+        let second = BL_FIRST - 12;
+        assert_eq!(u64::from_le_bytes(core[second..second + 8].try_into().unwrap()), 500);
+        // Segment: mảnh đầu vào 0x820; mảnh sau cộng `so_sector << 5`.
+        let seg_dau = u16::from_le_bytes(core[first + 10..first + 12].try_into().unwrap());
+        let seg_sau = u16::from_le_bytes(core[second + 10..second + 12].try_into().unwrap());
+        assert_eq!(seg_dau, KERNEL_SEG + 0x20);
+        // Ghim **số đo trên `diskboot.img` thật**: 12 byte cuối sector là
+        // `02 00 00 00 00 00 00 00 00 00 20 08` ⇒ `segment = 0x0820`.
+        // Nếu hằng số bị đổi, test này đỏ ngay chứ không để hỏng ở VM.
+        assert_eq!(seg_dau, 0x0820, "segment mục đầu phải khớp diskboot.img");
+        assert_eq!(KERNEL_SEG, 0x800, "boot.img nạp sector đầu vào 0x8000");
+        assert_eq!(seg_sau, KERNEL_SEG + 0x20 + (2 << 5));
+    }
+
+    /// Byte bi sua sau khi vá ⇒ `kiem_blocklist` bat duoc.
+    #[test]
+    fn kiem_blocklist_bat_byte_bi_sua() {
+        let manh = [ManhCore { lba: 100, so_sector: 2 }];
+        let mut core = vec![0u8; 1024];
+        patch_blocklist_nhieu_manh(&mut core, &manh).unwrap();
+        core[BL_FIRST] ^= 0xFF;
+        assert!(matches!(
+            kiem_blocklist(&core, &manh),
+            Err(LegacyError::BlocklistSai { .. })
+        ));
+    }
+
+    /// Qua nhieu manh ⇒ tu choi thay vi tran vao phan kernel header.
+    #[test]
+    fn gop_manh_tu_choi_khi_tran_vung() {
+        // 50 mảnh rời rạc ⇒ 600 byte > 500 byte trống trong sector đầu.
+        let roi: Vec<u64> = (0..50).map(|i| 1000 + i * 10).collect();
+        let e = gop_manh(&roi).unwrap_err();
+        assert!(matches!(e, LegacyError::PhanManh { .. }), "{e:?}");
     }
 }

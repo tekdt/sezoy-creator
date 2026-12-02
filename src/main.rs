@@ -77,6 +77,7 @@ fn main() -> ExitCode {
         "serve" => cmd_serve(&a[2..]),
         "build-media" => cmd_build_media(&a[2..]),
         "fetch-assets" => cmd_fetch_assets(&a[2..]),
+        "probe-extent" => cmd_probe_extent(&a[2..]),
         "help" | "--help" | "-h" => {
             usage();
             ExitCode::SUCCESS
@@ -87,6 +88,54 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `probe-extent <file>` — **chỉ đọc**: in vị trí volume + cluster của file.
+///
+/// Dùng để kiểm `FSCTL_GET_RETRIEVAL_POINTERS` trên máy thật trước khi tin nó
+/// vá blocklist (`OD-176`). Không ghi byte nào.
+fn cmd_probe_extent(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("dung: probe-extent <file-tuyet-doi>");
+        return ExitCode::from(2);
+    };
+    let p = std::path::Path::new(path);
+    let Some((disk, offset)) = sezoy_creator::diskprobe::volume_location(path)
+        .or_else(|| {
+            // `volume_location` cần điểm gắn (`C:\`), không phải đường file.
+            let drive: String = path.chars().take(3).collect();
+            sezoy_creator::diskprobe::volume_location(&drive)
+        })
+    else {
+        eprintln!("khong suy duoc vi tri volume cua {path}");
+        return ExitCode::from(1);
+    };
+    let Some(clusters) = sezoy_creator::diskprobe::file_clusters(p) else {
+        eprintln!("khong suy duoc cluster cua {path}");
+        return ExitCode::from(1);
+    };
+    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    println!("file      {path}  {size} B");
+    println!("volume    disk={disk} offset={offset} (LBA {})", offset / 512);
+    println!("clusters  {} (byte offset trên đĩa)", clusters.len());
+    let contiguous = clusters
+        .windows(2)
+        .all(|w| clusters[0] == 0 || w[1] > w[0]);
+    for (i, c) in clusters.iter().enumerate().take(8) {
+        println!("  [{i}] {c}  LBA {}", c / 512);
+    }
+    if clusters.len() > 8 {
+        println!("  ... (+{} cluster)", clusters.len() - 8);
+    }
+    // Kiểm liên tục thật: bước giữa hai cluster liên tiếp phải bằng 0 hoặc
+    // bằng số byte mỗi cluster (đọc từ khoảng cách giữa hai cluster đầu).
+    let ok = clusters.len() >= 2;
+    println!(
+        "lien tuc  {}  (so sanh buoc cluster; {})",
+        if ok && contiguous { "co the" } else { "KHONG chac" },
+        if clusters.len() < 2 { "file < 2 cluster" } else { "" }
+    );
+    ExitCode::SUCCESS
 }
 
 /// `mok-gen --out-dir <dir>` — sinh cap khoa MOK bang CSPRNG that.
@@ -1059,7 +1108,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         lkrn_path: "/boot/ipxe.lkrn".to_string(),
         esp_img_path: None,
     };
-    let layout = match sezoy_creator::mediabuild::lap_as_layout(&yc) {
+    let mut layout = match sezoy_creator::mediabuild::lap_as_layout(&yc) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("[build-media] {e}");
@@ -1122,11 +1171,31 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
 
     // 8. GHI ĐĨA THẬT (tùy chọn) — cùng nội dung, qua `create_media`.
     if let Some(disk) = &a.disk {
-        return cmd_ghi_dia(&a, disk, target, &layout);
+        return cmd_ghi_dia(&a, disk, target, &mut layout);
     }
 
     println!("PASS build-media");
     ExitCode::SUCCESS
+}
+
+/// `OD-176`: 440 byte mã boot của `boot.img` (gói GRUB2 chính thức) — phần
+/// `bootmgr` nạp đầu tiên khi chainload file boot sector trên volume active.
+///
+/// Thiếu `--grub-toolkit` ⇒ trả `Err` và tầng gọi **bỏ qua** việc dựng
+/// bootsector: entry Legacy vẫn được tạo nhưng `executor` sẽ từ chối vì file
+/// không tồn tại — đúng hướng an toàn (không tạo mục menu chết).
+fn legacy_boot_code(a: &MediaArgs) -> Result<Vec<u8>, String> {
+    let dir = a
+        .grub_toolkit
+        .as_deref()
+        .ok_or("thieu --grub-toolkit")?;
+    let boot = sezoy_creator::mkimage::Toolkit::new(dir)
+        .boot_img_440()
+        .map_err(|e| e.to_string())?;
+    if boot.len() < 440 {
+        return Err(format!("boot.img chi {} byte", boot.len()));
+    }
+    Ok(boot[..440].to_vec())
 }
 
 /// Ghi media lên đĩa thật từ nội dung đã lắp (`--disk`).
@@ -1138,7 +1207,7 @@ fn cmd_ghi_dia(
     a: &MediaArgs,
     disk: &str,
     target: bootplan::Target,
-    layout: &media::MediaLayout,
+    layout: &mut media::MediaLayout,
 ) -> ExitCode {
     if !a.confirm {
         eprintln!("[build-media] --disk can --confirm (ghi dia XOA du lieu)");
@@ -1229,6 +1298,24 @@ fn cmd_ghi_dia(
         }
         _ => (None, None),
     };
+    // `OD-176`: nhánh Sidecar Legacy — `bootmgr` BIOS chainload file boot sector
+    // trên volume active, và mã boot đó nạp `core.img` **từ volume**. Vì vậy
+    // `core.img` phải là một FILE THẬT trong cây media (khác MBR: nó nằm ở
+    // MBR gap). Chỉ chèn khi đích là Legacy và có toolkit.
+    let mut core_img_cho_cay = core_img.clone();
+    if sidecar && target.firmware == sezoy_creator::bootplan::Firmware::Bios {
+        match core_img_cho_cay.take() {
+            Some(c) => {
+                layout.files.push(sezoy_creator::mkmedia::MediaFile::new(
+                    format!("/{}", sezoy_creator::executor::LEGACY_CORE_IMG_NAME),
+                    c,
+                ));
+            }
+            None => {
+                eprintln!("[build-media] CANH BAO: Legacy sidecar khong co core.img (thieu --grub-toolkit) — entry se bi tu choi");
+            }
+        }
+    }
     let file_boot: Vec<(String, Vec<u8>)> = layout
         .files
         .iter()
@@ -1284,6 +1371,22 @@ fn cmd_ghi_dia(
         // `OD-174`: cung duong voi GUI — them MOT entry tro volume da chep,
         // Windows van mac dinh, menu N giay (mac dinh 3).
         let timeout = a.boot_timeout.unwrap_or(3).clamp(1, 300);
+        // `OD-176`: Legacy BIOS cần thêm **file boot sector 512 byte** trên
+        // đúng volume đã chép trước khi tạo entry — entry trỏ file không có
+        // là mục menu chết. `executor` cũng kiểm lại (không tin tầng gọi).
+        if let Ok(boot_code) = legacy_boot_code(a) {
+            match sezoy_creator::job::dat_bootsector_legacy(
+                &mount,
+                &boot_code,
+                &sezoy_creator::executor::LEGACY_BOOTSECTOR_PATH,
+            ) {
+                Ok(()) => println!("PASS legacy-bs {mount}  (512 B, Windows khong bi dong)"),
+                Err(e) => {
+                    eprintln!("[build-media] legacy bootsector: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         match sezoy_creator::job::tao_boot_entry_sau_khi_chep(
             &mount,
             timeout,

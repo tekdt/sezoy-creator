@@ -21,6 +21,51 @@ use super::{RawDisk, RawPartition, RawTable, RawVolume};
 /// Tiền tố thiết bị **ảo** không phải đích format.
 const VIRTUAL_PREFIXES: &[&str] = &["loop", "ram", "zram", "dm-", "md", "sr", "nbd", "fd"];
 
+/// `(đĩa, offset byte)` của volume chứa một điểm gắn.
+///
+/// Cùng vai trò với `win::volume_location`: tầng gọi cần biết phân vùng nằm ở
+/// đâu trên đĩa để tính LBA tuyệt đối cho blocklist (`OD-176`).
+///
+/// Linux: `stat(2)` trên điểm gắn → `st_dev` → `/sys/dev/block/<maj>:<min>` →
+/// resolve symlink ra `<đĩa>/<phân vùng>` → đọc `start` (đơn vị 512 byte) của
+/// phân vùng và `size` của đĩa. Thuần đọc `sysfs`, không shell-out.
+pub fn volume_location(mount: &str) -> Option<(u32, u64)> {
+    let st = std::fs::metadata(mount).ok()?;
+    let dev = std::os::unix::fs::MetadataExt::dev(&st);
+    let major = (dev >> 8) & 0xfff;
+    let minor = dev & 0xff;
+    let link = format!("/sys/dev/block/{major}:{minor}");
+    let real = fs::canonicalize(&link).ok()?;
+    // .../<đĩa>/<phân vùng>  — phân vùng luôn là một mục con của đĩa.
+    let part = real.file_name()?.to_string_lossy().into_owned();
+    let disk_dir = real.parent()?;
+    let disk = disk_dir.file_name()?.to_string_lossy().into_owned();
+    let start = read_num(&format!("/sys/block/{disk}/{part}/start"))?;
+    let disk_index = disk_index_of(&disk)?;
+    Some((disk_index, start * 512))
+}
+
+/// Số hiệu "đĩa" ổn định để ghép với `\.\PhysicalDriveN`/`/dev/sdX`.
+///
+/// Linux không có số đĩa như Windows; dùng `dev_t` của đĩa (major/minor) làm
+/// khoá. Nhánh Legacy sidecar không dùng số này để ghi (nó ghi qua điểm gắn),
+/// nên chỉ cần **nhất quán trong một lần chạy** — không cần ổn định qua reboot.
+fn disk_index_of(disk: &str) -> Option<u32> {
+    let text = fs::read_to_string(format!("/sys/block/{disk}/dev")).ok()?;
+    let (maj, min) = text.trim().split_once(':')?;
+    let maj: u32 = maj.parse().ok()?;
+    let min: u32 = min.parse().ok()?;
+    Some((maj << 12) | (min & 0xfff))
+}
+
+/// Vị trí **các cluster** của một file — Linux dùng `FIEMAP`.
+///
+/// Chưa nối: nhánh Legacy sidecar hiện chỉ cần trên Windows (Creator chạy trên
+/// Windows full, `OD-174`). Trả `None` tường minh thay vì đoán — caller dừng.
+pub fn file_clusters(_path: &std::path::Path) -> Option<Vec<u64>> {
+    None
+}
+
 /// Liệt kê mọi đĩa vật lý từ `/sys/block`. Chỉ đọc.
 pub fn enumerate() -> Result<Vec<RawDisk>, String> {
     let system = system_disk_name();
@@ -264,6 +309,11 @@ fn format_guid_le(bytes: &[u8]) -> String {
     )
 }
 
+
+/// Bytes mỗi cluster của volume — Linux chưa nối (`FIEMAP`), trả `None`.
+pub fn cluster_bytes_of(_mount: &str) -> Option<u64> {
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;

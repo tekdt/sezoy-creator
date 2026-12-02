@@ -10,3 +10,18 @@ use super::RawDisk;
 pub fn enumerate() -> Result<Vec<RawDisk>, String> {
     Err("enumerator dia chua co cho nen nay (chi Windows/Linux)".to_string())
 }
+
+/// Nền khác: chưa có đường đo vị trí volume.
+pub fn volume_location(_mount: &str) -> Option<(u32, u64)> {
+    None
+}
+
+/// Nền khác: chưa có đường đo cluster của file.
+pub fn file_clusters(_path: &std::path::Path) -> Option<Vec<u64>> {
+    None
+}
+
+/// Bytes mỗi cluster của volume — Linux chưa nối (`FIEMAP`), trả `None`.
+pub fn cluster_bytes_of(_mount: &str) -> Option<u64> {
+    None
+}

@@ -202,6 +202,28 @@ pub fn list_snapshots() -> Result<Vec<DeviceSnapshot>, String> {
     OsSource.list()
 }
 
+/// `(số đĩa, offset byte)` của volume chứa điểm gắn (`E:\`).
+///
+/// `OD-176` Legacy sidecar: blocklist GRUB nhận **LBA tuyệt đối** trên đĩa,
+/// nên phải biết phân vùng bắt đầu ở đâu. `None` ⇒ caller dừng, không đoán.
+pub fn volume_location(mount: &str) -> Option<(u32, u64)> {
+    platform::volume_location(mount)
+}
+
+/// Offset byte của các cluster chứa một file trên đĩa — dựng blocklist
+/// `core.img` cho nhánh Legacy (`OD-176`).
+pub fn file_clusters(path: &std::path::Path) -> Option<Vec<u64>> {
+    platform::file_clusters(path)
+}
+
+/// Số byte mỗi cluster của volume chứa điểm gắn (`E:\`).
+///
+/// Đọc từ chính filesystem, **không** suy từ khoảng cách giữa hai cluster của
+/// một file (file phân mảnh sẽ cho số sai ⇒ blocklist sai ⇒ GRUB đứng).
+pub fn cluster_bytes_of(mount: &str) -> Option<u64> {
+    platform::cluster_bytes_of(mount)
+}
+
 #[cfg(windows)]
 #[path = "win.rs"]
 mod platform;

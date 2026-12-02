@@ -33,10 +33,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageDeviceProperty, DISK_EXTENT, DRIVE_LAYOUT_INFORMATION_EX,
-    DRIVE_LAYOUT_INFORMATION_GPT, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
-    PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    VOLUME_DISK_EXTENTS,
+    DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_GET_RETRIEVAL_POINTERS, GET_LENGTH_INFORMATION,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY,
+    PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, STARTING_VCN_INPUT_BUFFER,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -254,6 +254,30 @@ fn volume_guid_for(root: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// `(đĩa chứa volume, offset byte của volume trên đĩa)` cho một điểm gắn
+/// (`C:\`, `E:\`).
+///
+/// Cùng nguồn với [`volume_extents`] (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`),
+/// nên volume đã chọn để ghi ké và phân vùng dùng để tính LBA **không thể
+/// lệch** nhau — lệch ở đây là blocklist trỏ sai chỗ và GRUB đứng.
+///
+/// `None` ⇒ không suy được; caller phải **dừng**, không đoán.
+pub fn volume_location(mount: &str) -> Option<(u32, u64)> {
+    let root = if mount.ends_with('\\') || mount.ends_with('/') {
+        mount.to_string()
+    } else {
+        format!("{mount}\\")
+    };
+    let guid = volume_guid_for(&root)?;
+    let spans = query_volume_disk_extents(&guid)?;
+    // Volume nhiều extent (spanned/RAID) không dùng được cho blocklist: một dãy
+    // LBA tuyến tính không mô tả nổi. Từ chối tường minh.
+    if spans.len() != 1 {
+        return None;
+    }
+    Some(spans[0])
+}
+
 /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` trên volume GUID (`(disk, offset)`).
 ///
 /// `CreateFileW` cần bỏ `\` cuối của `\\?\Volume{GUID}\`.
@@ -306,6 +330,178 @@ fn open_physical_drive(disk_number: u32) -> Option<HANDLE> {
     let handle = open_device_read(&format!(r"\\.\PhysicalDrive{disk_number}"));
     (handle != INVALID_HANDLE_VALUE && handle != ptr::null_mut()).then_some(handle)
 }
+
+/// Vị trí **các cluster** của một file trên volume — dựng blocklist GRUB cho
+/// nhánh Legacy (`OD-176`).
+///
+/// Vì sao cần: `core.img` nằm trong **file** trên phân vùng active (sidecar),
+/// còn blocklist của `diskboot.S` chỉ nhận **LBA tuyệt đối** của đĩa. Không
+/// biết file nằm ở cluster nào thì `patch_blocklist` không có gì để vá và GRUB
+/// đứng ở `GRUB loading...` (đã mắc ở `OD-146` theo kiểu khác).
+///
+/// Trả **offset byte trên đĩa** (đã cộng offset volume) cho từng cluster, theo
+/// thứ tự file. Đơn vị byte để tầng trên chia lại theo sector của chính nó,
+/// không phải đoán cluster size từ Windows.
+///
+/// Cách đo: `FSCTL_GET_RETRIEVAL_POINTERS` trên chính **file** → danh sách
+/// `(NextVcn, Lcn)`. `Lcn == -1` là **sparse hole** ⇒ trả `None` (file boot
+/// không bao giờ sparse; gặp là bất thường, không được bịa LBA).
+///
+/// Trả `None` khi: file không tồn tại, volume không hỗ trợ, query lỗi, có
+/// hole, hoặc không suy được vị trí volume. Caller **dừng**, không đoán.
+pub fn file_clusters(path: &std::path::Path) -> Option<Vec<u64>> {
+    // Cần biết mỗi LCN nặng bao nhiêu byte VÀ volume nằm ở đâu trên đĩa.
+    let (cluster_bytes, volume_byte_offset) = file_volume_geometry(path)?;
+    let lcns = file_lcns(path)?;
+    Some(
+        lcns.into_iter()
+            .map(|lcn| volume_byte_offset + (lcn.max(0) as u64) * cluster_bytes)
+            .collect(),
+    )
+}
+
+/// `(số byte mỗi cluster, offset byte của volume trên đĩa)` cho một file.
+///
+/// Hai số này đọc từ **cùng** handle volume nên không thể lệch nhau:
+/// `IOCTL_DISK_GET_DRIVE_LAYOUT_EX` cho cluster size, và volume layout cho
+/// vị trí phân vùng.
+fn file_volume_geometry(path: &std::path::Path) -> Option<(u64, u64)> {
+    // Chỉ chấp nhận đường dẫn tuyệt đối dạng `<ổ>:\...` — cùng điều kiện với
+    // `boot_entry_mount`; đường UNC/device path không có geometry đọc được.
+    let text = path.to_string_lossy().into_owned();
+    let b = text.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let root = text[..3].to_string();
+    let (_, offset) = volume_location(&root)?;
+    // `cluster_bytes` không nằm trong `PARTITION_INFORMATION_EX`; đọc từ
+    // `GetDiskFreeSpaceW` của ổ (sectors-per-cluster × bytes-per-sector).
+    let cluster_bytes = cluster_bytes_of(&root)?;
+    Some((cluster_bytes, offset))
+}
+
+/// Bytes mỗi cluster của volume tại `root` (`X:\`).
+pub fn cluster_bytes_of(root: &str) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+    let wide = to_wide(root);
+    let mut sectors = 0u32;
+    let mut per_sector = 0u32;
+    let mut free = 0u32;
+    let mut total = 0u32;
+    let ok = unsafe {
+        GetDiskFreeSpaceW(
+            wide.as_ptr(),
+            &mut sectors,
+            &mut per_sector,
+            &mut free,
+            &mut total,
+        )
+    };
+    if ok == 0 || sectors == 0 || per_sector == 0 {
+        return None;
+    }
+    Some(sectors as u64 * per_sector as u64)
+}
+
+/// Danh sách LCN **theo thứ tự file** (mỗi cluster một phần tử).
+fn file_lcns(path: &std::path::Path) -> Option<Vec<i64>> {
+    // Mở **chỉ-đọc**, không khoá: đây là file của ta vừa ghi trên volume đang
+    // chạy; mở khoá sẽ chặn chính bước sau (ghi đè core.img).
+    let handle = open_device_read(&path.to_string_lossy());
+    if handle == INVALID_HANDLE_VALUE || handle == ptr::null_mut() {
+        return None;
+    }
+    let mut out: Vec<i64> = Vec::new();
+    // Bắt đầu từ VCN 0; lặp khi buffer chưa đủ (`ERROR_MORE_DATA`, mã 234).
+    let mut buffer = vec![0u8; RP_BUFFER_START];
+    let mut start = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
+    // VCN kế tiếp cần đọc; API trả `NextVcn` chứ không trả `Vcn` từng mảnh.
+    let mut vcn_hien_tai: i64 = 0;
+    loop {
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_GET_RETRIEVAL_POINTERS,
+                (&mut start as *mut STARTING_VCN_INPUT_BUFFER).cast(),
+                size_of::<STARTING_VCN_INPUT_BUFFER>() as u32,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        let last = unsafe { GetLastError() };
+        if ok == 0 && last != ERROR_MORE_DATA {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        let header = unsafe { ptr::read_unaligned(buffer.as_ptr().cast::<RP_HEADER>()) };
+        let count = header.ExtentCount as usize;
+        let base = offset_of!(RP_HEADER, Extents);
+        if count == 0 {
+            break;
+        }
+        if buffer.len() < base + count * size_of::<RP_EXTENT>() {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        for index in 0..count {
+            let extent = unsafe {
+                ptr::read_unaligned(
+                    buffer
+                        .as_ptr()
+                        .add(base + index * size_of::<RP_EXTENT>())
+                        .cast::<RP_EXTENT>(),
+                )
+            };
+            if extent.Lcn == RP_SPARSE {
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            let len = (extent.NextVcn - vcn_hien_tai) as usize;
+            if extent.NextVcn <= vcn_hien_tai {
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            out.extend(std::iter::repeat(extent.Lcn).take(len));
+            vcn_hien_tai = extent.NextVcn;
+        }
+        // `ok != 0` (không phải MORE_DATA) ⇒ một lần đọc đủ cả file.
+        if ok != 0 {
+            break;
+        }
+        start.StartingVcn = vcn_hien_tai;
+    }
+    unsafe { CloseHandle(handle) };
+    (!out.is_empty()).then_some(out)
+}
+
+/// Đầu `RETRIEVAL_POINTERS_BUFFER` — đọc `ExtentCount` + từng extent.
+///
+/// Dùng struct riêng thay vì `windows_sys::...::RETRIEVAL_POINTERS_BUFFER`:
+/// bản của crate khai `Extents: [..; 1]` (mảng kích thước 1) nên lấy phần tử
+/// thứ N phải tự tính offset — dùng thẳng crate sẽ panic khi N > 1.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct RP_HEADER {
+    ExtentCount: u32,
+    StartingVcn: i64,
+    Extents: [RP_EXTENT; 1],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct RP_EXTENT {
+    NextVcn: i64,
+    Lcn: i64,
+}
+
+/// `LCN` của **sparse hole** trong `RETRIEVAL_POINTERS_BUFFER` (chữ ký `i64`).
+const RP_SPARSE: i64 = -1;
+/// Buffer khởi đầu cho `FSCTL_GET_RETRIEVAL_POINTERS` (đủ vài trăm extent).
+const RP_BUFFER_START: usize = 64 * 1024;
 
 /// `CreateFileW(path, GENERIC_READ, SHARE_READ|SHARE_WRITE, OPEN_EXISTING)`.
 fn open_device_read(path: &str) -> HANDLE {

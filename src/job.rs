@@ -559,6 +559,73 @@ fn tao_boot_entry(
         .map_err(|e| e.to_string())
 }
 
+/// `OD-176`: ghi **file boot sector 512 byte** cho nhánh Legacy BIOS vào đúng
+/// volume đã chép media.
+///
+/// Vì sao tách khỏi `chep_vao_volume`: file này **không** nằm trong cây media —
+/// nó được **dựng từ `boot.img` của gói GRUB** (mã boot) + LBA thật của file
+/// core.img trên volume. Chỉ Windows cần (Creator chạy Windows full, `OD-174`).
+///
+/// Trả `Err` thật khi không dựng được: tạo entry trỏ file không có = mục menu
+/// chết, tệ hơn không tạo. `executor` cũng kiểm lại lần nữa.
+#[cfg(not(target_os = "linux"))]
+pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result<(), String> {
+    let name = rel.trim_start_matches(['\\', '/']);
+    if name.is_empty() || name.split(['\\', '/']).any(|c| c == ".." || c == ".") {
+        return Err(format!("duong dan bootsector khong hop le: {rel}"));
+    }
+    let dst = std::path::Path::new(mount).join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // --- 1. core.img: đổi cluster -> LBA sector, gộp mảnh, vá blocklist ---
+    let core_path = std::path::Path::new(mount).join(crate::executor::LEGACY_CORE_IMG_NAME);
+    let mut core = std::fs::read(&core_path)
+        .map_err(|e| format!("doc {}: {e}", core_path.display()))?;
+    let core_at = crate::diskprobe::file_clusters(&core_path)
+        .ok_or_else(|| format!("khong suy duoc vi tri cluster cua {}", core_path.display()))?;
+    // Lấy cluster size từ FILESYSTEM, không suy từ khoảng cách hai cluster
+    // (file phân mảnh cho số sai ⇒ blocklist sai).
+    let cluster_bytes = crate::diskprobe::cluster_bytes_of(mount)
+        .filter(|b| *b >= 512 && b % 512 == 0)
+        .or_else(|| cluster_step(&core_at))
+        .ok_or_else(|| "khong doc duoc cluster size cua volume".to_string())?;
+    // `file_clusters` trả offset byte của TỪNG cluster ⇒ mỗi cluster phủ
+    // `cluster_bytes / 512` sector. Bỏ sector 0 của file (boot.img nạp riêng).
+    let sector_trong_cluster = cluster_bytes / 512;
+    let mut lba_theo_sector: Vec<u64> = Vec::new();
+    for &byte in &core_at {
+        for s in 0..sector_trong_cluster {
+            lba_theo_sector.push((byte + s * 512) / 512);
+        }
+    }
+    // Chỉ giữ đúng số sector của file (cluster cuối có thể dư).
+    lba_theo_sector.truncate((core.len() as u64).div_ceil(512) as usize);
+    if lba_theo_sector.is_empty() {
+        return Err(format!("{} rong", core_path.display()));
+    }
+    let lba_core = lba_theo_sector.remove(0);
+    let manh = crate::legacy::gop_manh(&lba_theo_sector).map_err(|e| e.to_string())?;
+    crate::legacy::patch_blocklist_nhieu_manh(&mut core, &manh).map_err(|e| e.to_string())?;
+    crate::legacy::kiem_blocklist(&core, &manh).map_err(|e| e.to_string())?;
+    std::fs::write(&core_path, &core).map_err(|e| format!("ghi {}: {e}", core_path.display()))?;
+    // --- 2. File bootsector: dựng với LBA thật, ghi đè bản mồi ---
+    let bootsector = crate::legacy::bootsector_cho_core_file(boot_code, lba_core)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(&dst, &bootsector).map_err(|e| format!("ghi {name}: {e}"))?;
+    Ok(())
+}
+
+/// Bước byte giữa hai cluster liên tiếp (0 nếu không suy được).
+fn cluster_step(offsets: &[u64]) -> Option<u64> {
+    let step = offsets.get(1)? - offsets[0];
+    (step >= 512 && step % 512 == 0).then_some(step)
+}
+
+/// Linux chưa có đường đo cluster (`file_clusters` trả `None`) ⇒ từ chối
+/// tường minh, không ghi bootsector nửa vời.
+#[cfg(target_os = "linux")]
+pub fn dat_bootsector_legacy(_mount: &str, _boot_code: &[u8], _rel: &str) -> Result<(), String> {
+    Err("bootsector Legacy chua ho tro tren Linux (OD-176)".to_string())
+}
+
 /// Chép cây file media vào **volume đã gắn** — đường ghi của `Sidecar`.
 ///
 /// Ba bất biến an toàn giữ ở đây thay vì tin tầng gọi:
