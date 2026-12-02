@@ -353,16 +353,19 @@ where
             store.dat_loi(&e.to_string());
             return Err(e);
         };
-        return match chep_vao_volume(mount, &yc.file_boot, store) {
-            Ok(()) => {
-                store.dat_hoan_tat_cay(yc.file_boot.len());
-                Ok(KetQuaMedia::sidecar(mount, yc.file_boot.len()))
-            }
-            Err(e) => {
-                store.dat_loi(&e);
-                Err(WorkflowError::Loi(e))
-            }
-        };
+        if let Err(e) = chep_vao_volume(mount, &yc.file_boot, store) {
+            store.dat_loi(&e);
+            return Err(WorkflowError::Loi(e));
+        }
+        // `OD-173`: chep xong moi tao BOOT ENTRY — entry tro toi file vua chep.
+        // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
+        // `{bootmgr} path`). Chay qua `executor` de dung chung ba lop chot.
+        if let Err(e) = tao_boot_entry(mount, store) {
+            store.dat_loi(&e);
+            return Err(WorkflowError::Loi(e));
+        }
+        store.dat_hoan_tat_cay(yc.file_boot.len());
+        return Ok(KetQuaMedia::sidecar(mount, yc.file_boot.len()));
     }
     let mut theo_doi = JobTheoDoi::moi(store);
     let kq = mediapipe::create_media(device, &yc.as_borrowed(), &mut theo_doi);
@@ -372,6 +375,102 @@ where
         Err(e) => store.dat_loi(&e.to_string()),
     }
     kq
+}
+
+/// Tạo **boot entry** sau khi đã chép file vào volume đã gắn (`OD-173`).
+///
+/// Dùng `executor` để mọi chốt an toàn đi qua **một** chỗ. Ba điều kiện đã
+/// được `executor` kiểm: `SEZOY_ALLOW_BOOT_ENTRY=1`, `{bootmgr}` không tồn tại
+/// (⇒ đang ở WinPE), và điểm gắn suy được. Hàm này **không** tự nới chốt nào.
+///
+/// Trả `Err` kèm lý do thật khi không tạo được — job phải báo lỗi, không được
+/// coi "chép file xong" là đủ.
+#[cfg(not(target_os = "linux"))]
+fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
+    // `device_path` o day la DIEM GAN (Sidecar), khong phai `\.\PhysicalDriveN`.
+    let script = crate::writer::WriteScript {
+        device_id: format!("sidecar:{mount}"),
+        device_path: mount.to_string(),
+        intent: crate::device::Intent::Sidecar,
+        pre: Vec::new(),
+        post: vec![crate::writer::WriteAction::BootEntry {
+            disk_number: 0,
+            path: String::new(),
+        }],
+        payload_bytes: 0,
+        warnings: Vec::new(),
+    };
+    let probe = || {
+        Some(crate::device::Device {
+            id: format!("sidecar:{mount}"),
+            path: mount.to_string(),
+            size_bytes: 0,
+            removable: false,
+            system_disk: false,
+            volumes: Vec::new(),
+        })
+    };
+    let run = |c: &[String]| -> Result<(), String> {
+        let (prog, args) = c.split_first().ok_or("lenh rong")?;
+        let out = std::process::Command::new(prog)
+            .args(args)
+            .output()
+            .map_err(|e| format!("chay {prog}: {e}"))?;
+        if out.status.success() {
+            store.dat_tien_do_cay(1, 1);
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    };
+    let write = |_d: &str, _n: u64| Ok(());
+    crate::executor::execute(&script, &probe, &run, &write, false)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Trên Linux, boot entry đi qua `efibootmgr` trong `executor` — cùng chốt.
+#[cfg(target_os = "linux")]
+fn tao_boot_entry(mount: &str, store: &JobStore) -> Result<(), String> {
+    let script = crate::writer::WriteScript {
+        device_id: format!("sidecar:{mount}"),
+        device_path: mount.to_string(),
+        intent: crate::device::Intent::Sidecar,
+        pre: Vec::new(),
+        post: vec![crate::writer::WriteAction::BootEntry {
+            disk_number: 0,
+            path: String::new(),
+        }],
+        payload_bytes: 0,
+        warnings: Vec::new(),
+    };
+    let probe = || {
+        Some(crate::device::Device {
+            id: format!("sidecar:{mount}"),
+            path: mount.to_string(),
+            size_bytes: 0,
+            removable: false,
+            system_disk: false,
+            volumes: Vec::new(),
+        })
+    };
+    let run = |c: &[String]| -> Result<(), String> {
+        let (prog, args) = c.split_first().ok_or("lenh rong")?;
+        let out = std::process::Command::new(prog)
+            .args(args)
+            .output()
+            .map_err(|e| format!("chay {prog}: {e}"))?;
+        if out.status.success() {
+            store.dat_tien_do_cay(1, 1);
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    };
+    let write = |_d: &str, _n: u64| Ok(());
+    crate::executor::execute(&script, &probe, &run, &write, false)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Chép cây file media vào **volume đã gắn** — đường ghi của `Sidecar`.
@@ -786,9 +885,13 @@ mod tests {
         assert_eq!(b.device_bi_de_assign_ky_tu, None);
     }
 
-    /// `OD-171`: `Sidecar` chep THAT vao thu muc (gia lap volume da gan) va
-    /// KHONG dong toi bang phan vung. Truoc day duong nay khong ton tai nen
-    /// dia he thong khong bao gio ghi ke duoc.
+    /// `OD-171` + `OD-173`: `Sidecar` chep THAT vao thu muc (gia lap volume da
+    /// gan), roi moi tao boot entry. Tren MAY HOST (`{bootmgr}` ton tai), buoc
+    /// boot entry bi chot tu choi — nen o day kiem: FILE da chep xong truoc khi
+    /// buoc boot entry chan job.
+    ///
+    /// `SEZOY_ALLOW_BOOT_ENTRY` **khong** bat trong test nay: day chinh la
+    /// chung minh chot hoat dong (khong bat ⇒ tu choi).
     #[test]
     fn sidecar_job_copies_files_into_the_mounted_volume() {
         let base = tmp_dir("sidecar");
@@ -806,8 +909,18 @@ mod tests {
         // `device` khong duoc mo trong nhanh `Sidecar`; `DiaGia` chi de thoa
         // chu ky ham.
         let mut gia = DiaGia::moi(4096);
-        chay_ghi_dia(&store, &mut gia, &yc).expect("sidecar phai chay xong");
-
+        let kq = chay_ghi_dia(&store, &mut gia, &yc);
+        // Tren may host, buoc boot entry bi chot (`{bootmgr}` ton tai) => job
+        // ket thuc o trang thai LOI. Nhung FILE phai da duoc chep xong.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let e = kq.expect_err("tren may host, boot entry phai bi tu choi");
+            let msg = e.to_string();
+            assert!(
+                msg.contains("SEZOY_ALLOW_BOOT_ENTRY") || msg.contains("{bootmgr}"),
+                "ly do tu choi phai ro: {msg}"
+            );
+        }
         assert_eq!(
             std::fs::read(mount.join("EFI/BOOT/BOOTX64.EFI")).unwrap(),
             b"efi"
