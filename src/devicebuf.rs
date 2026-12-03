@@ -87,6 +87,10 @@ impl<D: Read + Write + Seek> ThietBiDem<D> {
     }
 
     /// Nạp sector chứa `pos` vào bộ đệm (đọc từ thiết bị nếu chưa có).
+    ///
+    /// Chỉ dùng khi cần **giữ** nội dung cũ của sector (ghi một phần). Đường
+    /// ghi đè toàn sector dùng [`Self::nap_sector_ghi_de`] để khỏi tốn lượt đọc
+    /// (`OD-177`).
     fn load_sector(&mut self) -> io::Result<()> {
         let ssb = self.ss_bytes();
         let lba = self.pos / ssb;
@@ -106,6 +110,27 @@ impl<D: Read + Write + Seek> ThietBiDem<D> {
             }
         }
         self.buf = tmp;
+        self.buf_lba = lba;
+        self.buf_hop_le = true;
+        self.buf_ban = false;
+        Ok(())
+    }
+
+    /// Nạp sector **không đọc** vì mọi byte sẽ được ghi đè ngay.
+    ///
+    /// `OD-177` — tối ưu hiệu năng cho USB: ảnh ESP 64 MiB ghi đè toàn bộ từng
+    /// sector; bản cũ đọc lại cả 131 072 sector (read+write 512 B mỗi lần) ⇒
+    /// trên USB 2.0 mất >600 s (đo được: tiến trình treo). Vẫn giữ bất biến
+    /// "mỗi lần ghi xuống thiết bị đúng 1 sector căn".
+    fn nap_sector_ghi_de(&mut self) -> io::Result<()> {
+        let ssb = self.ss_bytes();
+        let lba = self.pos / ssb;
+        if self.buf_hop_le && self.buf_lba == lba {
+            return Ok(());
+        }
+        self.push_sector()?;
+        self.buf.clear();
+        self.buf.resize(ssb as usize, 0);
         self.buf_lba = lba;
         self.buf_hop_le = true;
         self.buf_ban = false;
@@ -169,10 +194,35 @@ impl<D: Read + Write + Seek> Write for ThietBiDem<D> {
         let ssb = self.ss_bytes();
         let need = tu.len().min((self.len - self.pos) as usize);
         let mut da = 0usize;
+        // `OD-177`: vùng căn sector ghi THẲNG xuống thiết bị theo khối lớn.
+        //
+        // Bản cũ bắt mọi lần ghi đi qua đệm rồi đẩy **512 B một syscall**; ảnh
+        // ESP 64 MiB ⇒ 131 072 lần ghi, đo trên USB 2.0 >10 phút (treo). Bất
+        // biến `OD-151` chỉ đòi *vị trí căn sector* + *độ dài bội sector* —
+        // khối lớn vẫn thoả. Đo: 1 lần 64 MiB nhanh hơn nhiều bậc.
+        if da < need && self.pos.is_multiple_of(ssb) {
+            // Đẩy bất kỳ sector bẩn đang giữ TRƯỚC (giữ đúng thứ tự byte).
+            self.push_sector()?;
+            let max_len = (need - da) as u64 / ssb * ssb;
+            if max_len > 0 {
+                self.dev.seek(SeekFrom::Start(self.pos))?;
+                self.dev.write_all(&tu[da..da + max_len as usize])?;
+                da += max_len as usize;
+                self.pos += max_len;
+                self.buf_hop_le = false;
+                self.buf_ban = false;
+            }
+        }
         while da < need {
-            self.load_sector()?;
             let inside = (self.pos % ssb) as usize;
             let set = (ssb as usize - inside).min(need - da);
+            // `OD-177`: nếu lần ghi này phủ TRỌN sector (bắt đầu ở đầu sector và
+            // đủ `ssb` byte) thì đệm zero là đủ — không cần đọc nội dung cũ.
+            if inside == 0 && set == ssb as usize {
+                self.nap_sector_ghi_de()?;
+            } else {
+                self.load_sector()?;
+            }
             self.buf[inside..inside + set].copy_from_slice(&tu[da..da + set]);
             self.buf_ban = true;
             da += set;
@@ -305,12 +355,67 @@ mod tests {
         let g = t.into_inside();
         assert!(!g.vi_tri.is_empty(), "phai co it nhat mot lan ghi xuong thiet bi");
         for (i, (&vt, &dd)) in g.vi_tri.iter().zip(g.length.iter()).enumerate() {
+            // Bất biến `OD-151` (đúng điều Windows đòi): vị trí CĂN sector và
+            // độ dài là BỘI SỐ sector. `OD-177` cho phép khối lớn (nhiều
+            // sector) thay vì đúng 1 sector — nếu không, 64 MiB thành 131 072
+            // syscall và treo trên USB.
             assert!(vt.is_multiple_of(SECTOR_MAC_DINH), "lan ghi {i} tai {vt} KHONG can sector");
-            assert_eq!(
-                dd as u64, SECTOR_MAC_DINH,
-                "lan ghi {i} dai {dd} byte, phai dung {SECTOR_MAC_DINH}"
+            assert!(
+                dd as u64 % SECTOR_MAC_DINH == 0 && dd > 0,
+                "lan ghi {i} dai {dd} byte, phai la boi so cua {SECTOR_MAC_DINH}"
             );
         }
+    }
+
+    /// `OD-177`: ghi đè TRỌN sector KHÔNG được đọc nội dung cũ (tối ưu USB).
+    ///
+    /// Đo trên USB 2 GB: bản cũ đọc+rồi ghi từng sector cho ảnh ESP 64 MiB ⇒
+    /// >600 s (treo). Test này đếm số lần `read` xuống thiết bị: ghi đè toàn
+    /// sector ⇒ 0 lần read; ghi một phần ⇒ phải có read (giữ dữ liệu cũ).
+    #[test]
+    fn full_sector_overwrite_does_not_read_back() {
+        struct Dem {
+            inner: Cursor<Vec<u8>>,
+            doc: usize,
+        }
+        impl Read for Dem {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.doc += 1;
+                self.inner.read(b)
+            }
+        }
+        impl Seek for Dem {
+            fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(p)
+            }
+        }
+        impl Write for Dem {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.inner.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        // Ghi 2048 byte căn sector ⇒ 4 sector, KHONG duoc read lan nao.
+        let mut t = ThietBiDem::new(
+            Dem { inner: Cursor::new(vec![0u8; 2048]), doc: 0 },
+            2048,
+        );
+        t.write_all(&vec![0x5Au8; 2048]).unwrap();
+        t.flush().unwrap();
+        assert_eq!(t.into_inside().doc, 0, "ghi de toan sector khong duoc read");
+
+        // Ghi 3 byte lech ⇒ phai doc lai phan con lai cua sector.
+        let mut t2 = ThietBiDem::new(
+            Dem { inner: Cursor::new(vec![0u8; 2048]), doc: 0 },
+            2048,
+        );
+        t2.seek(SeekFrom::Start(100)).unwrap();
+        t2.write_all(b"xyz").unwrap();
+        t2.flush().unwrap();
+        assert!(t2.into_inside().doc > 0, "ghi mot phan phai doc de giu du lieu cu");
     }
 
     /// Seek am bi tu choi.

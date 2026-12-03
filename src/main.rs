@@ -1176,6 +1176,29 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         .clone()
         .unwrap_or_else(|| DEFAULT_AUTH_BASE.to_string());
     let auth_for_media = auth.as_ref().and_then(|e| e.saas_auth_with_base(&auth_base));
+    // `OD-177`: nhánh BIOS của `grub.cfg` gọi `linux16 /boot/ipxe.lkrn`, nhưng
+    // `mediabuild::lap` KHÔNG tự đặt file đó lên ESP (`examples/dual-boot-img.rs`
+    // thêm tay). Thiếu ⇒ GRUB nạp core xong nhưng `linux16` không có gì ⇒ dừng ở
+    // `grub>` (đo trong QEMU: `od177-mbr-bios-2-40s.png`). Đặt `ipxe.lkrn` từ
+    // assets dir khi kế hoạch dùng `IpxeFlavor::Lkrn` (BIOS).
+    let mut extra = extra;
+    if plan.ipxe == sezoy_creator::bootplan::IpxeFlavor::Lkrn {
+        let lkrn_src = adir.dir().join("ipxe.lkrn");
+        match std::fs::read(&lkrn_src) {
+            Ok(d) => {
+                println!("lkrn       {} B -> /boot/ipxe.lkrn", d.len());
+                extra.push(("/boot/ipxe.lkrn".to_string(), d));
+            }
+            Err(e) => {
+                eprintln!(
+                    "[build-media] thieu {} cho nhanh BIOS: {e}\n\
+                     [build-media] -> dat `ipxe.lkrn` vao --assets-dir (ban chinh thuc tu ipxe.org)",
+                    lkrn_src.display()
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
     let yc = sezoy_creator::mediabuild::YeuCauNoiDung {
         target,
         assets: &adir,
@@ -1514,6 +1537,40 @@ fn cmd_ghi_dia(
             }
         }
         return ExitCode::SUCCESS;
+    }
+    // `OD-177`: Windows giu volume cua USB vua cam => ghi thang bi `Access is
+    // denied (os error 5)` (do that: USB con phan vung E:/F: dang mount).
+    // Khoa + dismount MOI volume cua dia TRUOC khi mo handle (bai hoc `OD-151`;
+    // `write-dual-usb.rs:79-98` da lam, duong san pham nay truoc day thieu).
+    // Handle duoc giu toi het ham (`mem::forget`) de volume khong mount lai.
+    #[cfg(windows)]
+    {
+        if let Some(n) = dev
+            .path
+            .rsplit("PhysicalDrive")
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            match sezoy_creator::volumelock::volumes_on_disk(n) {
+                Ok(vols) if !vols.is_empty() => {
+                    let mut giu = Vec::new();
+                    for v in &vols {
+                        match sezoy_creator::volumelock::lock_and_dismount(v) {
+                            Ok(h) => {
+                                println!("khoa+dismount {v}");
+                                giu.push(h);
+                            }
+                            Err(e) => eprintln!("[build-media] khoa {v}: {e:?}"),
+                        }
+                    }
+                    // Cho Windows nha volume truoc khi mo handle tho.
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    std::mem::forget(giu);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[build-media] liet ke volume: {e:?}"),
+            }
+        }
     }
     let f = match std::fs::OpenOptions::new()
         .read(true)
