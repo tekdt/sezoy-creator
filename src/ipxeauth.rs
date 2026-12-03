@@ -301,3 +301,31 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod od177_child_base_tests {
+    use super::SaasAuth;
+
+    /// `OD-177`: owner chốt mọi firmware xác thực child qua `http://child.tekdt.org`.
+    /// Base con phải sinh URL `http://` (không https) tới đúng host child.
+    #[test]
+    fn child_base_produces_http_url() {
+        let a = SaasAuth::new("http://child.tekdt.org", "PUBTOKEN123");
+        let u = a.auth_url();
+        assert!(
+            u.starts_with("http://child.tekdt.org/auth/PUBTOKEN123?"),
+            "{u}"
+        );
+        assert!(!u.contains("https://"), "pha-1 khong duoc dung https: {u}");
+        assert!(!u.contains("tekdt.org/auth") || u.starts_with("http://child."), "{u}");
+    }
+
+    /// Base con KHÔNG bao giờ chứa secret — chỉ `child_token_id` công khai.
+    #[test]
+    fn child_base_never_emits_secret() {
+        let a = SaasAuth::new("http://child.tekdt.org", "PUBLICID");
+        let u = a.auth_url();
+        assert!(u.contains("/auth/PUBLICID?"), "{u}");
+        assert!(!u.contains("SECRET"), "{u}");
+    }
+}

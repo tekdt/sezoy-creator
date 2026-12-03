@@ -49,6 +49,9 @@ fn usage() {
     eprintln!("              --assets-dir <dir> --iso <file.ipxe.iso> [--iso ...] \\");
     eprintln!("              --out-dir <dir> [--grub-modules <sub>=<dir>] \\");
     eprintln!("              [--image <file.img>] [--allow-unpinned] [--fetch]");
+    eprintln!("              [--auth-base-url <url>]  (base nhung vao iPXE phase-1;");
+    eprintln!("               mac dinh http://child.tekdt.org — MOI firmware xac thuc");
+    eprintln!("               child qua day, khong goi thang https://tekdt.org/auth/)");
     eprintln!("              [--base-url <url> --client-config <sezoy-client.json>]");
     eprintln!("              (noi dung phan vung boot; --image chi de kiem cheo/lab)");
     eprintln!("              (--allow-unpinned: chap nhan GRUB2 shim/core chua ghim hash)");
@@ -656,6 +659,20 @@ struct MediaArgs {
     /// Duong dan binary `curl` dung cho `--fetch` (mac dinh theo OS).
     curl: String,
     base_url: Option<String>,
+    /// Base **nhúng vào script phase-1** cho tầng bootloader (`OD-177`).
+    ///
+    /// Tách khỏi `base_url` vì hai tầng khác vai (owner chốt):
+    /// * `base_url` — base **cha** (creator ↔ SaaS API), **bắt buộc https**
+    ///   (`AuthEngine::new` chặn).
+    /// * `auth_base_url` — base **con** mà iPXE `chain` tới để xác thực child
+    ///   token. **MỌI firmware** (Legacy và UEFI) đều phải đi
+    ///   `http://child.tekdt.org` — không firmware nào được gọi thẳng
+    ///   `https://tekdt.org/auth/`. iPXE BIOS không có TLS stack, và
+    ///   `public_html` của `tekdt.org` ép HTTPS; `child.tekdt.org` là docroot
+    ///   riêng nhận HTTP rồi proxy sang HTTPS (`OD-127`/`OD-154`).
+    ///
+    /// `None` ⇒ dùng [`DEFAULT_AUTH_BASE`].
+    auth_base_url: Option<String>,
     client_config: Option<String>,
     /// Ghi đĩa thật: số đĩa (`1`) hoặc `/dev/sdX`. `None` = chỉ dựng nội dung.
     disk: Option<String>,
@@ -687,6 +704,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
         fetch: false,
         curl: default_curl(),
         base_url: None,
+        auth_base_url: None,
         client_config: None,
         disk: None,
         table: None,
@@ -718,13 +736,14 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
-            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <giay>]  (--disk tro dia HE THONG bi TU CHOI tru khi them --allow-system-disk-sidecar, chi dung trong may ao/lab — OD-172)".into()),
+            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <giay>] [--auth-base-url <url>]  (--disk tro dia HE THONG bi TU CHOI tru khi them --allow-system-disk-sidecar, chi dung trong may ao/lab — OD-172). --auth-base-url: base nhung vao iPXE phase-1 (mac dinh http://child.tekdt.org; http:// chi cho child.tekdt.org)".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
             // OD-172: CO NAY CHI DUNG TRONG MAY AO/LAB.
             "--allow-system-disk-sidecar" => a.allow_system_disk = true,
             "--fetch" => a.fetch = true,
             "--curl" => a.curl = v(&mut i)?,
             "--base-url" => a.base_url = Some(v(&mut i)?),
+            "--auth-base-url" => a.auth_base_url = Some(v(&mut i)?),
             "--client-config" => a.client_config = Some(v(&mut i)?),
             "--disk" => a.disk = Some(v(&mut i)?),
             "--table" => a.table = Some(v(&mut i)?),
@@ -758,7 +777,50 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
     if a.base_url.is_some() != a.client_config.is_some() {
         return Err("--base-url va --client-config phai di CUNG NHAU".into());
     }
+    if let Some(base) = a.auth_base_url.as_deref() {
+        validate_auth_base(base)?;
+    }
     Ok(a)
+}
+
+/// Base mặc định cho **tầng bootloader** (`OD-177`).
+///
+/// Owner chốt: mọi firmware xác thực child token qua `http://child.tekdt.org`,
+/// không loại trừ UEFI/Legacy. `child.tekdt.org` là docroot riêng nhận HTTP rồi
+/// proxy byte-for-byte sang `https://tekdt.org/auth/<token>` (`OD-127`).
+pub const DEFAULT_AUTH_BASE: &str = "http://child.tekdt.org";
+
+/// Host được phép dùng `http://` cho base tầng bootloader.
+///
+/// **Không** nới rộng cho host khác: base cha (`--base-url`) vẫn phải https
+/// (`saas::is_secure_url`). Đây là ngoại lệ **duy nhất** vì iPXE ở tầng
+/// bootloader không có TLS stack (`AGENTS.md` mục 9).
+const AUTH_BASE_HTTP_ALLOWLIST: &[&str] = &["child.tekdt.org"];
+
+/// Kiểm `--auth-base-url`: `https://` bất kỳ, hoặc `http://` **chỉ** cho host
+/// trong [`AUTH_BASE_HTTP_ALLOWLIST`].
+fn validate_auth_base(url: &str) -> Result<(), String> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return Err(format!(
+            "--auth-base-url phai la http:// hoac https://, nhan `{url}`"
+        ));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    if AUTH_BASE_HTTP_ALLOWLIST.contains(&host) {
+        Ok(())
+    } else {
+        Err(format!(
+            "--auth-base-url: `http://{host}` khong duoc phep — http:// chi cho {:?} \
+             (iPXE BIOS khong co TLS; host khac phai https)",
+            AUTH_BASE_HTTP_ALLOWLIST
+        ))
+    }
 }
 
 fn presence_text(p: &sezoy_creator::assets::Presence) -> String {
@@ -1105,7 +1167,15 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     // 5. Lap noi dung (ham thuan) — DUNG CHUNG voi GUI qua `mediabuild::lap`
     //    (grub.cfg hai nhanh luc chay + autoexec + cay module). `media::layout`
     //    cu chi dung MOT nhanh.
-    let auth_for_media = auth.as_ref().and_then(|e| e.saas_auth());
+    //
+    // `OD-177`: script phase-1 nhúng **base tầng bootloader**, KHÔNG phải base
+    // cha. Mọi firmware đi `http://child.tekdt.org` (owner chốt); nếu người
+    // dùng truyền `--auth-base-url` thì dùng giá trị đó.
+    let auth_base = a
+        .auth_base_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_AUTH_BASE.to_string());
+    let auth_for_media = auth.as_ref().and_then(|e| e.saas_auth_with_base(&auth_base));
     let yc = sezoy_creator::mediabuild::YeuCauNoiDung {
         target,
         assets: &adir,
@@ -1497,5 +1567,43 @@ fn cmd_ghi_dia(
             eprintln!("[build-media] create_media: {e:?}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod od177_tests {
+    use super::{validate_auth_base, DEFAULT_AUTH_BASE};
+
+    /// `OD-177`: mặc định tầng bootloader là `http://child.tekdt.org` (owner:
+    /// mọi firmware xác thực child qua đây, không loại trừ UEFI/Legacy).
+    #[test]
+    fn default_auth_base_is_http_child() {
+        assert_eq!(DEFAULT_AUTH_BASE, "http://child.tekdt.org");
+        assert!(validate_auth_base(DEFAULT_AUTH_BASE).is_ok());
+    }
+
+    /// `http://` được phép **chỉ** cho host trong allowlist.
+    #[test]
+    fn http_only_for_child_host() {
+        assert!(validate_auth_base("http://child.tekdt.org").is_ok());
+        assert!(validate_auth_base("http://evil.example").is_err());
+        assert!(validate_auth_base("http://tekdt.org").is_err());
+        // So khớp theo **host**, không theo hậu tố chuỗi: host giả mạo bị chặn.
+        assert!(validate_auth_base("http://child.tekdt.org.evil.example").is_err());
+    }
+
+    /// `https://` bất kỳ vẫn hợp lệ (không chặn oan nếu owner đổi sang base https).
+    #[test]
+    fn https_any_host_allowed() {
+        assert!(validate_auth_base("https://tekdt.org").is_ok());
+        assert!(validate_auth_base("https://s.example/x").is_ok());
+    }
+
+    /// Chuỗi rác bị từ chối (không phải http(s)).
+    #[test]
+    fn rejects_non_url() {
+        assert!(validate_auth_base("ftp://child.tekdt.org").is_err());
+        assert!(validate_auth_base("").is_err());
+        assert!(validate_auth_base("justtext").is_err());
     }
 }

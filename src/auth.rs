@@ -219,6 +219,27 @@ impl<B: AuthBackend> AuthEngine<B> {
         Some(crate::ipxeauth::SaasAuth::new(self.base_url.clone(), id))
     }
 
+    /// Như [`Self::saas_auth`] nhưng dùng `auth_base` làm base **tầng bootloader**
+    /// (`OD-177`).
+    ///
+    /// Hai base khác vai (owner chốt):
+    /// * `self.base_url` — base **cha** (creator ↔ SaaS API), bắt buộc https; là
+    ///   base dùng để xin ticket/đổi token, **không** được nhúng vào media.
+    /// * `auth_base` — base **con** nhúng vào `autoexec.ipxe`, mọi firmware
+    ///   `chain` tới đó (mặc định `http://child.tekdt.org`) rồi `child.tekdt.org`
+    ///   proxy sang `https://tekdt.org/auth/...`.
+    ///
+    /// Base con **không** qua `is_secure_url` (nó được phép `http://`), nhưng
+    /// **bắt buộc** nằm trong allowlist do tầng CLI kiểm
+    /// (`main::validate_auth_base`) — ở đây chỉ dựng, không tự nới.
+    pub fn saas_auth_with_base(&self, auth_base: &str) -> Option<crate::ipxeauth::SaasAuth> {
+        let id = self.child_token_id.as_deref()?;
+        Some(crate::ipxeauth::SaasAuth::new(
+            auth_base.trim_end_matches('/').to_string(),
+            id,
+        ))
+    }
+
     /// Backend đang dùng (để test/kiểm tra lời gọi).
     pub fn backend(&self) -> &B {
         &self.backend
