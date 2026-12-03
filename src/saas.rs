@@ -522,8 +522,13 @@ pub fn parse_poll(status: u16, raw: &str) -> Result<PollOutcome, SaasError> {
 }
 
 fn parse_poll_payload(status: u16, p: &Value) -> Result<PollOutcome, SaasError> {
-    // 200 + status:"ok" ⇒ đã duyệt. `OD-009`: `status:"error"` trên 2xx vẫn là lỗi.
-    if get_str(p, "status") == Some("ok") {
+    // `OD-177`: PHP `DeviceService::poll` trang thai duyet tra
+    // `{parent_token, client_account, rotated}` (`ClientService::rotateParentTokenForClient`)
+    // — **KHÔNG** có `status:"ok"`. Nhan dien theo `parent_token` khong rong.
+    // `OD-009`: `status:"error"` tren 2xx van la loi.
+    let approved = get_str(p, "parent_token").is_some_and(|s| !s.trim().is_empty())
+        && get_str(p, "status") != Some("error");
+    if approved {
         let token = get_str(p, "parent_token")
             .filter(|s| !s.trim().is_empty())
             .ok_or(SaasError::Malformed("parent_token"))?;
@@ -552,7 +557,11 @@ pub fn parse_child_token(status: u16, raw: &str) -> Result<ChildToken, SaasError
 }
 
 fn parse_child_token_payload(status: u16, p: &Value) -> Result<ChildToken, SaasError> {
-    if status == 200 && get_str(p, "status") == Some("ok") {
+    // `OD-177`: PHP `ClientService::issueForRow` trả
+    // `{child_token, quota}` — **KHÔNG** có `status:"ok"`. Cùng hợp đồng như
+    // `parent-token`: 200 + `child_token` không rỗng; `status:"error"` vẫn lỗi.
+    let is_error = get_str(p, "status") == Some("error");
+    if status == 200 && !is_error {
         let token = get_str(p, "child_token")
             .filter(|s| !s.trim().is_empty())
             .ok_or(SaasError::Malformed("child_token"))?;
@@ -593,7 +602,13 @@ pub fn parse_parent_token(status: u16, raw: &str) -> Result<Secret, SaasError> {
 }
 
 fn parse_parent_token_payload(status: u16, p: &Value) -> Result<Secret, SaasError> {
-    if status == 200 && get_str(p, "status") == Some("ok") {
+    // `OD-177`: PHP `ClientService::issueParentToken` trả
+    // `{parent_token, client_account, rotated}` — **KHÔNG** có `status:"ok"`.
+    // Đòi `status` khiến mọi lần đăng nhập đúng đều bị coi là lỗi
+    // (`http 200 (code=-)` rồi dừng). Hợp đồng thật: 200 + `parent_token`
+    // không rỗng; `status:"error"` trên 2xx (`OD-009`) vẫn phải là lỗi.
+    let is_error = get_str(p, "status") == Some("error");
+    if status == 200 && !is_error {
         let token = get_str(p, "parent_token")
             .filter(|s| !s.trim().is_empty())
             .ok_or(SaasError::Malformed("parent_token"))?;
@@ -1175,6 +1190,36 @@ mod tests {
         let raw = r#"{"payload":{"parent_token":"ptid.secret","client_account":"a","rotated":true,"status":"ok","kid":"saas-dev-r1"},"signature":"x"}"#;
         let tok = parse_parent_token(200, raw).expect("hình dạng đúng");
         assert_eq!(tok.expose(), "ptid.secret");
+    }
+
+    /// `OD-177`: hợp đồng THẬT của PHP không có `status:"ok"` — đo trên
+    /// production: `{"parent_token":..,"client_account":..,"rotated":true}`.
+    /// Rust cu đòi `status:"ok"` ⇒ login ĐÚNG vẫn bị coi là lỗi.
+    #[test]
+    fn parse_parent_token_reads_real_php_shape_without_status() {
+        let raw = r#"{"payload":{"parent_token":"REALID.REALSECRET","client_account":"lab-user","rotated":true,"kid":"saas-dev-r1"},"signature":"x"}"#;
+        let tok = parse_parent_token(200, raw).expect("khop hop dong PHP that");
+        assert_eq!(tok.expose(), "REALID.REALSECRET");
+    }
+
+    /// `OD-177`: `child-token` cũng không có `status:"ok"`.
+    #[test]
+    fn parse_child_token_reads_real_php_shape_without_status() {
+        let raw = r#"{"payload":{"child_token":"CID.CSECRET","quota":{"used":2,"limit":20,"remaining":18},"kid":"saas-dev-r1"},"signature":"x"}"#;
+        let ct = parse_child_token(200, raw).expect("khop hop dong PHP that");
+        assert_eq!(ct.token.expose(), "CID.CSECRET");
+    }
+
+    /// `OD-177`: device-poll (đã duyệt) cũng trả `parent_token` trần.
+    #[test]
+    fn parse_poll_reads_real_php_shape_without_status() {
+        let raw = r#"{"payload":{"parent_token":"PID.PSECRET","client_account":"lab-user","rotated":true,"kid":"saas-dev-r1"},"signature":"x"}"#;
+        match parse_poll(200, raw).expect("khop hop dong PHP that") {
+            PollOutcome::Authorized { parent_token } => {
+                assert_eq!(parent_token.expose(), "PID.PSECRET")
+            }
+            other => panic!("phai la Authorized, nhan {other:?}"),
+        }
     }
 
     #[test]
