@@ -100,13 +100,11 @@ fn cmd_probe_extent(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let p = std::path::Path::new(path);
-    let Some((disk, offset)) = sezoy_creator::diskprobe::volume_location(path)
-        .or_else(|| {
-            // `volume_location` cần điểm gắn (`C:\`), không phải đường file.
-            let drive: String = path.chars().take(3).collect();
-            sezoy_creator::diskprobe::volume_location(&drive)
-        })
-    else {
+    let Some((disk, offset)) = sezoy_creator::diskprobe::volume_location(path).or_else(|| {
+        // `volume_location` cần điểm gắn (`C:\`), không phải đường file.
+        let drive: String = path.chars().take(3).collect();
+        sezoy_creator::diskprobe::volume_location(&drive)
+    }) else {
         eprintln!("khong suy duoc vi tri volume cua {path}");
         return ExitCode::from(1);
     };
@@ -116,11 +114,12 @@ fn cmd_probe_extent(args: &[String]) -> ExitCode {
     };
     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     println!("file      {path}  {size} B");
-    println!("volume    disk={disk} offset={offset} (LBA {})", offset / 512);
+    println!(
+        "volume    disk={disk} offset={offset} (LBA {})",
+        offset / 512
+    );
     println!("clusters  {} (byte offset trên đĩa)", clusters.len());
-    let contiguous = clusters
-        .windows(2)
-        .all(|w| clusters[0] == 0 || w[1] > w[0]);
+    let contiguous = clusters.windows(2).all(|w| clusters[0] == 0 || w[1] > w[0]);
     for (i, c) in clusters.iter().enumerate().take(8) {
         println!("  [{i}] {c}  LBA {}", c / 512);
     }
@@ -132,8 +131,16 @@ fn cmd_probe_extent(args: &[String]) -> ExitCode {
     let ok = clusters.len() >= 2;
     println!(
         "lien tuc  {}  (so sanh buoc cluster; {})",
-        if ok && contiguous { "co the" } else { "KHONG chac" },
-        if clusters.len() < 2 { "file < 2 cluster" } else { "" }
+        if ok && contiguous {
+            "co the"
+        } else {
+            "KHONG chac"
+        },
+        if clusters.len() < 2 {
+            "file < 2 cluster"
+        } else {
+            ""
+        }
     );
     ExitCode::SUCCESS
 }
@@ -1185,10 +1192,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
 /// bootsector: entry Legacy vẫn được tạo nhưng `executor` sẽ từ chối vì file
 /// không tồn tại — đúng hướng an toàn (không tạo mục menu chết).
 fn legacy_boot_code(a: &MediaArgs) -> Result<Vec<u8>, String> {
-    let dir = a
-        .grub_toolkit
-        .as_deref()
-        .ok_or("thieu --grub-toolkit")?;
+    let dir = a.grub_toolkit.as_deref().ok_or("thieu --grub-toolkit")?;
     let boot = sezoy_creator::mkimage::Toolkit::new(dir)
         .boot_img_440()
         .map_err(|e| e.to_string())?;
@@ -1224,7 +1228,14 @@ fn cmd_ghi_dia(
     let mut chon: Option<sezoy_creator::assess::DeviceSnapshot> = None;
     for s in &snaps {
         let khop = s.path == disk
-            || disk.parse::<u32>().ok().map(|n| s.path.contains(&format!("PhysicalDrive{n}")) || s.path.ends_with(&format!("sd{}", (b'a' + n as u8) as char))).unwrap_or(false);
+            || disk
+                .parse::<u32>()
+                .ok()
+                .map(|n| {
+                    s.path.contains(&format!("PhysicalDrive{n}"))
+                        || s.path.ends_with(&format!("sd{}", (b'a' + n as u8) as char))
+                })
+                .unwrap_or(false);
         if khop {
             chon = Some(s.clone());
             break;
@@ -1254,7 +1265,10 @@ fn cmd_ghi_dia(
             sezoy_creator::assess::Verdict::Impossible(_)
         )
     {
-        eprintln!("[build-media] tu choi `{}`: {}", dev.path, assessment.headline);
+        eprintln!(
+            "[build-media] tu choi `{}`: {}",
+            dev.path, assessment.headline
+        );
         return ExitCode::from(2);
     }
     if !sidecar && !dev.removable {
@@ -1264,7 +1278,13 @@ fn cmd_ghi_dia(
         );
         return ExitCode::from(2);
     }
-    let table = match a.table.as_deref().unwrap_or("mbr").to_ascii_lowercase().as_str() {
+    let table = match a
+        .table
+        .as_deref()
+        .unwrap_or("mbr")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "gpt" => sezoy_creator::table::TableKind::Gpt,
         "mbr" => sezoy_creator::table::TableKind::Mbr,
         o => {
@@ -1283,11 +1303,33 @@ fn cmd_ghi_dia(
     };
     let _ = target;
     // Nhánh Legacy MBR: sinh core.img + boot.img từ bộ GRUB2 nếu có --grub-toolkit.
+    //
+    // `OD-176`: **hai** cách sinh, khác nhau ở `prefix`/module:
+    //  * `Sidecar` — ghi lên **volume đang chạy** (phân vùng active, thường
+    //    NTFS và KHÔNG phải phân vùng 1) ⇒ core phải tự dò phân vùng
+    //    (`sinh_legacy_sidecar`).
+    //  * Media/USB — phân vùng 1 là ESP FAT đã biết ⇒ prefix cứng đủ tin
+    //    (`sinh_legacy`).
     let (core_img, boot_img_440) = match (table, a.grub_toolkit.as_deref()) {
+        (sezoy_creator::table::TableKind::Mbr, Some(dir)) if sidecar => {
+            match sezoy_creator::mediabuild::sinh_legacy_sidecar(std::path::Path::new(dir)) {
+                Some((c, b)) => {
+                    println!("legacy     core.img {} B + boot.img 440 B (sidecar, tu do phan vung) tu {dir}", c.len());
+                    (Some(c), Some(b))
+                }
+                None => {
+                    eprintln!("[build-media] CANH BAO: khong sinh duoc core.img (thieu grub-mkimage/module) — bo nhanh Legacy");
+                    (None, None)
+                }
+            }
+        }
         (sezoy_creator::table::TableKind::Mbr, Some(dir)) => {
             match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
                 Some((c, b)) => {
-                    println!("legacy     core.img {} B + boot.img 440 B tu {dir}", c.len());
+                    println!(
+                        "legacy     core.img {} B + boot.img 440 B tu {dir}",
+                        c.len()
+                    );
                     (Some(c), Some(b))
                 }
                 None => {
@@ -1353,8 +1395,8 @@ fn cmd_ghi_dia(
                 eprintln!("[build-media] duong dan khong hop le: {path}");
                 return ExitCode::from(1);
             }
-            let dst = std::path::Path::new(&mount)
-                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dst =
+                std::path::Path::new(&mount).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if let Some(dir) = dst.parent() {
                 if let Err(e) = std::fs::create_dir_all(dir) {
                     eprintln!("[build-media] tao {}: {e}", dir.display());
@@ -1403,14 +1445,22 @@ fn cmd_ghi_dia(
         }
         return ExitCode::SUCCESS;
     }
-    let f = match std::fs::OpenOptions::new().read(true).write(true).open(&dev.path) {
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&dev.path)
+    {
         Ok(f) => f,
         Err(e) => {
             eprintln!("[build-media] mo {} (can Admin/root): {e}", dev.path);
             return ExitCode::from(1);
         }
     };
-    let mut d = sezoy_creator::devicebuf::ThietBiDem::moi(f, dev.size, sezoy_creator::sector::SectorSize::S512);
+    let mut d = sezoy_creator::devicebuf::ThietBiDem::moi(
+        f,
+        dev.size,
+        sezoy_creator::sector::SectorSize::S512,
+    );
     let yc = sezoy_creator::mediapipe::YeuCauMedia {
         device: &dev.path,
         total_byte: dev.size,
@@ -1427,7 +1477,11 @@ fn cmd_ghi_dia(
         "ghi dia    {} ({} B) table={:?} datafs={:?}",
         dev.path, dev.size, table, datafs
     );
-    match sezoy_creator::mediapipe::create_media(&mut d, &yc, &mut sezoy_creator::workflow::KhongTheoDoi) {
+    match sezoy_creator::mediapipe::create_media(
+        &mut d,
+        &yc,
+        &mut sezoy_creator::workflow::KhongTheoDoi,
+    ) {
         Ok(kq) => {
             // `ThietBiDem` không có `flush`; lấy lại file bên trong và `sync_all`
             // để dữ liệu xuống đĩa thật.

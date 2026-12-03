@@ -257,7 +257,11 @@ pub fn patch_boot_img(
 ///
 /// `boot.img` đã nạp sector `lba_core`; blocklist mô tả các sector **còn lại**
 /// ⇒ `start = lba_core + 1`, `len = só_sector - 1`. `high` = 0, `seg` giữ nguyên.
-pub fn patch_blocklist(core: &mut [u8], lba_core: u64, sector_count: u64) -> Result<(), LegacyError> {
+pub fn patch_blocklist(
+    core: &mut [u8],
+    lba_core: u64,
+    sector_count: u64,
+) -> Result<(), LegacyError> {
     if sector_count < 2 {
         return Err(LegacyError::Io(format!(
             "core.img chi {sector_count} sector — phai >= 2"
@@ -319,7 +323,11 @@ pub fn but_legacy<D: Read + Write + Seek>(
     // So sector that = len_goc + 1 (sector dau + cac sector con lai).
     let sector_count = len_goc + 1;
 
-    patch_blocklist(&mut core[..(sector_count * 512) as usize], lba, sector_count)?;
+    patch_blocklist(
+        &mut core[..(sector_count * 512) as usize],
+        lba,
+        sector_count,
+    )?;
     dev.seek(SeekFrom::Start(lba * 512))
         .map_err(|e| LegacyError::Io(e.to_string()))?;
     dev.write_all(&core[..(sector_count * 512) as usize])
@@ -486,10 +494,7 @@ const BL_FIRST: usize = 512 - BL_SLOT_BYTES;
 /// mà firmware truyền — không hardcode `0x80`.
 ///
 /// Chữ ký `55AA` đặt tường minh: file này không có bảng phân vùng đi kèm.
-pub fn bootsector_cho_core_file(
-    boot_code: &[u8],
-    lba_core: u64,
-) -> Result<Vec<u8>, LegacyError> {
+pub fn bootsector_cho_core_file(boot_code: &[u8], lba_core: u64) -> Result<Vec<u8>, LegacyError> {
     if boot_code.len() < 440 {
         return Err(LegacyError::Io(format!(
             "boot.img code phai >= 440 byte, duoc {}",
@@ -547,9 +552,7 @@ pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
     if BL_FIRST + BL_SLOT_BYTES > 512 || dung > BL_FIRST {
         return Err(LegacyError::PhanManh {
             so_manh: manh.len(),
-            chi_tiet: format!(
-                "{dung} byte blocklist > {BL_FIRST} byte còn trống trong sector đầu"
-            ),
+            chi_tiet: format!("{dung} byte blocklist > {BL_FIRST} byte còn trống trong sector đầu"),
         });
     }
     Ok(manh)
@@ -560,10 +563,7 @@ pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
 /// Thứ tự ghi: mục **đầu** tiên (LBA thấp nhất của mảng, `0x1F4`) là mảnh
 /// **CUỐI** của file — vì `diskboot.S` đọc từ `LOCAL(firstlist)` rồi `+12`,
 /// còn `setup.c` thì điền `bl->block` từ `first_block` **lùi xuống**.
-pub fn patch_blocklist_nhieu_manh(
-    core: &mut [u8],
-    manh: &[ManhCore],
-) -> Result<(), LegacyError> {
+pub fn patch_blocklist_nhieu_manh(core: &mut [u8], manh: &[ManhCore]) -> Result<(), LegacyError> {
     if core.len() < 512 {
         return Err(LegacyError::Io(format!(
             "core.img phai >= 1 sector, duoc {} byte",
@@ -820,11 +820,6 @@ mod tests {
 
     // ---------------- `OD-176`: Legacy sidecar tren volume thuong -------------
 
-
-
-
-
-
     // ------------- `OD-176`: blocklist sidecar (nhieu manh) -------------------
 
     /// Boot sector phai mang **LBA that** cua core.img, khong phai `1` nhu
@@ -834,14 +829,25 @@ mod tests {
         let s = bootsector_cho_core_file(&boot_img_gia()[..440], (1u64 << 32) | 0x1234).unwrap();
         assert_eq!(s.len(), 512);
         assert_eq!(
-            u32::from_le_bytes(s[KERNEL_SECTOR_LO..KERNEL_SECTOR_LO + 4].try_into().unwrap()),
+            u32::from_le_bytes(
+                s[KERNEL_SECTOR_LO..KERNEL_SECTOR_LO + 4]
+                    .try_into()
+                    .unwrap()
+            ),
             0x1234
         );
         assert_eq!(
-            u32::from_le_bytes(s[KERNEL_SECTOR_HI..KERNEL_SECTOR_HI + 4].try_into().unwrap()),
+            u32::from_le_bytes(
+                s[KERNEL_SECTOR_HI..KERNEL_SECTOR_HI + 4]
+                    .try_into()
+                    .unwrap()
+            ),
             1
         );
-        assert_eq!(s[BOOT_DRIVE_OFF], BOOT_DRIVE_FIRMWARE, "phai de firmware chon dia");
+        assert_eq!(
+            s[BOOT_DRIVE_OFF], BOOT_DRIVE_FIRMWARE,
+            "phai de firmware chon dia"
+        );
         assert_eq!((s[510], s[511]), (0x55, 0xAA));
     }
 
@@ -857,7 +863,13 @@ mod tests {
     #[test]
     fn gop_manh_gop_file_lien_tuc() {
         let m = gop_manh(&[100, 101, 102, 103]).unwrap();
-        assert_eq!(m, vec![ManhCore { lba: 100, so_sector: 4 }]);
+        assert_eq!(
+            m,
+            vec![ManhCore {
+                lba: 100,
+                so_sector: 4
+            }]
+        );
     }
 
     /// File **phan manh** ⇒ nhieu manh, moi manh giu so sector cua no.
@@ -867,9 +879,18 @@ mod tests {
         assert_eq!(
             m,
             vec![
-                ManhCore { lba: 100, so_sector: 2 },
-                ManhCore { lba: 500, so_sector: 3 },
-                ManhCore { lba: 900, so_sector: 1 },
+                ManhCore {
+                    lba: 100,
+                    so_sector: 2
+                },
+                ManhCore {
+                    lba: 500,
+                    so_sector: 3
+                },
+                ManhCore {
+                    lba: 900,
+                    so_sector: 1
+                },
             ]
         );
     }
@@ -879,8 +900,14 @@ mod tests {
     #[test]
     fn patch_nhieu_manh_ghi_nguoc_va_kiem_lai() {
         let manh = [
-            ManhCore { lba: 100, so_sector: 2 },
-            ManhCore { lba: 500, so_sector: 3 },
+            ManhCore {
+                lba: 100,
+                so_sector: 2,
+            },
+            ManhCore {
+                lba: 500,
+                so_sector: 3,
+            },
         ];
         let mut core = vec![0u8; 1024];
         patch_blocklist_nhieu_manh(&mut core, &manh).unwrap();
@@ -893,10 +920,16 @@ mod tests {
             100,
             "muc 0x1F4 phai la manh DAU cua file"
         );
-        assert_eq!(u16::from_le_bytes(core[first + 8..first + 10].try_into().unwrap()), 2);
+        assert_eq!(
+            u16::from_le_bytes(core[first + 8..first + 10].try_into().unwrap()),
+            2
+        );
         // Mục kế tiếp nằm LÙI 12 byte.
         let second = BL_FIRST - 12;
-        assert_eq!(u64::from_le_bytes(core[second..second + 8].try_into().unwrap()), 500);
+        assert_eq!(
+            u64::from_le_bytes(core[second..second + 8].try_into().unwrap()),
+            500
+        );
         // Segment: mảnh đầu vào 0x820; mảnh sau cộng `so_sector << 5`.
         let seg_dau = u16::from_le_bytes(core[first + 10..first + 12].try_into().unwrap());
         let seg_sau = u16::from_le_bytes(core[second + 10..second + 12].try_into().unwrap());
@@ -912,7 +945,10 @@ mod tests {
     /// Byte bi sua sau khi vá ⇒ `kiem_blocklist` bat duoc.
     #[test]
     fn kiem_blocklist_bat_byte_bi_sua() {
-        let manh = [ManhCore { lba: 100, so_sector: 2 }];
+        let manh = [ManhCore {
+            lba: 100,
+            so_sector: 2,
+        }];
         let mut core = vec![0u8; 1024];
         patch_blocklist_nhieu_manh(&mut core, &manh).unwrap();
         core[BL_FIRST] ^= 0xFF;

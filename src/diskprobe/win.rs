@@ -412,7 +412,9 @@ fn file_lcns(path: &std::path::Path) -> Option<Vec<i64>> {
     if handle == INVALID_HANDLE_VALUE || handle == ptr::null_mut() {
         return None;
     }
-    let mut out: Vec<i64> = Vec::new();
+    // Gom extent `(Lcn, số cluster)` rồi trải thành dãy LCN bằng hàm thuần
+    // [`super::trai_extent_lcn`] (test được ở mọi nền).
+    let mut extents: Vec<(i64, i64)> = Vec::new();
     // Bắt đầu từ VCN 0; lặp khi buffer chưa đủ (`ERROR_MORE_DATA`, mã 234).
     let mut buffer = vec![0u8; RP_BUFFER_START];
     let mut start = STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 };
@@ -460,12 +462,13 @@ fn file_lcns(path: &std::path::Path) -> Option<Vec<i64>> {
                 unsafe { CloseHandle(handle) };
                 return None;
             }
-            let len = (extent.NextVcn - vcn_hien_tai) as usize;
+            let len = extent.NextVcn - vcn_hien_tai;
             if extent.NextVcn <= vcn_hien_tai {
                 unsafe { CloseHandle(handle) };
                 return None;
             }
-            out.extend(std::iter::repeat(extent.Lcn).take(len));
+            // `[vcn_hien_tai, NextVcn)` ánh xạ LCN **tăng dần** từ `extent.Lcn`.
+            extents.push((extent.Lcn, len));
             vcn_hien_tai = extent.NextVcn;
         }
         // `ok != 0` (không phải MORE_DATA) ⇒ một lần đọc đủ cả file.
@@ -475,6 +478,7 @@ fn file_lcns(path: &std::path::Path) -> Option<Vec<i64>> {
         start.StartingVcn = vcn_hien_tai;
     }
     unsafe { CloseHandle(handle) };
+    let out = super::trai_extent_lcn(&extents);
     (!out.is_empty()).then_some(out)
 }
 
@@ -726,4 +730,38 @@ fn nul_terminated(buffer: &[u16]) -> String {
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_clusters;
+    use std::path::Path;
+
+    /// `OD-176`: đo vị trí THẬT của một file liền mạch trên NTFS này. Bất biến
+    /// sống còn: các cluster phải **tăng dần liên tiếp** (blocklist GRUB cần
+    /// vậy), không được trả về cùng một LCN lặp lại — bug cũ khiến kernel đứng
+    /// ở `GRUB `. Test này chạy trên chính máy đo nên bắt được hồi quy ngay.
+    #[test]
+    fn file_clusters_tra_extent_lien_mach_tang_dan() {
+        let dir = std::env::temp_dir();
+        let p = dir.join(format!("od176-clusters-{}.bin", std::process::id()));
+        // Kích thước lẻ để chắc chắn nhiều cluster (>1) và không bội số cluster.
+        std::fs::write(&p, vec![0xA5u8; 200_000]).unwrap();
+        let clusters = file_clusters(&p);
+        let _ = std::fs::remove_file(&p);
+        let clusters = clusters.expect("do duoc cluster (NTFS ho tro retrieval pointers)");
+        assert!(clusters.len() >= 2, "200_000 B phai phu nhieu cluster");
+        // Bất biến của file liền mạch: chênh lệch bằng đúng bước cluster (4096).
+        let step = clusters[1] - clusters[0];
+        assert!(step > 0, "cluster phai TANG dan, khong lap: {clusters:?}");
+        for w in clusters.windows(2) {
+            assert_eq!(w[1] - w[0], step, "phai lien mach deu buoc: {clusters:?}");
+        }
+    }
+
+    /// Đường gắn tạm không phải `<ổ>:\...` ⇒ phải trả `None` (không đoán bừa).
+    #[test]
+    fn file_clusters_tu_choi_duong_dan_khong_phai_o_dia() {
+        assert!(file_clusters(Path::new(r"\\?\C:\x")).is_none());
+    }
 }

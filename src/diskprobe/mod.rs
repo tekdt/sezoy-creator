@@ -224,6 +224,29 @@ pub fn cluster_bytes_of(mount: &str) -> Option<u64> {
     platform::cluster_bytes_of(mount)
 }
 
+/// Trải các **extent** `(Lcn, số cluster)` của một file thành danh sách LCN
+/// **theo thứ tự file, mỗi cluster một phần tử** (`OD-176`).
+///
+/// Một extent `(lcn, len)` phủ `len` cluster **liên tiếp** trên đĩa: cluster
+/// thứ `k` nằm ở `lcn + k`. Hàm này là phần thuần của đường đo LCN (tách khỏi
+/// `FSCTL_GET_RETRIEVAL_POINTERS` để test được ở mọi nền).
+///
+/// Vì sao tách ra: bản đầu của `file_lcns` (`win.rs`) trả **cùng một LCN** cho
+/// mọi cluster của một extent (`repeat(lcn).take(len)`) ⇒ blocklist GRUB toàn
+/// LBA trùng nhau ⇒ `diskboot.S` đọc lại sector 0 hết vòng ⇒ màn hình đứng ở
+/// `GRUB ` (`OD-176`, đo trong VM Win10 x32). Đường QEMU trong
+/// `examples/legacy-sidecar-chain` không lộ bug vì tự dựng `lba_core + i`.
+pub fn trai_extent_lcn(extents: &[(i64, i64)]) -> Vec<i64> {
+    let mut out = Vec::new();
+    for &(lcn, len) in extents {
+        if len <= 0 {
+            continue;
+        }
+        out.extend((0..len).map(|k| lcn + k));
+    }
+    out
+}
+
 #[cfg(windows)]
 #[path = "win.rs"]
 mod platform;
@@ -248,6 +271,26 @@ mod tests {
             size,
             index,
         }
+    }
+
+    /// `OD-176`: extent phải trải thành LCN **tăng dần**, không lặp một LCN.
+    /// Hồi quy: `file_lcns` từng trả `repeat(lcn)` ⇒ blocklist GRUB toàn LBA
+    /// trùng ⇒ kernel đứng ở `GRUB ` trong VM Win10 x32.
+    #[test]
+    fn extent_trai_thanh_lcn_tang_dan() {
+        // Một extent liền (như core.img trên NTFS): 40 cluster từ LCN 100.
+        let mot = trai_extent_lcn(&[(100, 40)]);
+        assert_eq!(mot.len(), 40);
+        assert_eq!(mot[0], 100);
+        assert_eq!(mot[1], 101); // KHÔNG được lặp lại 100
+        assert_eq!(mot[39], 139);
+
+        // Hai extent rời: cluster thứ k của mỗi extent là lcn + k.
+        let hai = trai_extent_lcn(&[(100, 3), (500, 2)]);
+        assert_eq!(hai, vec![100, 101, 102, 500, 501]);
+
+        // Extent rỗng/âm bị bỏ qua, không sinh phần tử.
+        assert!(trai_extent_lcn(&[(7, 0), (9, -1)]).is_empty());
     }
 
     fn usb() -> RawDisk {

@@ -86,6 +86,14 @@ const BIOS_MODULES: &[&str] = &[
     "part_gpt",
     "fat",
     "iso9660",
+    // `OD-176`: đường **sidecar Legacy** ghi cây media lên volume đang chạy —
+    // thường là **NTFS** (`C:` của Windows). Thiếu `ntfs` thì core.img không
+    // đọc nổi `\boot\grub\grub.cfg` và rơi vào prompt trơ (đã đo trong VM
+    // Win10 x32: `diskpart` cho C: = phân vùng 2 kiểu NTFS). `exfat`/`ext2`
+    // phủ nốt volume dữ liệu khi sidecar trỏ ổ ngoài.
+    "ntfs",
+    "exfat",
+    "ext2",
     "search",
     "search_fs_file",
     "search_label",
@@ -324,6 +332,10 @@ mod tests {
         // `loopback` de lap .iso, `linux` de nap ipxe.lkrn.
         assert!(s.modules.contains(&"loopback"));
         assert!(s.modules.contains(&"linux"));
+        // `OD-176`: duong sidecar ghi len volume dang chay (thuong NTFS) —
+        // thieu `ntfs` thi core.img khong doc noi grub.cfg (do trong VM Win10
+        // x32: C: = phan vung 2 NTFS, GRUB dung o prompt tro).
+        assert!(s.modules.contains(&"ntfs"), "thieu ntfs: {:?}", s.modules);
     }
 
     #[test]

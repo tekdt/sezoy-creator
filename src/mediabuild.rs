@@ -76,8 +76,9 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
                 crate::assets::AssetKind::IpxeShim | crate::assets::AssetKind::IpxeShimAa64 => {
                     "/EFI/BOOT/shim_ipxe.efi".into()
                 }
-                crate::assets::AssetKind::IpxeBinary
-                | crate::assets::AssetKind::IpxeBinaryAa64 => "/EFI/BOOT/IPXE.EFI".into(),
+                crate::assets::AssetKind::IpxeBinary | crate::assets::AssetKind::IpxeBinaryAa64 => {
+                    "/EFI/BOOT/IPXE.EFI".into()
+                }
                 _ => continue,
             };
             // `OD-174`: khi Secure Boot TẮT, firmware nạp thẳng
@@ -122,7 +123,10 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
 
     // --- 4. autoexec.ipxe ở GỐC ESP (iPXE dò file:/autoexec.ipxe) ---
     if let Some(auth) = &yc.auth {
-        push("/autoexec.ipxe".into(), ipxeauth::render_phase1(auth).into_bytes());
+        push(
+            "/autoexec.ipxe".into(),
+            ipxeauth::render_phase1(auth).into_bytes(),
+        );
     }
 
     // --- 5. Cây module + .iso (giữ nguyên byte) ---
@@ -193,6 +197,39 @@ pub fn sinh_legacy(
     let boot = tk.boot_img_440().ok()?;
     Some((core, boot))
 }
+
+/// Sinh `(core.img, boot.img_440)` cho đường **sidecar Legacy** (`OD-176`): cây
+/// media được chép lên **volume đang chạy** (phân vùng active của Windows),
+/// KHÔNG phải media USB mới.
+///
+/// Khác `sinh_legacy(Mbr)` ở một điểm sống còn: prefix **không được cứng**
+/// `(hd0,1)`. Trên máy thật, phân vùng active không chắc là phân vùng 1 —
+/// đo trong VM Win10 x32 (`diskpart list partition`): **P1 = System Reserved
+/// 50 MB**, **P2 = C: 29 GB**. Prefix cứng `(hd0,1)` trỏ nhầm System Reserved
+/// ⇒ GRUB không thấy `grub.cfg` và dừng ở prompt trơ (đã đo: màn hình chỉ in
+/// `GRUB`). Vì vậy nhúng config `-c` để core **tự dò** phân vùng chứa
+/// `\boot\grub\grub.cfg` rồi đặt `prefix` theo đó.
+///
+/// Module `ntfs` (đã có trong `BIOS_MODULES`) là bắt buộc để đọc được `C:`.
+pub fn sinh_legacy_sidecar(toolkit_dir: &std::path::Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    let tk = crate::mkimage::Toolkit::new(toolkit_dir);
+    // Config nhúng chạy NGAY trong core trước khi vào `normal`: dò phân vùng
+    // (bất kể số thứ tự) chứa `grub.cfg` của Creator, đặt `prefix`, rồi giao
+    // lại cho `normal`. `search` đã có trong danh sách module BIOS.
+    let cfg = "search --no-floppy --set=root --file /boot/grub/grub.cfg\n\
+               if [ -n \"$root\" ]; then set prefix=($root)/boot/grub; fi\n\
+               normal\n";
+    // prefix chỉ là giá trị mồi — `search` trong config sẽ ghi đè khi tìm thấy.
+    let core = tk
+        .generate_with_config(
+            crate::bootplan::GrubFlavor::I386Pc,
+            "(hd0,1)/boot/grub",
+            Some(cfg),
+        )
+        .ok()?;
+    let boot = tk.boot_img_440().ok()?;
+    Some((core, boot))
+}
 /// Như [`lap`] nhưng trả [`crate::media::MediaLayout`] — để CLI (`build-media`)
 /// dùng lại được `sanity_check`/`pack` mà không đổi nhiều chỗ.
 pub fn lap_as_layout(yc: &YeuCauNoiDung<'_>) -> Result<crate::media::MediaLayout, String> {
@@ -253,5 +290,14 @@ mod tests {
         );
         let _ = AssetKind::GrubCore;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `OD-176`: core.img cho **sidecar** phải tự dò phân vùng (nhúng config
+    /// `-c`) vì phân vùng active không chắc là phân vùng 1 (đo trong VM Win10
+    /// x32: C: là phân vùng 2). Không có bộ công cụ ⇒ trả `None`, KHÔNG panic.
+    #[test]
+    fn sidecar_legacy_without_toolkit_returns_none_not_panic() {
+        let missing = std::path::Path::new("/khong/co/grubkit-od176");
+        assert!(sinh_legacy_sidecar(missing).is_none());
     }
 }

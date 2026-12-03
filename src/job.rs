@@ -577,8 +577,8 @@ pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result
     let dst = std::path::Path::new(mount).join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
     // --- 1. core.img: đổi cluster -> LBA sector, gộp mảnh, vá blocklist ---
     let core_path = std::path::Path::new(mount).join(crate::executor::LEGACY_CORE_IMG_NAME);
-    let mut core = std::fs::read(&core_path)
-        .map_err(|e| format!("doc {}: {e}", core_path.display()))?;
+    let mut core =
+        std::fs::read(&core_path).map_err(|e| format!("doc {}: {e}", core_path.display()))?;
     let core_at = crate::diskprobe::file_clusters(&core_path)
         .ok_or_else(|| format!("khong suy duoc vi tri cluster cua {}", core_path.display()))?;
     // Lấy cluster size từ FILESYSTEM, không suy từ khoảng cách hai cluster
@@ -605,10 +605,38 @@ pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result
     let manh = crate::legacy::gop_manh(&lba_theo_sector).map_err(|e| e.to_string())?;
     crate::legacy::patch_blocklist_nhieu_manh(&mut core, &manh).map_err(|e| e.to_string())?;
     crate::legacy::kiem_blocklist(&core, &manh).map_err(|e| e.to_string())?;
-    std::fs::write(&core_path, &core).map_err(|e| format!("ghi {}: {e}", core_path.display()))?;
+    // Vá **TẠI CHỖ**. Không dùng `std::fs::write`: nó mở kèm `truncate` ⇒ NTFS
+    // giải phóng rồi cấp phát LẠI cluster ⇒ file dời chỗ, còn blocklist + LBA
+    // vừa tính trỏ **chỗ cũ** ⇒ GRUB đứng ở stage1 (`GRUB `). Đo được (`OD-176`,
+    // VM Win10 x32): file ở LCN 0x894C nhưng bootsector ghi LBA ứng LCN 0x8924 —
+    // lệch đúng 40 cluster = đúng cỡ file. Mở KHÔNG truncate, giữ nguyên kích
+    // thước ⇒ cùng cluster.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&core_path)
+            .map_err(|e| format!("mo ghi {}: {e}", core_path.display()))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek {}: {e}", core_path.display()))?;
+        f.write_all(&core)
+            .map_err(|e| format!("ghi {}: {e}", core_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", core_path.display()))?;
+    }
+    // Đo LẠI vị trí sau khi ghi: nếu NTFS vẫn dời file thì LBA đã vá là SAI —
+    // dừng, KHÔNG tạo entry trỏ nhầm (mục menu chết).
+    let sau = crate::diskprobe::file_clusters(&core_path)
+        .ok_or_else(|| format!("khong do lai duoc vi tri {}", core_path.display()))?;
+    if sau.first().map(|b| b / 512) != Some(lba_core) {
+        return Err(format!(
+            "core.img doi cho sau khi va (LBA {lba_core} -> {:?}) — blocklist se tro sai",
+            sau.first().map(|b| b / 512)
+        ));
+    }
     // --- 2. File bootsector: dựng với LBA thật, ghi đè bản mồi ---
-    let bootsector = crate::legacy::bootsector_cho_core_file(boot_code, lba_core)
-        .map_err(|e| e.to_string())?;
+    let bootsector =
+        crate::legacy::bootsector_cho_core_file(boot_code, lba_core).map_err(|e| e.to_string())?;
     std::fs::write(&dst, &bootsector).map_err(|e| format!("ghi {name}: {e}"))?;
     Ok(())
 }
