@@ -204,11 +204,22 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
     s.push_str("if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
 
     // Nhanh BIOS: GRUB2 cua BIOS nap ipxe.lkrn bang linux16.
+    //
+    // `OD-177`: iPXE nhan **script qua initrd**, KHONG phai qua file
+    // `autoexec.ipxe` tu dò (chuoi `autoexec.ipxe` = 0 lan trong `ipxe.lkrn`,
+    // nhung co 8 lan trong `ipxe.usb` cua ipxe.org). Doi chieu `syslinux.cfg`
+    // cua chinh ipxe.org cho `ipxe.usb`:
+    //     KERNEL ipxe.lkrn
+    //     APPEND initrd=autoexec.ipxe
+    // ⇒ thieu `initrd16` thi iPXE nap len nhung KHONG co script ⇒ roi vao
+    // autoboot (DHCP roi "Nothing to boot"). KHONG build lai iPXE (owner cam:
+    // mat hash ipxe.org cong bo + khong co SecureBoot).
     s.push_str("\nif [ \"$grub_platform\" = \"pc\" ]; then\n");
-    s.push_str("# Legacy BIOS: iPXE as a Linux kernel.\n");
+    s.push_str("# Legacy BIOS: iPXE as a Linux kernel, script passed as initrd.\n");
     s.push_str("    insmod linux16\n");
     s.push_str("    linux16 ");
     s.push_str(lkrn);
+    s.push_str("\n    initrd16 /autoexec.ipxe");
     s.push_str("\n    boot\n");
 
     // Nhanh UEFI: loopback esp.img (1 tang), chain shim trong do.
@@ -278,10 +289,15 @@ pub fn render_universal(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<St
     s.push_str("if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
 
     // --- Legacy BIOS: không có Secure Boot, nạp ipxe.lkrn bằng linux16 ---
+    // `OD-177`: iPXE nhận script qua **initrd**, không tự dò file (xem
+    // `syslinux.cfg` của ipxe.usb: `APPEND initrd=autoexec.ipxe`). Thiếu
+    // `initrd16` ⇒ iPXE nạp lên nhưng không có script ⇒ autoboot → DHCP →
+    // "Nothing to boot".
     s.push_str("\nif [ \"$grub_platform\" = \"pc\" ]; then\n");
     s.push_str("    insmod linux16\n");
     s.push_str("    linux16 ");
     s.push_str(lkrn);
+    s.push_str("\n    initrd16 /autoexec.ipxe");
     s.push_str("\n    boot\n");
 
     // --- UEFI: rẽ nhánh theo $shim_lock ---
@@ -539,6 +555,9 @@ mod tests {
         let cfg = render_dual(&p, "/esp.img", "/boot/ipxe.lkrn").unwrap();
         assert!(cfg.contains("[ \"$grub_platform\" = \"pc\" ]"), "{cfg}");
         assert!(cfg.contains("linux16 /boot/ipxe.lkrn"), "{cfg}");
+        // `OD-177`: iPXE nhan script qua initrd; thieu => iPXE autoboot (DHCP
+        // roi "Nothing to boot") du da nap duoc.
+        assert!(cfg.contains("initrd16 /autoexec.ipxe"), "{cfg}");
         assert!(cfg.contains("[ \"$grub_platform\" = \"efi\" ]"), "{cfg}");
         assert!(cfg.contains("loopback lb /esp.img"), "{cfg}");
         assert!(cfg.contains("chainloader (lb)/EFI/BOOT/BOOTX64.EFI"), "{cfg}");
