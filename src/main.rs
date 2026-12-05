@@ -1431,6 +1431,25 @@ fn cmd_ghi_dia(
                 }
             }
         }
+        // LỖI THẬT (OD-179, ô 4 GPT+BIOS): nhánh Legacy GPT trước đây rơi vào
+        // `_ => (None,None)` ⇒ media GPT+BIOS KHÔNG có core.img ⇒ BIOS báo
+        // "Operating System not found". `sinh_legacy` ĐÃ hỗ trợ GPT (prefix
+        // `(hd0,2)/boot/grub`, chèn vào BIOS Boot partition qua mediapipe).
+        (sezoy_creator::table::TableKind::Gpt, Some(dir)) => {
+            match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
+                Some((c, b)) => {
+                    println!(
+                        "legacy     core.img {} B + boot.img 440 B tu {dir} (GPT)",
+                        c.len()
+                    );
+                    (Some(c), Some(b))
+                }
+                None => {
+                    eprintln!("[build-media] CANH BAO: khong sinh duoc core.img cho GPT (thieu grub-mkimage/module) — bo nhanh Legacy");
+                    (None, None)
+                }
+            }
+        }
         _ => (None, None),
     };
     // `OD-176`: nhánh Sidecar Legacy — `bootmgr` BIOS chainload file boot sector
