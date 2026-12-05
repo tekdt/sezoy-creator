@@ -222,24 +222,44 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
     s.push_str("\n    initrd16 /autoexec.ipxe");
     s.push_str("\n    boot\n");
 
-    // Nhanh UEFI: loopback esp.img (1 tang), chain shim trong do.
+    // Nhanh UEFI: `esp` hoac la ANH FAT (loopback roi chain trong do), hoac la
+    // FILE PE that (chain truc tiep). Phan biet bang duoi `.efi`.
+    //
+    // LỖI THẬT (OD-179, boot VMware UEFI-nosb): caller (`mediabuild.rs`) truyen
+    // `/EFI/BOOT/IPXE.EFI` — mot file PE, KHONG phai anh FAT. `loopback` chi
+    // dung cho ANH (FAT/ISO); go `loopback lb /EFI/BOOT/IPXE.EFI` trong shell
+    // GRUB 2.16 tra `error: ...loopback.c:107:device name already exists` ⇒
+    // nhanh `efi` KHONG nap duoc gi ⇒ roi vao prompt `grub>`. Do lai bang tay:
+    // `chainloader /EFI/BOOT/IPXE.EFI` + `boot` ⇒ iPXE len, xac thuc
+    // `child.tekdt.org` OK. Vay file PE phai `chainloader` TRUC TIEP tu `$root`
+    // (phan vung FAT dang mount), KHONG qua `loopback`.
+    //
+    // Caller quyet dinh `esp` la SHIM (SB Bat) hay `IPXE.EFI` tran (SB Tat) —
+    // `grubcfg` chi chain dung duong dan duoc dua, khong tu doan.
     s.push_str("elif [ \"$grub_platform\" = \"efi\" ]; then\n");
-    s.push_str("# UEFI: mount the FAT image and chain the signed loader inside it.\n");
-    s.push_str("    insmod loopback\n    insmod fat\n    insmod chain\n");
-    s.push_str("    loopback lb ");
-    s.push_str(esp);
-    s.push('\n');
-    let (shim, direct) = match efi_plan.ipxe {
-        IpxeFlavor::EfiAa64 => ("BOOTAA64.EFI", "IPXE.EFI"),
-        IpxeFlavor::Efi32 => ("BOOTIA32.EFI", "IPXE.EFI"),
-        _ => ("BOOTX64.EFI", "IPXE.EFI"),
-    };
-    let name = if efi_plan.shim_for_ipxe == ShimNeed::Required {
-        shim
+    if esp.ends_with(".efi") || esp.ends_with(".EFI") {
+        // `esp` la FILE PE (khong phai anh): chain truc tiep tu `$root`.
+        s.push_str("# UEFI: chain the EFI loader directly (no FAT image to mount).\n");
+        s.push_str("    insmod chain\n");
+        s.push_str(&format!("    chainloader {esp}\n"));
     } else {
-        direct
-    };
-    s.push_str(&format!("    chainloader (lb)/EFI/BOOT/{name}\n"));
+        let (shim, direct) = match efi_plan.ipxe {
+            IpxeFlavor::EfiAa64 => ("BOOTAA64.EFI", "IPXE.EFI"),
+            IpxeFlavor::Efi32 => ("BOOTIA32.EFI", "IPXE.EFI"),
+            _ => ("BOOTX64.EFI", "IPXE.EFI"),
+        };
+        let name = if efi_plan.shim_for_ipxe == ShimNeed::Required {
+            shim
+        } else {
+            direct
+        };
+        s.push_str("# UEFI: mount the FAT image and chain the signed loader inside it.\n");
+        s.push_str("    insmod loopback\n    insmod fat\n    insmod chain\n");
+        s.push_str("    loopback lb ");
+        s.push_str(esp);
+        s.push('\n');
+        s.push_str(&format!("    chainloader (lb)/EFI/BOOT/{name}\n"));
+    }
     s.push_str("    boot\n");
     s.push_str("else\n");
     s.push_str("    echo \"SEZOY: unsupported platform $grub_platform\"\n");
@@ -564,6 +584,28 @@ mod tests {
         assert!(
             cfg.contains("search --no-floppy --set=root --file /boot/ipxe.lkrn"),
             "phai search bang lkrn (khong dung config trong memdisk): {cfg}"
+        );
+    }
+
+    /// LỖI THẬT (OD-179): caller truyen `esp` = **file PE** `/EFI/BOOT/IPXE.EFI`.
+    /// `loopback` chi dung cho ANH ⇒ truoc day nhanh UEFI roi vao shell. File
+    /// PE phai `chainloader` truc tiep, KHONG `loopback`, KHONG tham chieu
+    /// `(lb)/EFI/BOOT/...`.
+    #[test]
+    fn dual_config_chains_raw_efi_directly_without_loopback() {
+        let p = plan(&t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off)).unwrap();
+        let cfg = render_dual(&p, "/EFI/BOOT/IPXE.EFI", "/boot/ipxe.lkrn").unwrap();
+        assert!(
+            cfg.contains("chainloader /EFI/BOOT/IPXE.EFI"),
+            "file PE phai chain truc tiep: {cfg}"
+        );
+        assert!(
+            !cfg.contains("loopback lb /EFI/BOOT/IPXE.EFI"),
+            "KHONG duoc loopback file PE: {cfg}"
+        );
+        assert!(
+            !cfg.contains("(lb)/EFI/BOOT/"),
+            "KHONG duoc tham chieu anh FAT khi esp la file PE: {cfg}"
         );
     }
 

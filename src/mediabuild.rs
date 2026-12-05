@@ -100,25 +100,36 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
     }
 
     // --- 2. grub.cfg HAI NHÁNH lúc chạy ---
-    // Nhánh UEFI luôn `loopback` một ảnh FAT (ESP con) rồi chain loader bên
-    // trong — NHƯNG nếu người gọi không cấp `esp.img`, ta chain thẳng file
-    // nằm trên ESP hiện tại. Khi SB Bật, file phải là **shim** (ký), không phải
-    // `IPXE.EFI` trần; `render_universal` dùng `esp` làm thư mục gốc của
-    // `chainloader (lb)/EFI/BOOT/<tên>`, nên truyền `esp` = thư mục chứa file.
-    // Để đơn giản và đúng: nếu có `esp.img` → loopback nó; nếu không → dùng
-    // `render_dual` với plan đã chọn (nhánh cố định) để chain đúng shim/direct.
+    // Nhánh UEFI `chainloader` TRỰC TIẾP một file PE trên ESP hiện tại (KHÔNG
+    // `loopback` — đó là lỗi ô 2 `OD-179`: `loopback` chỉ dùng cho ẢNH). File PE
+    // phải là **shim** (ký) khi SB Bật, `IPXE.EFI` trần khi SB Tắt: cả hai nằm
+    // cùng `/EFI/BOOT/`. `render_dual` chain đúng đường dẫn được đưa.
+    let efi_file = if plan.shim_for_ipxe == bootplan::ShimNeed::Required {
+        "/EFI/BOOT/shim_ipxe.efi"
+    } else {
+        "/EFI/BOOT/IPXE.EFI"
+    };
     let cfg = match &yc.esp_img_path {
         Some(esp) => grubcfg::render_universal(&plan, esp, &yc.lkrn_path)?,
-        // Không có esp.img: dùng dual (nhánh UEFI cố định theo `plan`, chain
-        // shim khi SB Bật / IPXE.EFI khi Tắt). Nhánh BIOS vẫn dùng linux16.
-        None => grubcfg::render_dual(&plan, "/EFI/BOOT/IPXE.EFI", &yc.lkrn_path)?,
+        None => grubcfg::render_dual(&plan, efi_file, &yc.lkrn_path)?,
     };
     push("/boot/grub/grub.cfg".into(), cfg.into_bytes());
 
     // --- 3. Điểm vào $prefix của grubx64.efi (Canonical đặt /EFI/ubuntu) ---
+    // LỖI THẬT (OD-179, boot VMware UEFI-nosb): khi KHÔNG có shim, firmware nạp
+    // thẳng `EFI/BOOT/BOOT<ARCH>.EFI` = GRUB2 core Canonical, KHÔNG shim nào đặt
+    // `prefix` — GRUB2 tự dùng prefix **nhúng sẵn** trong binary, đo được là
+    // `/EFI/BOOT` (chuỗi `/EFI/BOOT` nằm trong `grubx64.efi`). Chỉ đặt cfg ở
+    // `/EFI/ubuntu/grub.cfg` ⇒ GRUB tìm `/EFI/BOOT/grub.cfg` KHÔNG thấy ⇒ rơi
+    // vào prompt `grub>`. Ghi thêm điểm vào ở `/EFI/BOOT/grub.cfg` cho nhánh
+    // KHÔNG shim. Nhánh CÓ shim (`uefi-sb`) giữ nguyên `/EFI/ubuntu` (shim nạp
+    // GRUB2 với `prefix=/EFI/ubuntu`, bootplan.rs:226).
     if let Some(prefix) = plan.grub_prefix {
         let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
-        push(format!("{prefix}/grub.cfg"), entry.into_bytes());
+        push(format!("{prefix}/grub.cfg"), entry.clone().into_bytes());
+        if plan.shim_for_grub == bootplan::ShimNeed::NotNeeded && prefix != "/EFI/BOOT" {
+            push("/EFI/BOOT/grub.cfg".into(), entry.into_bytes());
+        }
     }
 
     // --- 4. autoexec.ipxe ở GỐC ESP (iPXE dò file:/autoexec.ipxe) ---

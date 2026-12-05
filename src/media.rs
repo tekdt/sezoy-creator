@@ -292,14 +292,31 @@ where
     );
 
     // --- 3. grub.cfg điểm vào tại $prefix ---
+    // LỖI THẬT (OD-179, bắt bằng boot VMware UEFI-nosb): khi KHÔNG có shim
+    // (SB tắt, target `uefi-nosb`), firmware nạp thẳng GRUB2 core dưới tên
+    // `EFI/BOOT/BOOT<ARCH>.EFI`. Lúc này KHÔNG có shim đặt `prefix` — GRUB2 tự
+    // dùng prefix **nhúng sẵn** trong binary Canonical, đo được là `/EFI/BOOT`
+    // (chuỗi `/EFI/BOOT` nằm trong `grubx64.efi`). Chỉ đặt cfg ở
+    // `/EFI/ubuntu/grub.cfg` ⇒ GRUB tìm `/EFI/BOOT/grub.cfg` KHÔNG thấy ⇒ rơi
+    // vào prompt `grub>`. Ghi thêm điểm vào ở `/EFI/BOOT/grub.cfg` cho nhánh
+    // KHÔNG shim. Nhánh CÓ shim (`uefi-sb`) giữ nguyên `/EFI/ubuntu`: shim nạp
+    // GRUB2 với `prefix=/EFI/ubuntu` (bootplan.rs:226).
+    let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
     if let Some(prefix) = plan.grub_prefix {
-        let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
         put(
             &mut files,
             &mut names,
             format!("{prefix}/grub.cfg"),
-            entry.into_bytes(),
+            entry.clone().into_bytes(),
         );
+        if plan.shim_for_grub == ShimNeed::NotNeeded && prefix != "/EFI/BOOT" {
+            put(
+                &mut files,
+                &mut names,
+                "/EFI/BOOT/grub.cfg".to_string(),
+                entry.into_bytes(),
+            );
+        }
     }
 
     // --- 3b. Script iPXE pha 1 (xac thuc) ---
@@ -450,6 +467,42 @@ mod tests {
             "{:?}",
             m.files
         );
+    }
+
+    /// LỖI THẬT đã mắc (OD-179, boot VMware UEFI-nosb): không shim ⇒ firmware
+    /// nạp `BOOTX64.EFI` = GRUB2 core Canonical, prefix nhúng `/EFI/BOOT`. Media
+    /// chỉ có `/EFI/ubuntu/grub.cfg` + `/boot/grub/grub.cfg` ⇒ GRUB tìm
+    /// `/EFI/BOOT/grub.cfg` không thấy ⇒ prompt `grub>`. Phải ghi điểm vào ở
+    /// `/EFI/BOOT/grub.cfg` cho nhánh KHÔNG shim.
+    #[test]
+    fn sb_off_puts_entry_cfg_at_grub_embedded_prefix() {
+        let spec = spec_loose(
+            t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::Off),
+            vec![iso("a.iso")],
+        );
+        let m = assemble(&spec, provider).unwrap();
+        assert!(
+            m.files.iter().any(|f| f == "/EFI/BOOT/grub.cfg"),
+            "UEFI-nosb phai co diem vao /EFI/BOOT/grub.cfg (prefix nhung cua grubx64): {:?}",
+            m.files
+        );
+    }
+
+    /// Nhánh CÓ shim không được thêm `/EFI/BOOT/grub.cfg`: shim nạp GRUB2 với
+    /// `prefix=/EFI/ubuntu`, điểm vào nằm ở đó. Thêm chỗ khác là dấu hiệu sửa lạc.
+    #[test]
+    fn sb_on_does_not_put_extra_entry_cfg() {
+        let spec = spec_loose(
+            t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::On),
+            vec![iso("ipxe-x86_64-sb.iso")],
+        );
+        let m = assemble(&spec, provider).unwrap();
+        assert!(
+            !m.files.iter().any(|f| f == "/EFI/BOOT/grub.cfg"),
+            "uefi-sb khong duoc co /EFI/BOOT/grub.cfg: {:?}",
+            m.files
+        );
+        assert!(m.files.iter().any(|f| f == "/EFI/ubuntu/grub.cfg"), "{:?}", m.files);
     }
 
     #[test]
