@@ -195,11 +195,18 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
 
     // ⚠️ KHONG dung `search --file /boot/grub/grub.cfg`: voi GRUB2 standalone,
     // chinh config nam trong memdisk => search khop memdisk => `$root` tro ve
-    // memdisk => mo file FAT bao "not found" (da do). Chon phan vung chua
-    // `ipxe.lkrn` (chi co tren FAT that).
+    // memdisk => mo file FAT bao "not found" (da do).
+    //
+    // `OD-188` — LỖI ĐO THẬT (VMware UEFI, media GPT/MBR tạo bởi Creator):
+    // `search --file /boot/ipxe.lkrn` báo `error: no such device` và **xoá
+    // `$root`** trên media **UEFI** (không có `ipxe.lkrn` — file đó chỉ dùng cho
+    // nhánh BIOS). `$root` rỗng ⇒ cả nhánh `efi` `chainloader /EFI/BOOT/IPXE.EFI`
+    // cũng hỏng. Vì `search` lỗi KHÔNG dừng script, sau đó `if [ -z "$root" ]`
+    // mới chạy — nhưng `search` đã in lỗi rồi iPXE cũ vẫn bị nạp.
+    // Sửa: dò theo `boot/grub/grub.cfg` (LUÔN có trên media, cả BIOS lẫn UEFI).
     s.push_str("\n# Find the FAT partition from the disk we booted, not memdisk.\n");
     s.push_str("search --no-floppy --set=root --file ");
-    s.push_str(lkrn);
+    s.push_str(LOOPBACK_CFG);
     s.push('\n');
     s.push_str("if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
 
@@ -582,8 +589,9 @@ mod tests {
         assert!(cfg.contains("loopback lb /esp.img"), "{cfg}");
         assert!(cfg.contains("chainloader (lb)/EFI/BOOT/BOOTX64.EFI"), "{cfg}");
         assert!(
-            cfg.contains("search --no-floppy --set=root --file /boot/ipxe.lkrn"),
-            "phai search bang lkrn (khong dung config trong memdisk): {cfg}"
+            cfg.contains("search --no-floppy --set=root --file /boot/grub/grub.cfg"),
+            "OD-188: phai search bang grub.cfg (luôn có mặt trên mọi media). \
+             `/boot/ipxe.lkrn` KHONG co tren media UEFI -> `no such device` -> $root rong: {cfg}"
         );
     }
 

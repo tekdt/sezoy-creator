@@ -192,8 +192,64 @@ impl MediaLayout {
 
     /// Đóng gói thành ảnh FAT16 + MBR (đường `WholeDevice` kiểu cũ / kiểm chéo).
     pub fn pack(&self, fat_bytes: u64, part_start_lba: u32) -> Result<BuiltMedia, MediaError> {
+        self.pack_with_table(fat_bytes, part_start_lba, crate::table::TableKind::Mbr)
+    }
+
+    /// `OD-188`: như [`pack`](Self::pack) nhưng theo **bảng phân vùng** đã chọn.
+    /// `--image` trước đây bỏ qua `--table gpt` (luôn dựng MBR) ⇒ ảnh không
+    /// boot được trên firmware UEFI thật.
+    pub fn pack_with_table(
+        &self,
+        fat_bytes: u64,
+        part_start_lba: u32,
+        table: crate::table::TableKind,
+    ) -> Result<BuiltMedia, MediaError> {
+        self.pack_full(fat_bytes, part_start_lba, table, None, None)
+    }
+
+    /// `OD-188`: như [`pack_with_table`](Self::pack_with_table) nhưng nhúng
+    /// thêm mã boot **Legacy BIOS**: `boot_img_440` vào MBR gap (byte 0..440)
+    /// và `core_img` ngay sau MBR (byte 512..). Thiếu hai thứ này thì firmware
+    /// BIOS không nạp được gì (`Operating System not found`) — đo với VM
+    /// `win10x86` (BIOS) boot ảnh `--image` cũ. Đường `--disk` (create_media)
+    /// đã nhúng sẵn; `--image` trước đây thì không.
+    pub fn pack_full(
+        &self,
+        fat_bytes: u64,
+        part_start_lba: u32,
+        table: crate::table::TableKind,
+        boot_img_440: Option<&[u8]>,
+        core_img: Option<&[u8]>,
+    ) -> Result<BuiltMedia, MediaError> {
         let fat = mkmedia::build_fat16(fat_bytes, &self.files).map_err(MediaError::Media)?;
-        let image = mkmedia::wrap_in_mbr(&fat, part_start_lba).map_err(MediaError::Media)?;
+        let mut image = match table {
+            crate::table::TableKind::Gpt => mkmedia::wrap_in_gpt(&fat, part_start_lba),
+            crate::table::TableKind::Mbr => mkmedia::wrap_in_mbr(&fat, part_start_lba),
+        }
+        .map_err(MediaError::Media)?;
+        // BIOS boot code: boot.img 440 byte đầu + core.img vào gap (sau sector MBR,
+        // trước phân vùng @2048). GPT cũng cần (BIOS Boot partition thay gap, nhưng
+        // ở tầng ảnh lab ta nhét core vào ngay sau protective MBR).
+        if let Some(boot) = boot_img_440 {
+            if boot.len() != 440 {
+                return Err(MediaError::Media(format!(
+                    "boot.img phai 440 byte, nhan {}",
+                    boot.len()
+                )));
+            }
+            image[0..440].copy_from_slice(boot);
+        }
+        if let Some(core) = core_img {
+            let gap_end = part_start_lba as usize * 512;
+            let start = 512usize;
+            if start + core.len() > gap_end {
+                return Err(MediaError::Media(format!(
+                    "core.img {} B vuot gap {start}..{gap_end}",
+                    core.len()
+                )));
+            }
+            image[start..start + core.len()].copy_from_slice(core);
+        }
         let sha256 = mkmedia::sha256_hex(&image);
         Ok(BuiltMedia {
             image,

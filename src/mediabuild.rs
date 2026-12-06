@@ -127,7 +127,17 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
     if let Some(prefix) = plan.grub_prefix {
         let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
         push(format!("{prefix}/grub.cfg"), entry.clone().into_bytes());
-        if plan.shim_for_grub == bootplan::ShimNeed::NotNeeded && prefix != "/EFI/BOOT" {
+        // `OD-188`: điểm vào phải có ở **MỌI** nhánh UEFI, không chỉ nhánh
+        // KHÔNG shim. Sự thật đo được (đọc chuỗi trong `grubx64.efi`):
+        // prefix nhúng của binary Canonical là `/EFI/ubuntu` ở mọi bản. Khi
+        // SB Bật, shim nạp GRUB2 **không truyền `$prefix`** — GRUB2 vẫn dùng
+        // `/EFI/ubuntu`. Nhưng nếu một firmware/chain khác nạp thẳng
+        // `EFI/BOOT/BOOTX64.EFI` (hoặc GRUB tự rơi về mặc định), GRUB tìm
+        // `/EFI/BOOT/grub.cfg`; thiếu ⇒ prompt `grub>`. Trước `OD-188` chỉ
+        // ghi `/EFI/BOOT/grub.cfg` khi `shim_for_grub == NotNeeded` ⇒ media
+        // `x86_64-uefi-sb` KHÔNG có điểm vào này (đo: cây ESP chỉ có
+        // `EFI/ubuntu/grub.cfg`). Ghi **cả hai** là vô hại và bịt lỗ.
+        if prefix != "/EFI/BOOT" {
             push("/EFI/BOOT/grub.cfg".into(), entry.into_bytes());
         }
     }

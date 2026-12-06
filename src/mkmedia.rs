@@ -522,6 +522,93 @@ pub fn wrap_in_mbr(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `OD-188`: bọc ảnh FAT trong **bảng phân vùng GPT** (protective MBR + GPT
+/// header chính + bảng entry @LBA2 + header dự phòng ở sector cuối).
+///
+/// # Vì sao cần
+///
+/// `--image` trước đây luôn gọi [`wrap_in_mbr`] bất kể `--table`; người dùng
+/// xin `--table gpt` vẫn nhận ảnh MBR (đo: ảnh 68 MiB có phân vùng type `0x0E`
+/// @LBA 2048, `EFI PART` = 0). Ảnh GPT mới boot được trên firmware UEFI thật
+/// và khớp với đĩa do `create_media` ghi.
+///
+/// Bố cục (khớp `create_media`): LBA 0 protective MBR · LBA 1 GPT header ·
+/// LBA 2..33 bảng entry (128 entry) · `start_lba` dữ liệu FAT · 33 sector cuối
+/// (bảng + header dự phòng). Trả ảnh có tổng sector = `start_lba + fat_sectors
+/// + 33`.
+pub fn wrap_in_gpt(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
+    use crate::table::gpt;
+    if !fat.len().is_multiple_of(SECTOR) {
+        return Err("anh FAT khong la boi so sector 512".into());
+    }
+    // EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+    const ESP_GUID: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
+        0x3B,
+    ];
+    let fat_sectors = (fat.len() / SECTOR) as u64;
+    // 128 entry * 128 B = 16384 B = 32 sector
+    const N_ENT: u32 = 128;
+    const TBL_SECTORS: u64 = (N_ENT as u64 * 128) / SECTOR as u64; // 32
+    let data_start = start_lba as u64;
+    let data_end = data_start + fat_sectors - 1;
+    let last_lba = data_end + TBL_SECTORS + 1; // + backup table + backup header
+    let total_sectors = last_lba + 1;
+    let mut out = vec![0u8; total_sectors as usize * SECTOR as usize];
+
+    // --- Protective MBR @LBA0 ---
+    {
+        let m = &mut out[0..SECTOR];
+        m[440..444].copy_from_slice(&0x5E201125u32.to_le_bytes());
+        let p = &mut m[446..446 + 16];
+        p[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
+        p[4] = 0xEE; // GPT protective
+        p[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+        p[8..12].copy_from_slice(&1u32.to_le_bytes());
+        p[12..16].copy_from_slice(&((total_sectors.min(u32::MAX as u64) - 1) as u32).to_le_bytes());
+        m[510] = 0x55;
+        m[511] = 0xAA;
+    }
+
+    // --- Bảng entry @LBA2 ---
+    let mut table = vec![0u8; (N_ENT as usize) * 128];
+    gpt::build_entry_into(&mut table, 0, ESP_GUID, [0x11; 16], data_start, data_end, "SEZOY");
+    let tbl_off = 2 * SECTOR as usize;
+    out[tbl_off..tbl_off + table.len()].copy_from_slice(&table);
+
+    // --- Header chính @LBA1 ---
+    let mut h = gpt::build_header(
+        1,
+        last_lba,
+        2,
+        N_ENT,
+        data_start,
+        data_end,
+    );
+    gpt::set_crc_header(&mut h, &table);
+    out[SECTOR as usize..2 * SECTOR as usize].copy_from_slice(&h);
+
+    // --- Header dự phòng @last_lba + bảng dự phòng ngay trước ---
+    let bak_tbl_off = (last_lba - TBL_SECTORS + 1) as usize * SECTOR as usize;
+    out[bak_tbl_off..bak_tbl_off + table.len()].copy_from_slice(&table);
+    let mut hb = gpt::build_header(
+        last_lba,
+        1,
+        last_lba - TBL_SECTORS + 1,
+        N_ENT,
+        data_start,
+        data_end,
+    );
+    gpt::set_crc_header(&mut hb, &table);
+    out[last_lba as usize * SECTOR as usize..(last_lba + 1) as usize * SECTOR as usize]
+        .copy_from_slice(&hb);
+
+    // --- Dữ liệu FAT ---
+    let d = data_start as usize * SECTOR as usize;
+    out[d..d + fat.len()].copy_from_slice(fat);
+    Ok(out)
+}
+
 /// sha256 của một blob — dùng cho test byte-exact.
 pub fn sha256_hex(b: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -922,5 +1009,51 @@ mod tests {
             }
         }
         assert!(seen, "khong tim thay entry EFI trong root");
+    }
+}
+
+#[cfg(test)]
+mod od188_tests {
+    use super::*;
+
+    /// `OD-188`: `--image --table gpt` phải sinh **bảng GPT thật**, không phải
+    /// MBR. Trước sửa: protective MBR type = 0x0E, `EFI PART` = 0.
+    #[test]
+    fn wrap_in_gpt_produces_real_gpt_table() {
+        let fat = build_fat16(64 * 1024 * 1024, &[]).expect("fat");
+        let img = wrap_in_gpt(&fat, 2048).expect("gpt");
+        // Protective MBR
+        assert_eq!(img[450], 0xEE, "protective partition type phai la 0xEE");
+        assert_eq!(&img[510..512], &[0x55, 0xAA], "MBR signature");
+        // Primary header
+        assert_eq!(&img[512..520], b"EFI PART", "GPT header @LBA1");
+        let tbl_lba = u64::from_le_bytes(img[512 + 72..512 + 80].try_into().unwrap());
+        assert_eq!(tbl_lba, 2, "bang entry @LBA2");
+        // ESP entry type C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+        let t = 2 * 512;
+        assert_eq!(
+            img[t..t + 16].to_vec(),
+            vec![
+                0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
+                0xC9, 0x3B
+            ],
+            "P1 phai la EFI System Partition"
+        );
+        let start = u64::from_le_bytes(img[t + 32..t + 40].try_into().unwrap());
+        assert_eq!(start, 2048, "du lieu FAT bat dau @LBA 2048");
+        // Backup header o sector cuoi
+        let last = img.len() / 512 - 1;
+        assert_eq!(&img[last * 512..last * 512 + 8], b"EFI PART", "backup header");
+    }
+
+    /// Toàn vẹn dữ liệu FAT: byte FAT phải nằm đúng `start_lba`.
+    #[test]
+    fn wrap_in_gpt_places_fat_at_start_lba() {
+        let files = vec![MediaFile::new("/A.TXT", b"hello".to_vec())];
+        let fat = build_fat16(32 * 1024 * 1024, &files).expect("fat");
+        let img = wrap_in_gpt(&fat, 2048).expect("gpt");
+        let off = 2048 * 512;
+        assert_eq!(&img[off..off + fat.len()], &fat[..], "du lieu FAT khop");
+        assert!(img.len() > off + fat.len(), "co backup tail");
     }
 }

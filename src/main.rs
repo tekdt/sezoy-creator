@@ -1247,9 +1247,46 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         }
     }
 
-    // 7. Anh FAT+MBR tuy chon (kiem cheo bang boot/QEMU).
+    // 7. Anh FAT+MBR/GPT tuy chon (kiem cheo bang boot/QEMU).
+    // `OD-188`: ton trong `--table` — truoc day luon dung MBR.
     if let Some(img) = &a.image {
-        let built = match layout.pack(spec.fat_bytes, spec.part_start_lba) {
+        let img_table = match a.table.as_deref().unwrap_or("mbr").to_ascii_lowercase().as_str() {
+            "gpt" => sezoy_creator::table::TableKind::Gpt,
+            "mbr" => sezoy_creator::table::TableKind::Mbr,
+            o => {
+                eprintln!("[build-media] --table la: {o}");
+                return ExitCode::from(2);
+            }
+        };
+        // `OD-188`: anh cho target BIOS phai nhung ma boot Legacy (boot.img 440
+        // + core.img vao gap), neu khong firmware BIOS bao "Operating System
+        // not found" (do voi VM win10x86). Duong `--disk` da lam; `--image` thi chua.
+        let mut img_core: Option<Vec<u8>> = None;
+        let mut img_boot: Option<Vec<u8>> = None;
+        if target.firmware == bootplan::Firmware::Bios {
+            match a.grub_toolkit.as_deref().and_then(|dir| {
+                sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), img_table)
+            }) {
+                Some((c, b)) => {
+                    println!("image-legacy core.img {} B + boot.img 440 B", c.len());
+                    img_core = Some(c);
+                    img_boot = Some(b);
+                }
+                None => {
+                    eprintln!(
+                        "[build-media] CANH BAO: thieu --grub-toolkit de sinh boot code Legacy \
+                         cho --image (firmware BIOS se bao 'Operating System not found')"
+                    );
+                }
+            }
+        }
+        let built = match layout.pack_full(
+            spec.fat_bytes,
+            spec.part_start_lba,
+            img_table,
+            img_boot.as_deref(),
+            img_core.as_deref(),
+        ) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("[build-media] {e}");
