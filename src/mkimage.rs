@@ -100,6 +100,13 @@ const BIOS_MODULES: &[&str] = &[
     "echo",
     "test",
     "loopback",
+    // `OD-185`: `grub.cfg` nhánh Legacy nạp iPXE bằng `linux16`/`initrd16`.
+    // Thiếu `linux16` thì GRUB dừng ở prompt trơ (`can't find command 'linux16'`)
+    // — đo thật trên media MBR (VMware BIOS, VM `win10x86`). Chỉ `linux` KHÔNG đủ
+    // (`linux.mod` = 32-bit boot protocol). **KHÔNG thêm `initrd16`**: bộ công cụ
+    // GRUB2 không có `initrd16.mod` (lệnh do chính `linux16.mod` đăng ký); thêm
+    // vào làm `grub-mkimage` fail hẳn ⇒ creator bỏ cả nhánh Legacy.
+    "linux16",
     "linux",
     "normal",
     "configfile",
