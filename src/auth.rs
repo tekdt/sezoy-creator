@@ -149,6 +149,11 @@ pub struct AuthEngine<B: AuthBackend> {
     child_token_id: Option<String>,
     /// Hạn mức SaaS cấp kèm `/child-token` — chỉ để hiển thị (`OD-014`).
     quota: Option<Quota>,
+    /// `parent_token` giữ lại **bền** sau khi state chuyển `Configured`
+    /// (`OD-190`): cần token RAW để (a) lưu phiên 30 ngày nếu người dùng bật
+    /// toggle, (b) đổi child token mới. Trước đây chỉ nằm trong `HaveParentToken`
+    /// nên mất khi `write_config` — không lưu phiên được.
+    parent_token_giu: Option<Secret>,
 }
 
 impl<B: AuthBackend> AuthEngine<B> {
@@ -173,6 +178,7 @@ impl<B: AuthBackend> AuthEngine<B> {
             state: AuthState::Idle,
             child_token_id: None,
             quota: None,
+            parent_token_giu: None,
         })
     }
 
@@ -188,11 +194,14 @@ impl<B: AuthBackend> AuthEngine<B> {
         &self.client_label
     }
 
+    /// `parent_token` hiện có — dùng để **lưu phiên** (`OD-190`) và đổi child
+    /// token. Ưu tiên token bền (`parent_token_giu`) để vẫn trả về sau khi state
+    /// đã chuyển `Configured`.
     pub fn parent_token(&self) -> Option<&Secret> {
-        match &self.state {
+        self.parent_token_giu.as_ref().or(match &self.state {
             AuthState::HaveParentToken(t) => Some(t),
             _ => None,
-        }
+        })
     }
 
     pub fn child_token(&self) -> Option<&Secret> {
@@ -279,6 +288,7 @@ impl<B: AuthBackend> AuthEngine<B> {
                 }
             }
             PollOutcome::Authorized { parent_token } => {
+                self.parent_token_giu = Some(parent_token.clone());
                 self.state = AuthState::HaveParentToken(parent_token.clone());
             }
             PollOutcome::Denied | PollOutcome::Expired | PollOutcome::InvalidGrant => {
@@ -340,6 +350,7 @@ impl<B: AuthBackend> AuthEngine<B> {
             return Err(SaasError::Malformed("client_password"));
         }
         let token = self.backend.login(&self.base_url, account, password)?;
+        self.parent_token_giu = Some(token.clone());
         self.state = AuthState::HaveParentToken(token.clone());
         Ok(token)
     }
@@ -389,9 +400,21 @@ impl<B: AuthBackend> AuthEngine<B> {
         Ok(())
     }
 
-    /// Dựng [`ClientConfig`] từ `child_token` hiện có + [`ClientSpec`].
+    /// `OD-190`: nạp lại `parent_token` từ **phiên lưu** trên máy (đã giải mã)
+    /// — `serve` gọi lúc khởi động để bỏ qua form đăng nhập khi phiên còn hạn.
     ///
-    /// Chưa qua [`AuthState::HaveChildToken`] ⇒ [`SaasError::WrongState`].
+    /// Chỉ đặt `parent_token_giu`; `state` vẫn `Idle` cho tới khi có
+    /// `child_token`/config (đúng một state, không tự mints child ở đây).
+    pub fn resume_parent_token(&mut self, token: &Secret) -> Result<(), SaasError> {
+        if token.is_empty() || token.public_id().is_none() {
+            return Err(SaasError::Malformed("parent_token"));
+        }
+        self.parent_token_giu = Some(token.clone());
+        self.state = AuthState::HaveParentToken(token.clone());
+        Ok(())
+    }
+
+    /// Dựng [`ClientConfig`] từ `child_token` hiện có + [`ClientSpec`].
     /// Validate fail-closed TRƯỚC khi trả về (`SaasError::Config`) để CLI báo
     /// đúng mã thay vì ghi file hỏng.
     pub fn client_config(&self, spec: &ClientSpec) -> Result<ClientConfig, SaasError> {

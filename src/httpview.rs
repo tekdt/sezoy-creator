@@ -158,6 +158,9 @@ pub struct HttpView<B: AuthBackend> {
     /// Thư mục bộ công cụ GRUB2 (`grub-mkimage` + `i386-pc`) để sinh Legacy
     /// MBR (`core.img`/`boot.img`). Thiếu ⇒ ghi MBR không có nhánh Legacy.
     grub_toolkit: Option<PathBuf>,
+    /// `OD-190`: người dùng có bật "lưu đăng nhập 30 ngày" không. Mặc định
+    /// **false** (chạy trên máy người dùng cuối thì không ghi gì).
+    session_save: bool,
 }
 
 impl<B: AuthBackend> HttpView<B> {
@@ -172,12 +175,20 @@ impl<B: AuthBackend> HttpView<B> {
             isos: Vec::new(),
             flow: WebFlow::moi(),
             grub_toolkit: None,
+            session_save: false,
         }
     }
 
     /// Gắn thư mục bộ công cụ GRUB2 (`serve --grub-toolkit`).
     pub fn with_grub_toolkit(mut self, dir: impl Into<PathBuf>) -> Self {
         self.grub_toolkit = Some(dir.into());
+        self
+    }
+
+    /// `OD-190`: đánh dấu phiên đã được nạp từ file lưu (auto-login) để GUI
+    /// hiện toggle "lưu" ở trạng thái bật.
+    pub fn with_session_save(mut self, on: bool) -> Self {
+        self.session_save = on;
         self
     }
 
@@ -248,6 +259,8 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/job"
                 | "/api/job/stream"
                 | "/api/job/cancel"
+                | "/api/session"
+                | "/api/session/save"
         );
         match (req.method.as_str(), path) {
             ("GET", "/") => HttpResponse::html(200, index_html()),
@@ -263,6 +276,9 @@ impl<B: AuthBackend> HttpView<B> {
             },
             ("GET", "/api/status") => HttpResponse::json(200, &self.snapshot()),
             ("GET", "/api/i18n") => self.locale(&req.path),
+            // `OD-190`: trang thai phien luu (khong lo blob/token).
+            ("GET", "/api/session") => HttpResponse::json(200, &self.session_status()),
+            ("POST", "/api/session/save") => self.session_save(&req.body),
             ("POST", "/api/auth/device/begin") => self.begin_device(),
             ("POST", "/api/auth/device/poll") => self.poll_device(),
             ("POST", "/api/auth/login") => self.login(&req.body),
@@ -349,9 +365,29 @@ impl<B: AuthBackend> HttpView<B> {
             Ok(x) => x,
             Err(m) => return err_json(400, "malformed", m),
         };
+        // `OD-190`: client gửi kèm `save` để lưu phiên ngay sau khi đăng nhập.
+        self.session_save = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("save").and_then(Value::as_bool))
+            .unwrap_or(false);
         let pw = Secret::new(password);
         match self.engine.login_with_password(&account, &pw) {
-            Ok(_) => HttpResponse::json(200, &self.snapshot()),
+            Ok(_) => {
+                // Lưu phiên nếu người dùng đã bật toggle (lỗi lưu không chặn
+                // đăng nhập — trả về kèm `session` để UI biết).
+                let mut v = self.snapshot();
+                if self.session_save {
+                    let k = crate::session::khoa_may();
+                    let now = crate::session::now_unix();
+                    let secret = self.engine.parent_token().map(|s| s.expose().to_string());
+                    if let Some(sec) = secret {
+                        let _ = crate::session::tao_phien(k.as_ref(), &sec, now)
+                            .and_then(|p| crate::session::luu(&p));
+                    }
+                }
+                v["session"] = self.session_status();
+                HttpResponse::json(200, &v)
+            }
             Err(e) => err_json_saas(&e),
         }
     }
@@ -361,6 +397,68 @@ impl<B: AuthBackend> HttpView<B> {
         match self.engine.exchange_child_token(&label) {
             Ok(_) => HttpResponse::json(200, &self.snapshot()),
             Err(e) => err_json_saas(&e),
+        }
+    }
+
+    /// `OD-190`: trạng thái phiên lưu trên máy — **không** lộ blob/token.
+    fn session_status(&self) -> Value {
+        let mut v = json!({ "save_enabled": self.session_save });
+        match crate::session::doc() {
+            Ok(Some(p)) => {
+                let now = crate::session::now_unix();
+                v["saved"] = json!(true);
+                v["exp"] = json!(p.exp);
+                v["last_seen"] = json!(p.last_seen);
+                v["con_han"] = json!(crate::session::con_han(&p, now));
+                // `machine_ok` cần backend HĐH — bọc để không lỗi trên môi
+                // trường thiếu (vd Linux thiếu machine-id).
+                let k = crate::session::khoa_may();
+                v["machine_ok"] = json!(k.fingerprint().map(|m| m == p.machine).unwrap_or(false));
+            }
+            Ok(None) => {
+                v["saved"] = json!(false);
+                v["con_han"] = json!(false);
+            }
+            Err(e) => {
+                v["saved"] = json!(false);
+                v["con_han"] = json!(false);
+                v["error"] = json!(e.to_string());
+            }
+        }
+        v
+    }
+
+    /// `OD-190`: bật/tắt lưu phiên. `{save:true}` ⇒ lưu `parent_token` đang có
+    /// (đã mã hoá OS-native); `{save:false}` ⇒ **xoá** file phiên.
+    ///
+    /// Bật mà chưa có `parent_token` ⇒ `409` (chưa đăng nhập). Không tự đoán.
+    fn session_save(&mut self, body: &[u8]) -> HttpResponse {
+        let save = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("save").and_then(Value::as_bool))
+            .unwrap_or(false);
+        self.session_save = save;
+        if !save {
+            // Tắt ⇒ xoá ngay (fail-safe: không để credential nằm lại).
+            if let Err(e) = crate::session::xoa() {
+                return err_json(500, "io", &e.to_string());
+            }
+            return HttpResponse::json(200, &self.session_status());
+        }
+        let Some(secret) = self.engine.parent_token().map(|s| s.expose().to_string()) else {
+            self.session_save = false;
+            return err_json(409, "not_authenticated", "chua dang nhap — khong luu duoc");
+        };
+        let k = crate::session::khoa_may();
+        let now = crate::session::now_unix();
+        match crate::session::tao_phien(k.as_ref(), &secret, now)
+            .and_then(|p| crate::session::luu(&p))
+        {
+            Ok(_) => HttpResponse::json(200, &self.session_status()),
+            Err(e) => {
+                self.session_save = false;
+                err_json(500, "session_save", &e.to_string())
+            }
         }
     }
 
@@ -2291,4 +2389,58 @@ mod tests {
             "thieu ten buoc build"
         );
     }
+
+    // ---- OD-190: phien luu ----
+
+
+    /// `OD-190`: `GET /api/session` luôn trả schema `save_enabled` (không lộ
+    /// blob/token), kể cả khi chưa có phiên lưu.
+    #[test]
+    fn session_status_has_schema_and_no_secret() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("GET", "/api/session", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        assert!(j.get("save_enabled").is_some(), "{j}");
+        // Không có trường nào lộ token/blob.
+        let s = String::from_utf8_lossy(&r.body);
+        assert!(!s.contains("blob"), "khong duoc lo blob: {s}");
+        assert!(!s.contains("PARENT"), "khong duoc lo raw token: {s}");
+    }
+
+    /// `OD-190`: save=true khi CHƯA đăng nhập ⇒ `409`, và cờ `save_enabled`
+    /// phải tự về false (không giả vờ đã lưu).
+    #[test]
+    fn session_save_without_auth_is_409_and_clears_flag() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("POST", "/api/session/save", "{\"save\":true}"));
+        assert_eq!(r.status, 409, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(body_json(&r)["error"], "not_authenticated");
+        let r2 = v.handle(&req("GET", "/api/session", ""));
+        assert_eq!(body_json(&r2)["save_enabled"], false);
+    }
+
+    /// `OD-190`: save=false ⇒ xoá file phiên, luôn 200 (không lỗi nếu thiếu file).
+    #[test]
+    fn session_save_off_is_ok_and_zeroes_flag() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req("POST", "/api/session/save", "{\"save\":false}"));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["save_enabled"], false);
+    }
+
+    /// `OD-190`: route phiên vẫn bắt buộc CSRF như mọi `/api/*`.
+    #[test]
+    fn session_routes_enforce_csrf() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h(
+            "GET",
+            "/api/session",
+            "",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+    }
+
 }

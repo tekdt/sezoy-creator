@@ -576,6 +576,37 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     // `OD-014`: một state chung, hai view. `serve` đọc lại file CLI đã ghi để
     // view HTTP thấy `configured` thay vì `idle`; thiếu file thì bắt đầu Idle.
     let out_dir = std::path::PathBuf::from(&a.out_dir);
+    // `OD-190`: ưu tiên PHIÊN LƯU (30 ngày trượt) — mở lại Creator thì bỏ qua
+    // form đăng nhập. Chỉ dùng khi còn hạn VÀ đúng máy; hỏng/hết hạn ⇒ xoá file.
+    let mut session_save = false;
+    match sezoy_creator::session::doc() {
+        Ok(Some(p)) => {
+            let now = sezoy_creator::session::now_unix();
+            let k = sezoy_creator::session::khoa_may();
+            if sezoy_creator::session::con_han(&p, now) {
+                match sezoy_creator::session::doc_phien(k.as_ref(), &p, now) {
+                    Ok(raw) => {
+                        let sec = Secret::new(raw);
+                        if let Err(e) = eng.resume_parent_token(&sec) {
+                            eprintln!("[serve] phien luu: {e}");
+                        } else {
+                            session_save = true;
+                            println!("[serve] resume phien luu (con han, dung may)");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[serve] phien luu hong ({e}) -> xoa");
+                        let _ = sezoy_creator::session::xoa();
+                    }
+                }
+            } else {
+                println!("[serve] phien luu het han -> xoa, buoc dang nhap lai");
+                let _ = sezoy_creator::session::xoa();
+            }
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[serve] doc phien luu: {e}"),
+    }
     match sezoy_creator::saas::read_client_config(&out_dir) {
         Ok((path, cfg)) => {
             if let Err(e) = eng.resume_config(path.clone(), &cfg) {
@@ -590,7 +621,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    let mut view = HttpView::new(eng, a.spec.clone(), out_dir);
+    let mut view = HttpView::new(eng, a.spec.clone(), out_dir)
+        .with_session_save(session_save);
     if let Some(p) = a.devices_json.as_ref() {
         // Duong lab/CI: doc snapshot tu file, khong can quyen Admin, khong cham dia
         // that. Ghi de enumerator HDH.
