@@ -267,14 +267,20 @@ pub fn lap_as_layout(yc: &YeuCauNoiDung<'_>) -> Result<crate::media::MediaLayout
 /// `OD-189`: gom cây module GRUB2 có trong `assets` dir (nếu có) dưới dạng
 /// `(đường dẫn trên media, nội dung)` để đưa vào [`YeuCauNoiDung::extra`].
 ///
-/// GUI (`serve`) trước đây không nạp module GRUB2, nên media tạo từ GUI vẫn
-/// chạy được vì `grubx64.efi` standalone đã nhúng sẵn module cần; nhưng đường
-/// UI phải **giống** CLI để một nguồn sự thật. Thiếu thư mục ⇒ trả rỗng (không
-/// lỗi) — đúng như CLI khi người dùng không truyền `--grub-modules`.
+/// Module phải nằm ở **thư mục con** đúng tên arch trong `assets`
+/// (`assets/x86_64-efi/`, `assets/i386-pc/`…), giống `--grub-modules
+/// x86_64-efi=<dir>` của CLI. Thư mục con **không tồn tại** ⇒ bỏ qua (media
+/// vẫn chạy: `grubx64.efi` standalone đã nhúng module cần). KHÔNG đọc cả
+/// `assets` dir — làm vậy sẽ nhân bản `shimx64.efi`/`ipxe.efi` vào
+/// `/boot/grub/<arch>/` và tạo cây sai.
 pub fn grub_modules_from_assets(assets: &crate::assetsdir::AssetDir) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     for sub in crate::assetsdir::GRUB_MODULE_DIRS {
-        if let Ok(files) = crate::assetsdir::read_grub_modules(sub, assets.dir()) {
+        let dir = assets.dir().join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(files) = crate::assetsdir::read_grub_modules(sub, &dir) {
             out.extend(files);
         }
     }
