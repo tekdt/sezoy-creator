@@ -13,6 +13,12 @@
 //! 3. Repo chi chua **public key** (`.cer`/`.pem`).
 //! 4. Nguoi dung **xac nhan fingerprint** truoc khi enroll.
 
+/// Base **tầng bootloader** mặc định nhúng vào `autoexec.ipxe` (`OD-177`,
+/// `OD-189`). Mọi firmware (Legacy + UEFI) xác thực child token qua
+/// `http://child.tekdt.org`; không firmware nào gọi thẳng `https://tekdt.org/auth/`.
+/// Đặt ở lib để cả CLI (`main.rs`) lẫn GUI (`httpview.rs`) dùng **một** nguồn.
+pub const DEFAULT_AUTH_BASE: &str = "http://child.tekdt.org";
+
 pub mod assess;
 pub mod assets;
 pub mod assetsdir;

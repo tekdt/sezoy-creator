@@ -264,6 +264,23 @@ pub fn lap_as_layout(yc: &YeuCauNoiDung<'_>) -> Result<crate::media::MediaLayout
     Ok(crate::media::MediaLayout { files, plan })
 }
 
+/// `OD-189`: gom cây module GRUB2 có trong `assets` dir (nếu có) dưới dạng
+/// `(đường dẫn trên media, nội dung)` để đưa vào [`YeuCauNoiDung::extra`].
+///
+/// GUI (`serve`) trước đây không nạp module GRUB2, nên media tạo từ GUI vẫn
+/// chạy được vì `grubx64.efi` standalone đã nhúng sẵn module cần; nhưng đường
+/// UI phải **giống** CLI để một nguồn sự thật. Thiếu thư mục ⇒ trả rỗng (không
+/// lỗi) — đúng như CLI khi người dùng không truyền `--grub-modules`.
+pub fn grub_modules_from_assets(assets: &crate::assetsdir::AssetDir) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    for sub in crate::assetsdir::GRUB_MODULE_DIRS {
+        if let Ok(files) = crate::assetsdir::read_grub_modules(sub, assets.dir()) {
+            out.extend(files);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +337,88 @@ mod tests {
     fn sidecar_legacy_without_toolkit_returns_none_not_panic() {
         let missing = std::path::Path::new("/khong/co/grubkit-od176");
         assert!(sinh_legacy_sidecar(missing).is_none());
+    }
+
+    /// `OD-189`: GUI (`serve`) phải tạo media **y hệt** CLI. Ba điều kiện tối
+    /// thiểu để media boot được qua Internet:
+    ///  1. **CÓ** `autoexec.ipxe` ở gốc ESP khi `auth = Some` (nếu thiếu ⇒ iPXE
+    ///     `No more network devices`). Trước `OD-189` `start_cay` để `auth:None`.
+    ///  2. **CÓ** `EFI/BOOT/grub.cfg` cho **cả** nhánh SB (nếu thiếu ⇒ `grub>`).
+    ///  3. `autoexec.ipxe` trỏ base **tầng bootloader**, không phải base cha.
+    #[test]
+    fn od189_media_has_autoexec_and_prefix_entry_for_sb() {
+        let dir = std::env::temp_dir().join(format!("od189-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Đủ asset cho nhánh SB (shim GRUB + core + shim iPXE + ipxe).
+        for f in ["shimx64.efi", "grubx64.efi", "ipxe-shim.efi", "ipxe.efi"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-sb").unwrap();
+        let auth = Some(crate::ipxeauth::SaasAuth::new(
+            crate::DEFAULT_AUTH_BASE.to_string(),
+            "CHILDID123".to_string(),
+        ));
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: vec![("/ipxe.iso".to_string(), b"ISO".to_vec())],
+            extra: Vec::new(),
+            auth,
+            lkrn_path: "/boot/ipxe.lkrn".to_string(),
+            esp_img_path: None,
+        };
+        let nd = lap(&yc).unwrap();
+        let names: Vec<&str> = nd.files.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(
+            names.contains(&"/autoexec.ipxe"),
+            "OD-189: thieu autoexec.ipxe (iPXE se bao 'No more network devices'): {names:?}"
+        );
+        assert!(
+            names.contains(&"/EFI/BOOT/grub.cfg"),
+            "OD-189: thieu diem vao /EFI/BOOT/grub.cfg cho nhanh SB (GRUB se roi 'grub>'): {names:?}"
+        );
+        // Base trong autoexec phai la base tang bootloader.
+        let script = nd
+            .files
+            .iter()
+            .find(|(p, _)| p == "/autoexec.ipxe")
+            .map(|(_, d)| String::from_utf8_lossy(d).into_owned())
+            .unwrap();
+        assert!(
+            script.contains(crate::DEFAULT_AUTH_BASE),
+            "autoexec phai tro base tang bootloader: {script}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `OD-189`: không có auth ⇒ **không** nhúng `autoexec.ipxe` (media lab/ghi
+    /// đĩa nội bộ), và điều đó phải tường minh — hàm thuần, không đoán.
+    #[test]
+    fn od189_media_without_auth_has_no_autoexec() {
+        let dir = std::env::temp_dir().join(format!("od189b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["shimx64.efi", "grubx64.efi", "ipxe-shim.efi", "ipxe.efi"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-sb").unwrap();
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: vec![("/ipxe.iso".to_string(), b"ISO".to_vec())],
+            extra: Vec::new(),
+            auth: None,
+            lkrn_path: "/boot/ipxe.lkrn".to_string(),
+            esp_img_path: None,
+        };
+        let nd = lap(&yc).unwrap();
+        assert!(
+            !nd.files.iter().any(|(p, _)| p == "/autoexec.ipxe"),
+            "khong co auth => khong duoc co autoexec.ipxe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

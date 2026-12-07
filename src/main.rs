@@ -777,18 +777,29 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
     if a.base_url.is_some() != a.client_config.is_some() {
         return Err("--base-url va --client-config phai di CUNG NHAU".into());
     }
+    // `OD-189`: nếu người dùng KHÔNG truyền `--client-config` nhưng `--out-dir`
+    // đã có `sezoy-client.json` (do `auth-login`/`auth-device` ghi), TỰ dùng nó
+    // như production — để `build-media` chạy được ngay không cần nhớ cờ. Thiếu
+    // cả hai ⇒ media không `autoexec.ipxe` ⇒ iPXE `No more network devices`.
+    if a.client_config.is_none() {
+        let cand = std::path::Path::new(&a.out_dir).join("sezoy-client.json");
+        if cand.is_file() {
+            a.client_config = Some(cand.to_string_lossy().into_owned());
+        }
+    }
     if let Some(base) = a.auth_base_url.as_deref() {
         validate_auth_base(base)?;
     }
     Ok(a)
 }
 
-/// Base mặc định cho **tầng bootloader** (`OD-177`).
+/// Base mặc định cho **tầng bootloader** (`OD-177`) — alias tới hằng lib để
+/// CLI và GUI dùng **một** nguồn (`OD-189`).
 ///
 /// Owner chốt: mọi firmware xác thực child token qua `http://child.tekdt.org`,
 /// không loại trừ UEFI/Legacy. `child.tekdt.org` là docroot riêng nhận HTTP rồi
 /// proxy byte-for-byte sang `https://tekdt.org/auth/<token>` (`OD-127`).
-pub const DEFAULT_AUTH_BASE: &str = "http://child.tekdt.org";
+pub const DEFAULT_AUTH_BASE: &str = sezoy_creator::DEFAULT_AUTH_BASE;
 
 /// Host được phép dùng `http://` cho base tầng bootloader.
 ///
@@ -1175,7 +1186,9 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         .auth_base_url
         .clone()
         .unwrap_or_else(|| DEFAULT_AUTH_BASE.to_string());
-    let auth_for_media = auth.as_ref().and_then(|e| e.saas_auth_with_base(&auth_base));
+    let auth_for_media = auth
+        .as_ref()
+        .and_then(|e| e.saas_auth_with_base(&auth_base));
     // `OD-177`: nhánh BIOS của `grub.cfg` gọi `linux16 /boot/ipxe.lkrn`, nhưng
     // `mediabuild::lap` KHÔNG tự đặt file đó lên ESP (`examples/dual-boot-img.rs`
     // thêm tay). Thiếu ⇒ GRUB nạp core xong nhưng `linux16` không có gì ⇒ dừng ở
@@ -1250,7 +1263,13 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     // 7. Anh FAT+MBR/GPT tuy chon (kiem cheo bang boot/QEMU).
     // `OD-188`: ton trong `--table` — truoc day luon dung MBR.
     if let Some(img) = &a.image {
-        let img_table = match a.table.as_deref().unwrap_or("mbr").to_ascii_lowercase().as_str() {
+        let img_table = match a
+            .table
+            .as_deref()
+            .unwrap_or("mbr")
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "gpt" => sezoy_creator::table::TableKind::Gpt,
             "mbr" => sezoy_creator::table::TableKind::Mbr,
             o => {

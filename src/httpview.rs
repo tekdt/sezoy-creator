@@ -33,7 +33,7 @@ use crate::device;
 use crate::devicesrc::{DeviceSource, EmptySource};
 use crate::i18n;
 use crate::job::YeuCauOwned;
-use crate::media::{self, MediaSpec};
+use crate::mediabuild::grub_modules_from_assets;
 use crate::mkmedia::MediaFile;
 use crate::saas::{self, SaasError, Secret, WriteError};
 use crate::table::TableKind;
@@ -627,10 +627,20 @@ impl<B: AuthBackend> HttpView<B> {
                 "serve chua co --iso (can it nhat mot .iso iPXE)",
             );
         }
-        let isos = self.isos.clone();
+        // `OD-189`: GUI phải tạo media **y hệt** CLI `build-media`.
+        // Trước đây `start_cay` gọi `MediaSpec::new(...)` + `media::layout(...)`
+        // — đường CŨ: (a) `auth: None` ⇒ **không** nhúng `autoexec.ipxe` dù
+        // `serve` đã `resume_config` (engine có `child_token`) ⇒ iPXE
+        // `No more network devices`; (b) `media::layout` là đường cũ (chỉ ghi
+        // `/EFI/BOOT/grub.cfg` cho nhánh KHÔNG shim, `search` sai) ⇒ media SB
+        // thiếu điểm vào GRUB ⇒ `grub>`.
+        // Sửa: dùng `mediabuild::lap` (một đường duy nhất cho GUI + CLI) và
+        // lấy auth từ `engine` đang giữ `sezoy-client.json` (resume ở `serve`).
+        let auth = self.engine.saas_auth_with_base(crate::DEFAULT_AUTH_BASE);
+        let isos_owned = self.isos.clone();
         let nguon = move || -> Result<Vec<MediaFile>, String> {
             let mut list: Vec<(String, Vec<u8>)> = Vec::new();
-            for p in &isos {
+            for p in &isos_owned {
                 let name = p
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -642,8 +652,18 @@ impl<B: AuthBackend> HttpView<B> {
                 list.push((format!("/{name}"), data));
             }
             let adir = AssetDir::new(&dir);
-            let spec = MediaSpec::new(target, list);
-            let layout = media::layout(&spec, adir.reader()).map_err(|e| e.to_string())?;
+            // Cây module GRUB2 (nếu assets có `x86_64-efi/`, `i386-pc/`).
+            let extra = grub_modules_from_assets(&adir);
+            let yc = crate::mediabuild::YeuCauNoiDung {
+                target,
+                assets: &adir,
+                isos: list,
+                extra,
+                auth,
+                lkrn_path: "/boot/ipxe.lkrn".to_string(),
+                esp_img_path: None,
+            };
+            let layout = crate::mediabuild::lap_as_layout(&yc).map_err(|e| e.to_string())?;
             Ok(layout.files)
         };
         match self.flow.bat_dau_cay(nguon, self.out_dir.clone()) {
@@ -762,21 +782,16 @@ impl<B: AuthBackend> HttpView<B> {
         // ($grub_platform × $shim_lock), autoexec.ipxe ở gốc ESP, shim+grub+module.
         // `media::layout` chỉ dựng MỘT nhánh nên không đủ cho media đa năng.
         let adir = AssetDir::new(&dir);
-        // Auth (nếu GUI đã có child token) → autoexec.ipxe tự xác thực.
-        let auth = self.engine().saas_auth();
-        // Cây module GRUB cần cho cả Legacy (i386-pc) lẫn UEFI (x86_64-efi) —
-        // thiếu thì BIOS GRUB không nạp tiếp được (đo 2026-12-01: ESP phải có
-        // boot/grub/i386-pc/*.img). Đọc từ toolkit nếu có.
-        let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
-        if let Some(dir) = self.grub_toolkit.as_deref() {
-            for sub in ["i386-pc", "x86_64-efi"] {
-                if let Ok(files) = crate::assetsdir::read_grub_modules(sub, &dir.join(sub)) {
-                    extra.extend(files);
-                }
-            }
-        }
+        // `OD-189`: auth phải dùng base **tầng bootloader** (`child.tekdt.org`),
+        // KHÔNG phải base cha — `saas_auth()` trả base cha nên iPXE phase-1 sẽ
+        // gọi sai host. Dùng `saas_auth_with_base` như CLI `build-media`.
+        let auth = self.engine.saas_auth_with_base(crate::DEFAULT_AUTH_BASE);
+        // Cây module GRUB2: đọc từ assets dir (một nguồn với `start_cay`), không
+        // phụ thuộc `--grub-toolkit` (GUI `serve` không có cờ đó).
+        let extra = grub_modules_from_assets(&adir);
         let yc = crate::mediabuild::YeuCauNoiDung {
-            target: crate::mediabuild::target_da_nang(target.arch),
+            // `OD-189`: dùng ĐÚNG target người dùng chọn, không khoá cứng đa năng.
+            target,
             assets: &adir,
             isos: list,
             extra,
