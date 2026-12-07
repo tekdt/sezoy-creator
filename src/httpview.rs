@@ -420,12 +420,9 @@ impl<B: AuthBackend> HttpView<B> {
                 if save {
                     let k = crate::session::khoa_may();
                     if let Some(raw) = self.engine.parent_token().map(|s| s.expose().to_string()) {
-                        let _ = crate::session::tao_phien(
-                            k.as_ref(),
-                            &raw,
-                            crate::session::now_unix(),
-                        )
-                        .and_then(|p| crate::session::luu(&p));
+                        let _ =
+                            crate::session::tao_phien(k.as_ref(), &raw, crate::session::now_unix())
+                                .and_then(|p| crate::session::luu(&p));
                     }
                 }
                 v["session"] = self.session_status();
@@ -2114,10 +2111,10 @@ mod tests {
     }
 
     #[test]
-    fn media_assets_unpinned_only_when_asked_and_file_exists() {
-        // GUI/CLI dieu kien thuc: `GrubShim`/`GrubCore` co `sha256: ""` trong
-        // bang ghim nen luon `not_pinned`. Khong co co `allow_unpinned=1` thi
-        // buoc 2 KHONG BAO GIO ready — owner gap dung loi nay tren GUI.
+    fn media_assets_all_pinned_now_blocks_on_wrong_bytes() {
+        // `OD-191`: GrubShim/GrubCore DA ghim hash ⇒ KHONG con `not_pinned`, nen
+        // `allow_unpinned` KHONG cuu duoc file sai. Viet bytes sai ⇒ `Corrupt`
+        // ⇒ van chan (dung: media phai co file dung nguon, khong "co mat la du").
         use std::time::{SystemTime, UNIX_EPOCH};
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2125,37 +2122,42 @@ mod tests {
             .as_nanos();
         let d = std::env::temp_dir().join(format!("sezoy-unpin-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        // Chi tao 2 file GRUB (not_pinned); 2 file iPXE van thieu.
+        // Tao 2 file GRUB SAI noi dung (khong khop hash ghim) + 2 file iPXE thieu.
         for f in ["shimx64.efi", "grubx64.efi"] {
             std::fs::write(d.join(f), b"x").unwrap();
         }
         let mut v = view(Fake::default()).with_assets_dir(&d);
 
-        // Khong co co => van chan (2 file iPXE thieu + 2 GRUB not_pinned).
+        // Khong co co => 4 asset deu khong dung (2 GRUB sai + 2 iPXE thieu).
         let j = body_json(&v.handle(&req("GET", "/api/media/assets?target=x86_64-uefi-sb", "")));
         assert_eq!(j["ready"], false);
         assert_eq!(j["allow_unpinned"], false);
         assert_eq!(j["missing"].as_u64(), Some(4));
 
-        // Co co => 2 file CO MAT duoc dung (chua kiem hash), 2 file thieu van chan.
+        // `allow_unpinned=1` KHONG cuu: GrubShim/GrubCore da ghim ⇒ khong phai
+        // `NotPinned` nua ⇒ khong tinh vao `unpinned_used`.
         let j = body_json(&v.handle(&req(
             "GET",
             "/api/media/assets?target=x86_64-uefi-sb&allow_unpinned=1",
             "",
         )));
         assert_eq!(j["allow_unpinned"], true);
-        assert_eq!(j["unpinned_used"].as_u64(), Some(2));
-        assert_eq!(j["ready"], false, "file thieu KHONG duoc bo qua");
-        assert_eq!(j["missing"].as_u64(), Some(2));
+        assert_eq!(
+            j["unpinned_used"].as_u64(),
+            Some(0),
+            "da ghim ⇒ khong dung co"
+        );
+        assert_eq!(j["ready"], false, "file sai/thieu KHONG duoc bo qua");
+        assert_eq!(j["missing"].as_u64(), Some(4));
 
-        // Co co nhung file KHONG co mat => not_pinned khong duoc tinh la dung.
+        // Xoa 1 file GRUB => van `Corrupt`/`Missing`, khong co nao `NotPinned`.
         std::fs::remove_file(d.join("grubx64.efi")).unwrap();
         let j = body_json(&v.handle(&req(
             "GET",
             "/api/media/assets?target=x86_64-uefi-sb&allow_unpinned=1",
             "",
         )));
-        assert_eq!(j["unpinned_used"].as_u64(), Some(1));
+        assert_eq!(j["unpinned_used"].as_u64(), Some(0));
 
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -2405,7 +2407,10 @@ mod tests {
         ));
         // `OD-190`: `.iso` khong con bat buoc ⇒ khong con `no_iso` 400.
         assert_ne!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
-        assert_ne!(body_json(&r).get("error").and_then(Value::as_str), Some("no_iso"));
+        assert_ne!(
+            body_json(&r).get("error").and_then(Value::as_str),
+            Some("no_iso")
+        );
     }
 
     #[test]
@@ -2484,26 +2489,56 @@ mod tests {
     fn index_html_has_login_screen_with_password_token_and_off_toggle() {
         let h = index_html();
         assert!(h.contains("id=\"auth\""), "thieu man hinh dang nhap");
-        assert!(h.contains("id=\"tab-acc\"") && h.contains("id=\"tab-tok\""), "thieu 2 tab");
-        assert!(h.contains("id=\"auth-tok\" type=\"password\""), "parent token phai type=password");
-        assert!(h.contains("id=\"auth-pw\" type=\"password\""), "password phai type=password");
+        assert!(
+            h.contains("id=\"tab-acc\"") && h.contains("id=\"tab-tok\""),
+            "thieu 2 tab"
+        );
+        assert!(
+            h.contains("id=\"auth-tok\" type=\"password\""),
+            "parent token phai type=password"
+        );
+        assert!(
+            h.contains("id=\"auth-pw\" type=\"password\""),
+            "password phai type=password"
+        );
         // toggle MAC DINH TAT: khong co 'checked' tren input#auth-save.
         assert!(h.contains("id=\"auth-save\""), "thieu toggle luu");
-        assert!(!h.contains("id=\"auth-save\" checked"), "toggle luu phai MAC DINH TAT");
-        assert!(!h.contains("auth-save\" checked"), "toggle luu phai MAC DINH TAT");
+        assert!(
+            !h.contains("id=\"auth-save\" checked"),
+            "toggle luu phai MAC DINH TAT"
+        );
+        assert!(
+            !h.contains("auth-save\" checked"),
+            "toggle luu phai MAC DINH TAT"
+        );
         // canh bao ghi dia (an mac dinh):
         assert!(h.contains("id=\"auth-warn\""), "thieu canh bao ghi dia");
-        assert!(h.contains("auth-warn\" class=\"msg msg-warn\" hidden") || h.contains("auth-warn\" class=\"msg msg-warn\" hidden"), "canh bao phai an mac dinh");
+        assert!(
+            h.contains("auth-warn\" class=\"msg msg-warn\" hidden")
+                || h.contains("auth-warn\" class=\"msg msg-warn\" hidden"),
+            "canh bao phai an mac dinh"
+        );
         // wizard an mac dinh (hien sau khi configured):
-        assert!(h.contains("id=\"main\" class=\"wizard\" hidden"), "wizard phai an mac dinh");
+        assert!(
+            h.contains("id=\"main\" class=\"wizard\" hidden"),
+            "wizard phai an mac dinh"
+        );
     }
 
     /// Moi chuoi OD-190 phai co du en/cn/vi (khong ro ngon ngu).
     #[test]
     fn od190_i18n_keys_present_in_all_langs() {
-        for k in ["auth_title","auth_tab_account","auth_tab_token","auth_parent_token",
-                  "auth_save_label","auth_save_hint","auth_save_warn","btn_signout"] {
-            for lang in ["en","cn","vi"] {
+        for k in [
+            "auth_title",
+            "auth_tab_account",
+            "auth_tab_token",
+            "auth_parent_token",
+            "auth_save_label",
+            "auth_save_hint",
+            "auth_save_warn",
+            "btn_signout",
+        ] {
+            for lang in ["en", "cn", "vi"] {
                 let v = i18n::locale_json(lang).unwrap();
                 assert!(v.contains(&format!("\"{k}\"")), "{lang}:{k} thieu");
             }
@@ -2511,7 +2546,6 @@ mod tests {
     }
 
     // ---- OD-190: phien luu ----
-
 
     /// `OD-190`: `GET /api/session` luôn trả schema `save_enabled` (không lộ
     /// blob/token), kể cả khi chưa có phiên lưu.
@@ -2562,5 +2596,4 @@ mod tests {
         assert_eq!(r.status, 403);
         assert_eq!(body_json(&r)["error"], "csrf");
     }
-
 }

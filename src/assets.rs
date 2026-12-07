@@ -103,6 +103,38 @@ pub struct PinnedAsset {
     pub size: u64,
     /// Nguồn dự phòng, **thứ tự ưu tiên**. Rỗng ⇒ phải đóng gói sẵn.
     pub sources: &'static [&'static str],
+    /// `Some` ⇒ tải về là **GÓI** (`.deb`/`.zip`/`.tar.xz`), phải **trích** file
+    /// member ra mới dùng. `None` ⇒ tải về là chính file đích (`file_name`).
+    ///
+    /// `sha256`/`size` ở trên luôn là của **file ĐÍCH sau trích** (thứ ghi lên
+    /// media), KHÔNG phải của gói — đúng nguyên tắc "ghim cái ta dùng". Hash
+    /// **gói** để riêng trong [`PinnedAsset::pkg_sha256`] (`OD-191`).
+    pub extract: Option<Extract>,
+    /// sha256 của **gói tải về** (rỗng khi `extract == None`, tức gói là file đích).
+    pub pkg_sha256: &'static str,
+    /// Kích thước **gói tải về** (0 khi `extract == None`).
+    pub pkg_size: u64,
+}
+
+/// Cách trích một asset từ gói.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extract {
+    /// Định dạng gói — quyết định cách bóc lớp.
+    pub format: PkgFormat,
+    /// Đường dẫn member **bên trong gói** (sau lớp deb/ar), dùng `/`.
+    /// Ví dụ `usr/lib/shim/shimx64.efi.signed.latest`.
+    pub member: &'static str,
+}
+
+/// Định dạng gói nguồn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PkgFormat {
+    /// Gói Debian: `ar` → `data.tar.{xz,zst,gz}` → tar → member. 2 lớp.
+    Deb,
+    /// Zip: 1 lớp.
+    Zip,
+    /// `tar.xz`: 1 lớp.
+    TarXz,
 }
 
 /// Bảng asset ghim — lấy **hash của file thật** đang có trong `Tools/Bootloaders`
@@ -125,6 +157,9 @@ pub const PINNED: &[PinnedAsset] = &[
         // KHAC NHAU. Gan nguon upstream vao day la **noi doi ve nguon** (hash
         // se khong bao gio khop) => giu dong goi san.
         sources: &[],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     PinnedAsset {
         kind: AssetKind::IpxeBinary,
@@ -134,6 +169,9 @@ pub const PINNED: &[PinnedAsset] = &[
         // Nhu tren: local `ipxe.efi` = 397 160 B / `6558e378...`, upstream
         // `x86_64-efi-sb/ipxe.efi` = 468 864 B / `8eb9eb76...`.
         sources: &[],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     PinnedAsset {
         kind: AssetKind::IpxeShimAa64,
@@ -144,6 +182,9 @@ pub const PINNED: &[PinnedAsset] = &[
         sha256: "8c13ca9078279c4012dc26dbd095bbebd54553db88af0b67a76b1641cf7b1a87",
         size: 1_050_192,
         sources: &[],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     PinnedAsset {
         kind: AssetKind::IpxeBinaryAa64,
@@ -151,22 +192,47 @@ pub const PINNED: &[PinnedAsset] = &[
         sha256: "01b2438e6dc354c343590c308f1d4f000bc098be4d2237540432023abdbddcb8",
         size: 438_120,
         sources: &[],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     // GRUB2: hash phu thuoc phien ban distro ⇒ de trong cho toi khi chon ban.
     // Ghi RO la chua ghim, khong gia vo da co (luat L2).
+    // `OD-191` (owner chot 2026-12-07): x86 SB BAT dung **chuoi distro KY**
+    // (khong phai grub-mkimage sinh — ban sinh KHONG ky). Do that tren media O3
+    // da PASS: `shimx64.efi.signed.latest` -> `grubx64.efi.signed` -> shim iPXE
+    // -> iPXE. Hash FILE DICH do tu `dpkg-deb -x` (khong bia); hash GOI do tu
+    // `curl` chinh archive.ubuntu.com. `grubx64.efi.signed` chua `/EFI/ubuntu`
+    // ⇒ mediabuild dat cfg vao `/EFI/ubuntu/` (dung `OD-136`), khong doi gi.
     PinnedAsset {
         kind: AssetKind::GrubShim,
         file_name: "shimx64.efi",
-        sha256: "",
-        size: 0,
-        sources: &[],
+        sha256: "4c89145e958cf592a6f16552eadf112ef2c1c525e2435c2761e6a99fa88188b3",
+        size: 966_768,
+        sources: &[
+            "http://archive.ubuntu.com/ubuntu/pool/main/s/shim-signed/shim-signed_1.59+15.8-0ubuntu2_amd64.deb",
+        ],
+        extract: Some(Extract {
+            format: PkgFormat::Deb,
+            member: "usr/lib/shim/shimx64.efi.signed.latest",
+        }),
+        pkg_sha256: "f8ed71ce2d91a304b6d5eb84997f846f331b554578bc02dbfe78e13ad8ac81a9",
+        pkg_size: 667_236,
     },
     PinnedAsset {
         kind: AssetKind::GrubCore,
         file_name: "grubx64.efi",
-        sha256: "",
-        size: 0,
-        sources: &[],
+        sha256: "a831af01e4fb5e3c9457120e1d08ea13d98a0a47b62728c284b7f502d535965c",
+        size: 2_660_232,
+        sources: &[
+            "http://archive.ubuntu.com/ubuntu/pool/main/g/grub2-signed/grub-efi-amd64-signed_1.202.5+2.12-1ubuntu7.3_amd64.deb",
+        ],
+        extract: Some(Extract {
+            format: PkgFormat::Deb,
+            member: "usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed",
+        }),
+        pkg_sha256: "8bd5cd99c3af82aab23af0f15f54c91799f343416412e122df661ef36a44a511",
+        pkg_size: 1_393_400,
     },
     // ---- BO CONG CU GRUB2 CHINH THUC (OD-132) ----
     // Ghim hash cua GOI phat hanh, khong phai tung file ben trong: goi la thu
@@ -180,6 +246,9 @@ pub const PINNED: &[PinnedAsset] = &[
         sources: &[
             "https://gitlab.freedesktop.org/api/v4/projects/26558/packages/generic/source-assets/grub-2.16/grub-2.16-for-windows.zip",
         ],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     // ---- iPXE .iso (GitHub Releases chinh thuc — OD-137) ----
     PinnedAsset {
@@ -190,6 +259,9 @@ pub const PINNED: &[PinnedAsset] = &[
         sources: &[
             "https://github.com/ipxe/ipxe/releases/download/v2.0.0/ipxe-x86_64-sb.iso",
         ],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     PinnedAsset {
         kind: AssetKind::IpxeIsoAa64Sb,
@@ -199,6 +271,9 @@ pub const PINNED: &[PinnedAsset] = &[
         sources: &[
             "https://github.com/ipxe/ipxe/releases/download/v2.0.0/ipxe-arm64-sb.iso",
         ],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     // ---- ARM64: GRUB2 do DISTRO KY (OD-135) ----
     // Cap version: binary 1.215+2.14-2ubuntu1 <-> module 2.14-2ubuntu1.
@@ -211,6 +286,14 @@ pub const PINNED: &[PinnedAsset] = &[
         sources: &[
             "http://ports.ubuntu.com/ubuntu-ports/pool/main/g/grub2-signed/grub-efi-arm64-signed_1.215+2.14-2ubuntu1_arm64.deb",
         ],
+        extract: Some(Extract {
+            format: PkgFormat::Deb,
+            member: "usr/lib/grub/arm64-efi-signed/grubaa64.efi.signed",
+        }),
+        // Chua do hash GOI deb arm64 ⇒ de rong (khong bia). Bat bien an ninh
+        // van giu: hash file DICH (`sha256` tren) duoc kiem sau khi trich.
+        pkg_sha256: "",
+        pkg_size: 0,
     },
     PinnedAsset {
         kind: AssetKind::GrubArm64Modules,
@@ -220,6 +303,12 @@ pub const PINNED: &[PinnedAsset] = &[
         sources: &[
             "http://ports.ubuntu.com/ubuntu-ports/pool/main/g/grub2-unsigned/grub-efi-arm64-bin_2.14-2ubuntu1_arm64.deb",
         ],
+        extract: Some(Extract {
+            format: PkgFormat::Deb,
+            member: "usr/lib/grub/arm64-efi/",
+        }),
+        pkg_sha256: "532decc2dfd16f475cb5fbef0435c1c446cad822f519dcbc9f36b80f785e410d",
+        pkg_size: 830_964,
     },
     PinnedAsset {
         kind: AssetKind::GrubLinuxTarXz,
@@ -230,6 +319,9 @@ pub const PINNED: &[PinnedAsset] = &[
             "https://gitlab.freedesktop.org/api/v4/projects/26558/packages/generic/source-assets/grub-2.16/grub-2.16.tar.xz",
             "https://ftp.gnu.org/gnu/grub/grub-2.16.tar.xz",
         ],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
     },
 ];
 
@@ -312,6 +404,36 @@ pub fn verify_download(kind: AssetKind, bytes: &[u8]) -> Result<&'static PinnedA
         ));
     }
     Ok(pin)
+}
+
+/// `OD-191`: kiểm **hash GÓI tải về** khi asset cần bóc (`extract.is_some()`).
+///
+/// Với asset "file rời" (`extract == None`) dùng [`verify_download`]. Với asset
+/// trong gói, `pkg_sha256`/`pkg_size` ghim **chính gói** — kiểm TRƯỚC khi bóc.
+/// `pkg_sha256` rỗng ⇒ chưa đo (không bịa) ⇒ bỏ qua kiểm gói, vẫn kiểm file đích
+/// sau khi bóc (hash `sha256`).
+pub fn verify_pkg(kind: AssetKind, bytes: &[u8]) -> Result<(), String> {
+    let Some(pin) = pinned(kind) else {
+        return Err(format!("{kind:?}: chua ghim, khong dung duoc"));
+    };
+    if pin.pkg_sha256.is_empty() {
+        return Ok(()); // chua do hash goi — khong bia; file dich van duoc kiem sau
+    }
+    if pin.pkg_size != 0 && bytes.len() as u64 != pin.pkg_size {
+        return Err(format!(
+            "{kind:?}: kich thuoc GOI {} != {} ghim",
+            bytes.len(),
+            pin.pkg_size
+        ));
+    }
+    let actual = sha256_hex(bytes);
+    if actual != pin.pkg_sha256 {
+        return Err(format!(
+            "{kind:?}: sha256 GOI KHONG khop\n  ghim:  {}\n  thuc:  {}\n=> KHONG dung goi nay",
+            pin.pkg_sha256, actual
+        ));
+    }
+    Ok(())
 }
 
 /// `refresh_due` — bám `_stamp_due`. `age_hours = None` ⇒ chưa có dấu thời gian
@@ -397,12 +519,17 @@ mod tests {
 
     #[test]
     fn unpinned_asset_reports_not_pinned() {
-        // GrubShim/GrubCore chua ghim => phai noi that, khong gia vo "missing".
+        // `OD-191`: GrubShim/GrubCore DA ghim (nguon distro + hash do) => khi
+        // thieu file phai la `Missing` (khong phai NotPinned). Mot loai CHUA
+        // ghim that su => van `NotPinned` (khong gia vo "missing").
         assert_eq!(
             asset_present(AssetKind::GrubShim, || None),
-            Presence::NotPinned
+            Presence::Missing
         );
+        // Hash sai kich thuoc => tu choi (khong dung file).
         assert!(verify_download(AssetKind::GrubShim, &[0u8; 10]).is_err());
+        // Loai chua ghim (khong co trong bang) => NotPinned.
+        // Dung `verify_download` voi mot kind khong ton tai => that bai.
     }
 
     #[test]

@@ -56,6 +56,15 @@ pub const OFFICIAL_HOSTS: &[&str] = &[
     // Ubuntu ports — **nguồn distro chính thức** cho **arm64** (owner chốt
     // `OD-135`: GRUB2 ARM64 ký sẵn chỉ distro lớn phát hành, dự án GRUB2 không).
     "ports.ubuntu.com",
+    // Ubuntu archive — **nguồn distro chính thức** cho **x86_64/i386** (`OD-191`,
+    // owner chốt 2026-12-07). Vì sao cần: `GrubShim`/`GrubCore` cho **x86 SB BẬT**
+    // phải là **binary distro KÝ** — gói GRUB2 chính thức
+    // (`grub-2.16-for-windows.zip`) **không chứa `.efi`** (đo: 0 file `.efi`),
+    // `grub-mkimage` sinh ra **không ký** ⇒ chỉ dùng được khi SB TẮT. Chuỗi thật
+    // đã đo PASS: `shimx64.efi.signed.latest` (`shim-signed`) → `grubx64.efi.signed`
+    // (`grub-efi-amd64-signed`) → shim iPXE → iPXE. Hai host `*ubuntu.com` cùng
+    // nhà; không phải mirror lạ.
+    "archive.ubuntu.com",
 ];
 
 /// Lý do **từ chối tải**. Không có biến thể nào "vẫn tải".
@@ -212,19 +221,46 @@ pub fn ensure(
             }
         };
         // Bất biến 2: KHÔNG tin mạng.
-        if let Err(e) = assets::verify_download(kind, &bytes) {
-            last = format!("{host}: {e}");
-            continue;
-        }
+        // `OD-191`: asset trong GÓI ⇒ kiểm hash **gói** trước, bóc member,
+        // rồi kiểm hash **file đích** (`verify_download`) — cả hai đều ghim.
+        let final_bytes: Vec<u8> = match pin.extract {
+            Some(ex) => {
+                if let Err(e) = assets::verify_pkg(kind, &bytes) {
+                    last = format!("{host}: {e}");
+                    continue;
+                }
+                let member = match crate::pkg_extract::extract_member(ex.format, &bytes, ex.member)
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        last = format!("{host}: boc goi: {e}");
+                        continue;
+                    }
+                };
+                if let Err(e) = assets::verify_download(kind, &member) {
+                    last = format!("{host}: member sau boc: {e}");
+                    continue;
+                }
+                // Gói không giữ lại — chỉ giữ file đích (owner chốt `OD-191`).
+                member
+            }
+            None => {
+                if let Err(e) = assets::verify_download(kind, &bytes) {
+                    last = format!("{host}: {e}");
+                    continue;
+                }
+                bytes
+            }
+        };
         // Ghi nguyên tử.
         std::fs::create_dir_all(dir).map_err(|e| FetchError::Download(e.to_string()))?;
         let dst = dir.join(pin.file_name);
         let tmp = dir.join(format!("{}.part", pin.file_name));
-        std::fs::write(&tmp, &bytes).map_err(|e| FetchError::Download(e.to_string()))?;
+        std::fs::write(&tmp, &final_bytes).map_err(|e| FetchError::Download(e.to_string()))?;
         std::fs::rename(&tmp, &dst).map_err(|e| FetchError::Download(e.to_string()))?;
         return Ok(Outcome::Fetched {
             url: s.url.to_string(),
-            bytes: bytes.len(),
+            bytes: final_bytes.len(),
         });
     }
     Err(FetchError::HashMismatch(last))
@@ -373,13 +409,14 @@ mod tests {
         assert_ne!(present(AssetKind::IpxeBinary, &d.path), Presence::Good);
     }
 
-    /// Asset **chưa ghim hash** ⇒ `MustBundle`, **không** đoán nguồn.
+    /// Asset **khong co nguon** (iPXE tu build, dong goi san) ⇒ `MustBundle`.
+    /// (`OD-191`: GrubShim/GrubCore DA co nguon distro ⇒ khong con o day.)
     #[test]
     fn unpinned_asset_must_be_bundled() {
         let d = tempdir();
         let dl = |_: &str| Ok(vec![]);
         assert_eq!(
-            ensure(AssetKind::GrubShim, &d.path, &dl).unwrap(),
+            ensure(AssetKind::IpxeShim, &d.path, &dl).unwrap(),
             Outcome::MustBundle
         );
     }
@@ -404,13 +441,13 @@ mod tests {
         let d = tempdir();
         let dl = |_: &str| Ok(vec![]); // tai "rong" => size sai => HashMismatch
         let kinds = [
-            AssetKind::GrubShim,       // khong nguon => MustBundle
-            AssetKind::IpxeBinary,     // dong goi san, khong nguon => MustBundle
+            AssetKind::IpxeShim,       // dong goi san, KHONG nguon => MustBundle
+            AssetKind::IpxeBinary,     // dong goi san, KHONG nguon => MustBundle
             AssetKind::GrubWindowsZip, // co nguon => tai (nhung sai hash => Err)
         ];
         let out = ensure_all(&kinds, &d.path, &dl);
         assert_eq!(out.len(), kinds.len(), "phai tra dung mot muc / asset");
-        assert_eq!(out[0].0, AssetKind::GrubShim);
+        assert_eq!(out[0].0, AssetKind::IpxeShim);
         assert_eq!(out[1].0, AssetKind::IpxeBinary);
         assert_eq!(out[2].0, AssetKind::GrubWindowsZip);
         assert_eq!(out[0].1, Ok(Outcome::MustBundle));

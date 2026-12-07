@@ -438,10 +438,11 @@ mod tests {
         assert_eq!(shim.presence, Presence::Missing);
         assert!(!st.iter().any(|s| s.usable()));
 
-        // GRUB2 shim chua ghim hash: `file_present` phan anh dung file, khong
-        // bao gio bien `NotPinned` thanh `Good`.
+        // `OD-191`: GRUB2 shim DA ghim hash (nguon distro amd64) => thieu file
+        // la `Missing`; `file_present` van phan anh dung file tren dia. Viet sai
+        // noi dung => KHONG duoc coi la `Good` (hash kiem that).
         let grub_shim = st.iter().find(|s| s.kind == AssetKind::GrubShim).unwrap();
-        assert_eq!(grub_shim.presence, Presence::NotPinned);
+        assert_eq!(grub_shim.presence, Presence::Missing);
         assert!(!grub_shim.file_present(&d));
         std::fs::write(d.join("shimx64.efi"), b"shim distro").unwrap();
         assert!(grub_shim.file_present(&d));

@@ -51,9 +51,10 @@ pub mod mkmedia;
 pub mod mok;
 pub mod ntfs;
 pub mod obf;
+pub mod pkg_extract;
 pub mod saas;
-pub mod session;
 pub mod sector;
+pub mod session;
 pub mod table;
 #[cfg(windows)]
 pub mod volumelock;
