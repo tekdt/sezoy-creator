@@ -86,17 +86,7 @@ echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZO
 echo [run]   assets=%SEZOY_ASSETS%
 dir /b "%SEZOY_ASSETS%" >nul 2>&1
 if errorlevel 1 echo [run]   CANH BAO: %SEZOY_ASSETS% rong - buoc 2 se bao thieu asset.
-REM OD-189: GUI tao media can .iso iPXE (--iso). Nhan danh sach qua SEZOY_ISO
-REM (nhieu file cach nhau bang ';'). Thieu thi nut tao media bao 'no_iso'.
-set "ISOARGS="
-if defined SEZOY_ISO (
-  for %%i in ("%SEZOY_ISO:;=" "%") do set "ISOARGS=!ISOARGS! --iso %%i"
-  echo [run]   iso=%SEZOY_ISO%
-) else (
-  echo [run]   CANH BAO: chua co SEZOY_ISO - nut tao media se bao 'no_iso'.
-  echo [run]   Dat: set SEZOY_ISO=C:\duong\dan\ipxe-x86_64-sb.iso  roi chay lai
-)
-set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%!ISOARGS!"
+set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%"
 cargo run %PROFILE% -- %A%
 set "RC=%ERRORLEVEL%"
 popd & exit /b %RC%

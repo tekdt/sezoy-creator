@@ -443,6 +443,45 @@ impl<B: AuthBackend> HttpView<B> {
         }
     }
 
+    /// `OD-190`: tải asset **có nguồn chính thức** còn thiếu vào `--assets-dir`
+    /// trước khi dựng media; **báo rõ** asset phải đóng gói sẵn (`MustBundle`).
+    ///
+    /// Sự thật đo được (`src/assets.rs`): GRUB shim/core + iPXE binary là
+    /// `MustBundle` — **không có URL**, phải đi kèm binary (private-key ship).
+    /// Hàm này KHÔNG tải chúng; nó trả `Err` liệt kê để UI/log báo người vận
+    /// hành thay vì im lặng cho job "done" với media thiếu file.
+    fn fetch_missing_assets(&self, target: crate::bootplan::Target) -> Result<(), String> {
+        let Some(dir) = self.assets_dir.clone() else {
+            return Ok(()); // không có assets-dir ⇒ `lap` báo `assets_dir_not_set`
+        };
+        let plan = crate::bootplan::plan(&target).map_err(|e| e.to_string())?;
+        let kinds = crate::assets::required_for(&plan, target.arch);
+        let curl = crate::fetch::default_curl();
+        let dl = crate::fetch::curl_download(&curl);
+        let mut bundled = Vec::new();
+        let mut errs = Vec::new();
+        for (kind, res) in crate::fetch::ensure_all(&kinds, &dir, &dl) {
+            match res {
+                Ok(crate::fetch::Outcome::MustBundle) => bundled.push(format!("{kind:?}")),
+                Ok(_) => {}
+                Err(e) => errs.push(format!("{kind:?}: {e}")),
+            }
+        }
+        if !bundled.is_empty() {
+            // KHÔNG phải lỗi mạng: asset phải có sẵn trong --assets-dir (ship
+            // kèm binary). Caller log; `lap` sẽ báo thiếu nếu thật sự thiếu.
+            eprintln!(
+                "[serve] asset phai dong goi san (khong co nguon tai): {}",
+                bundled.join(", ")
+            );
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
     /// `OD-190`: trạng thái phiên lưu trên máy — **không** lộ blob/token.
     fn session_status(&self) -> Value {
         let mut v = json!({ "save_enabled": self.session_save });
@@ -761,12 +800,11 @@ impl<B: AuthBackend> HttpView<B> {
             Ok(t) => t,
             Err(e) => return err_json(400, "bad_target", &e),
         };
-        if self.isos.is_empty() {
-            return err_json(
-                400,
-                "no_iso",
-                "serve chua co --iso (can it nhat mot .iso iPXE)",
-            );
+        // `OD-190`: asset iPXE (ipxe.lkrn/shim/grub) da GHIM HASH trong
+        // `assets.rs`; `serve` tu tai vao `--assets-dir` khi thieu. Nguoi dung
+        // khong phai chuan bi gi. Loi tai => `lap` bao thieu asset ro rang.
+        if let Err(e) = self.fetch_missing_assets(target) {
+            eprintln!("[serve] fetch asset: {e}");
         }
         // `OD-189`: GUI phải tạo media **y hệt** CLI `build-media`.
         // Trước đây `start_cay` gọi `MediaSpec::new(...)` + `media::layout(...)`
@@ -889,12 +927,11 @@ impl<B: AuthBackend> HttpView<B> {
                 "serve chua co --assets-dir (khong doan thu muc)",
             );
         };
-        if self.isos.is_empty() {
-            return err_json(
-                400,
-                "no_iso",
-                "serve chua co --iso (can it nhat mot .iso iPXE)",
-            );
+        // `OD-190`: asset iPXE (ipxe.lkrn/shim/grub) da GHIM HASH trong
+        // `assets.rs`; `serve` tu tai vao `--assets-dir` khi thieu. Nguoi dung
+        // khong phai chuan bi gi. Loi tai => `lap` bao thieu asset ro rang.
+        if let Err(e) = self.fetch_missing_assets(target) {
+            eprintln!("[serve] fetch asset: {e}");
         }
         let mut list: Vec<(String, Vec<u8>)> = Vec::new();
         for p in &self.isos {
@@ -2231,16 +2268,21 @@ mod tests {
         assert_eq!(body_json(&r)["error"], "bad_target");
     }
 
+    /// `OD-190`: `.iso` iPXE KHÔNG còn bắt buộc ⇒ `job/start` KHÔNG trả
+    /// `no_iso` nữa (đường mediabuild dùng ipxe.lkrn/shim trực tiếp). Thư mục
+    /// asset tạm trống ⇒ job vẫn nhận (rồi lỗi thiếu asset khi dựng, KHÔNG phải
+    /// `no_iso`). Kiểm: status != 400, error != no_iso.
     #[test]
-    fn job_start_cay_without_iso_is_400() {
+    fn job_start_cay_no_longer_requires_iso() {
         let mut v = view(Fake::default()).with_assets_dir(std::env::temp_dir());
         let r = v.handle(&req(
             "POST",
             "/api/job/start",
             r#"{"mode":"cay-file","target":"x86_64-uefi-sb"}"#,
         ));
-        assert_eq!(r.status, 400);
-        assert_eq!(body_json(&r)["error"], "no_iso");
+        assert_ne!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
+        let j = body_json(&r);
+        assert_ne!(j.get("error").and_then(Value::as_str), Some("no_iso"));
     }
 
     /// Nguồn file lỗi (ISO không tồn tại) ⇒ job `error`; route still trả 200
@@ -2352,7 +2394,7 @@ mod tests {
     }
 
     #[test]
-    fn job_start_ghi_dia_no_iso_is_400() {
+    fn job_start_ghi_dia_no_longer_requires_iso() {
         let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
         let mut v = view_with(StaticSource(vec![dev])).with_assets_dir(std::env::temp_dir());
         v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
@@ -2361,8 +2403,9 @@ mod tests {
             "/api/job/start",
             r#"{"mode":"ghi-dia","confirmations":2,"target":"x86_64-uefi-sb"}"#,
         ));
-        assert_eq!(r.status, 400);
-        assert_eq!(body_json(&r)["error"], "no_iso");
+        // `OD-190`: `.iso` khong con bat buoc ⇒ khong con `no_iso` 400.
+        assert_ne!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
+        assert_ne!(body_json(&r).get("error").and_then(Value::as_str), Some("no_iso"));
     }
 
     #[test]

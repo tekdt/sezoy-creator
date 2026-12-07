@@ -257,6 +257,35 @@ pub fn write_atomic(dst: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, dst)
 }
 
+/// Duong dan binary `curl` mac dinh theo OS (trung voi `saas::CurlTransport`).
+#[must_use]
+pub fn default_curl() -> String {
+    if cfg!(windows) {
+        "curl.exe".to_string()
+    } else {
+        "curl".to_string()
+    }
+}
+
+/// Bo tai that bang `curl` cho [`ensure`] (`OD-132`). URL **da qua allowlist**
+/// (`OFFICIAL_HOSTS`) nen khong phai bi mat ⇒ de trong argv chap nhan duoc.
+pub fn curl_download(curl: &str) -> impl Fn(&str) -> Result<Vec<u8>, String> + '_ {
+    move |url: &str| {
+        let out = std::process::Command::new(curl)
+            .args(["-sS", "-L", "--fail", "--max-time", "1800", url])
+            .output()
+            .map_err(|e| format!("khong chay duoc `{curl}`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "curl exit {}: {}",
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

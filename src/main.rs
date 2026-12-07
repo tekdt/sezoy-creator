@@ -881,35 +881,12 @@ fn presence_text(p: &sezoy_creator::assets::Presence) -> String {
     }
 }
 
-/// Duong dan binary `curl` mac dinh theo OS (trung voi `saas::CurlTransport`).
-fn default_curl() -> String {
-    if cfg!(windows) {
-        "curl.exe".to_string()
-    } else {
-        "curl".to_string()
-    }
-}
+fn default_curl() -> String { fetch::default_curl() }
 
 /// Bo tai that bang `curl` cho [`fetch::ensure`] (`OD-132`).
 ///
-/// Chi duoc goi voi URL **da qua allowlist** cua `fetch` (host chinh thuc), nen
-/// URL khong phai bi mat ⇒ de trong argv la chap nhan duoc. `--fail` bien ma HTTP
-/// loi thanh exit != 0; `-L` theo redirect (GitHub Releases chuyen huong).
 fn curl_download(curl: &str) -> impl Fn(&str) -> Result<Vec<u8>, String> + '_ {
-    move |url: &str| {
-        let out = std::process::Command::new(curl)
-            .args(["-sS", "-L", "--fail", "--max-time", "1800", url])
-            .output()
-            .map_err(|e| format!("khong chay duoc `{curl}`: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "curl exit {}: {}",
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(out.stdout)
-    }
+    fetch::curl_download(curl)
 }
 
 /// `fetch-assets --assets-dir <dir> [--target <id>] [--curl <path>]`

@@ -57,31 +57,13 @@ case "$CMD" in
     BIND="${SEZOY_BIND:-127.0.0.1:8765}"
     ASSETS="${SEZOY_ASSETS:-$REPO/assets}"
     mkdir -p "$OUT" "$ASSETS"
-    # `OD-189`: GUI tao media can `.iso` iPXE (--iso). Nhan danh sach qua
-    # `SEZOY_ISO` (nhieu file cach nhau bang ';'). Thieu thi nut "tao media"
-    # bao `no_iso` — nguoi dung khong biet vi sao.
-    ISO_ARGS=()
-    if [ -n "${SEZOY_ISO:-}" ]; then
-      IFS=';' read -r -a _isos <<<"$SEZOY_ISO"
-      for i in "${_isos[@]}"; do
-        i="$(echo "$i" | xargs)"
-        [ -n "$i" ] && ISO_ARGS+=(--iso "$i")
-      done
-    fi
+    # `OD-190`: `serve` tu tai asset iPXE (ghim sha256) khi thieu — nguoi dung
+    # khong phai chuan bi gi. `.iso` iPXE khong con bat buoc.
     log "GUI: http://$BIND  (Ctrl+C de dung)"
     log "  base=$BASE label=$LABEL out=$OUT res=$RES"
     log "  assets=$ASSETS"
-    if [ -z "$(ls -A "$ASSETS" 2>/dev/null)" ]; then
-      log "  CANH BAO: $ASSETS rong — buoc 2 se bao thieu asset."
-      log "  Chay: bash run.sh fetch-assets --assets-dir \"$ASSETS\" --target x86_64-uefi-sb"
-    fi
-    if [ ${#ISO_ARGS[@]} -eq 0 ]; then
-      log "  CANH BAO: chua co SEZOY_ISO — nut tao media se bao 'no_iso'."
-      log "  Dat: SEZOY_ISO=/duong/dan/ipxe-x86_64-sb.iso bash run.sh gui"
-    fi
     exec cargo run $PROFILE -- serve --base-url "$BASE" --label "$LABEL" \
-      --out-dir "$OUT" --resource-id "$RES" --bind "$BIND" --assets-dir "$ASSETS" \
-      "${ISO_ARGS[@]}"
+      --out-dir "$OUT" --resource-id "$RES" --bind "$BIND" --assets-dir "$ASSETS"
     ;;
   test)
     log "cargo test (toan bo)"
