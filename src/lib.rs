@@ -52,6 +52,7 @@ pub mod mok;
 pub mod ntfs;
 pub mod obf;
 pub mod saas;
+pub mod session;
 pub mod sector;
 pub mod table;
 #[cfg(windows)]

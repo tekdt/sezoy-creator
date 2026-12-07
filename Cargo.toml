@@ -31,6 +31,9 @@ fatfs = "0.3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    # `OD-190`: DPAPI (`CryptProtectData`/`CryptUnprotectData`) cho phien dang
+    # nhap luu tren may (`src/session.rs`) — khoa do HĐH giu, khong secret RAW.
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
