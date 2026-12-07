@@ -92,6 +92,16 @@
     "confirm2_sidecar": "I accept this writes files only — no partition is formatted",
     "verdict_system_disk": "system disk — refused (never written)",
     "boot_timeout": "Boot menu timeout (seconds)",
-    "boot_timeout_hint": "Windows stays the default entry. This just shows the menu for N seconds so the Creator entry can be picked if Windows fails."
+    "boot_timeout_hint": "Windows stays the default entry. This just shows the menu for N seconds so the Creator entry can be picked if Windows fails.",
+    "auth_title": "Sign in to SEZOY",
+    "auth_intro": "Sign in to create boot partitions/drives. Credentials are only used to issue a boot token.",
+    "auth_tab_account": "Account",
+    "auth_tab_token": "Parent token",
+    "auth_parent_token": "Parent token",
+    "auth_save_label": "Remember sign-in for 30 days",
+    "auth_save_hint": "Only on a technician's own machine. Credentials are stored encrypted on this disk.",
+    "auth_save_warn": "Credentials will be written to this machine's disk (encrypted). Do not enable on a customer's machine.",
+    "btn_signout": "Sign out",
+    "auth_linux_weak": "Note (Linux): stored file is protected by a machine key that is weaker than Windows DPAPI."
   }
 }

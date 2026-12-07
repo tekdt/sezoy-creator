@@ -248,6 +248,7 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/auth/device/begin"
                 | "/api/auth/device/poll"
                 | "/api/auth/login"
+                | "/api/auth/parent"
                 | "/api/auth/child"
                 | "/api/auth/config"
                 | "/api/devices"
@@ -282,6 +283,7 @@ impl<B: AuthBackend> HttpView<B> {
             ("POST", "/api/auth/device/begin") => self.begin_device(),
             ("POST", "/api/auth/device/poll") => self.poll_device(),
             ("POST", "/api/auth/login") => self.login(&req.body),
+            ("POST", "/api/auth/parent") => self.auth_parent(&req.body),
             ("POST", "/api/auth/child") => self.child(&req.body),
             ("POST", "/api/auth/config") => self.write_config(),
             ("GET", "/api/devices") => self.list_devices(),
@@ -383,6 +385,47 @@ impl<B: AuthBackend> HttpView<B> {
                     if let Some(sec) = secret {
                         let _ = crate::session::tao_phien(k.as_ref(), &sec, now)
                             .and_then(|p| crate::session::luu(&p));
+                    }
+                }
+                v["session"] = self.session_status();
+                HttpResponse::json(200, &v)
+            }
+            Err(e) => err_json_saas(&e),
+        }
+    }
+
+    /// `OD-190`: dán `parent_token` trực tiếp (tab "Parent token" của GUI).
+    /// Tương đương kết quả `login_with_password`; **không** log/echo token.
+    fn auth_parent(&mut self, body: &[u8]) -> HttpResponse {
+        let parsed: Option<String> = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+            v.get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let token = match parsed {
+            Some(t) => t,
+            None => return err_json(400, "malformed", "thieu token"),
+        };
+        let save = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("save").and_then(Value::as_bool))
+            .unwrap_or(false);
+        self.session_save = save;
+        let sec = Secret::new(token);
+        match self.engine.use_parent_token(&sec) {
+            Ok(()) => {
+                let mut v = self.snapshot();
+                if save {
+                    let k = crate::session::khoa_may();
+                    if let Some(raw) = self.engine.parent_token().map(|s| s.expose().to_string()) {
+                        let _ = crate::session::tao_phien(
+                            k.as_ref(),
+                            &raw,
+                            crate::session::now_unix(),
+                        )
+                        .and_then(|p| crate::session::luu(&p));
                     }
                 }
                 v["session"] = self.session_status();
@@ -2388,6 +2431,40 @@ mod tests {
             h.contains("data-i18n=\"step_build\""),
             "thieu ten buoc build"
         );
+    }
+
+    // ---- OD-190: man hinh dang nhap ----
+
+    /// HTML phai co man hinh dang nhap: 2 tab, o parent token type=password,
+    /// toggle luu MAC DINH khong tick, canh bao ghi dia an.
+    #[test]
+    fn index_html_has_login_screen_with_password_token_and_off_toggle() {
+        let h = index_html();
+        assert!(h.contains("id=\"auth\""), "thieu man hinh dang nhap");
+        assert!(h.contains("id=\"tab-acc\"") && h.contains("id=\"tab-tok\""), "thieu 2 tab");
+        assert!(h.contains("id=\"auth-tok\" type=\"password\""), "parent token phai type=password");
+        assert!(h.contains("id=\"auth-pw\" type=\"password\""), "password phai type=password");
+        // toggle MAC DINH TAT: khong co 'checked' tren input#auth-save.
+        assert!(h.contains("id=\"auth-save\""), "thieu toggle luu");
+        assert!(!h.contains("id=\"auth-save\" checked"), "toggle luu phai MAC DINH TAT");
+        assert!(!h.contains("auth-save\" checked"), "toggle luu phai MAC DINH TAT");
+        // canh bao ghi dia (an mac dinh):
+        assert!(h.contains("id=\"auth-warn\""), "thieu canh bao ghi dia");
+        assert!(h.contains("auth-warn\" class=\"msg msg-warn\" hidden") || h.contains("auth-warn\" class=\"msg msg-warn\" hidden"), "canh bao phai an mac dinh");
+        // wizard an mac dinh (hien sau khi configured):
+        assert!(h.contains("id=\"main\" class=\"wizard\" hidden"), "wizard phai an mac dinh");
+    }
+
+    /// Moi chuoi OD-190 phai co du en/cn/vi (khong ro ngon ngu).
+    #[test]
+    fn od190_i18n_keys_present_in_all_langs() {
+        for k in ["auth_title","auth_tab_account","auth_tab_token","auth_parent_token",
+                  "auth_save_label","auth_save_hint","auth_save_warn","btn_signout"] {
+            for lang in ["en","cn","vi"] {
+                let v = i18n::locale_json(lang).unwrap();
+                assert!(v.contains(&format!("\"{k}\"")), "{lang}:{k} thieu");
+            }
+        }
     }
 
     // ---- OD-190: phien luu ----

@@ -92,6 +92,16 @@
     "confirm2_sidecar": "Tôi hiểu thao tác này chỉ chép file — không format phân vùng nào",
     "verdict_system_disk": "đĩa hệ thống — từ chối (không bao giờ ghi)",
     "boot_timeout": "Thời gian menu boot (giây)",
-    "boot_timeout_hint": "Windows vẫn là mục mặc định. Chỉ hiện menu N giây để chọn entry Creator khi Windows hỏng."
+    "boot_timeout_hint": "Windows vẫn là mục mặc định. Chỉ hiện menu N giây để chọn entry Creator khi Windows hỏng.",
+    "auth_title": "Đăng nhập SEZOY",
+    "auth_intro": "Đăng nhập để tạo phân vùng/ổ đĩa boot. Thông tin xác thực chỉ dùng để cấp token boot.",
+    "auth_tab_account": "Tài khoản",
+    "auth_tab_token": "Parent token",
+    "auth_parent_token": "Parent token",
+    "auth_save_label": "Lưu đăng nhập 30 ngày",
+    "auth_save_hint": "Chỉ dùng trên máy của kỹ thuật viên. Thông tin xác thực được mã hoá trên đĩa máy này.",
+    "auth_save_warn": "Thông tin xác thực sẽ được ghi ra đĩa máy này (đã mã hoá). Không bật trên máy người dùng cuối.",
+    "btn_signout": "Đăng xuất",
+    "auth_linux_weak": "Lưu ý (Linux): file lưu dùng khoá máy, yếu hơn DPAPI của Windows."
   }
 }

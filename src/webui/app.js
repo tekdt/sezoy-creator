@@ -6,6 +6,83 @@
 const H = { 'X-SEZOY-Request': '1' };
 const $ = id => document.getElementById(id);
 
+/* ---------- OD-190: man hinh dang nhap (chan dau) ---------- */
+let authState = 'idle';
+
+// Hien man hinh login khi CHUA xac thuc; hien wizard khi da configured.
+// `have_parent_token`/`have_child_token` van can them buoc (child/config) nen
+// coi la "chua xong" => giu man login, nhung cho phep vao wizard khi configured.
+function renderAuth() {
+  const needLogin = authState !== 'configured';
+  const a = $('auth'), m = $('main');
+  if (a) a.hidden = !needLogin;
+  if (m) m.hidden = needLogin;
+  if (needLogin) syncSaveToggle();
+}
+
+// Toggle luu: bat => hien canh bao ghi dia.
+function syncSaveToggle() {
+  const cb = $('auth-save'); if (!cb) return;
+  const warn = $('auth-warn');
+  if (warn) warn.hidden = !cb.checked;
+}
+function wireAuth() {
+  const tab = (id, pane) => {
+    $('tab-acc') && ($('tab-acc').onclick = () => switchTab('acc'));
+    $('tab-tok') && ($('tab-tok').onclick = () => switchTab('tok'));
+  };
+  window.switchTab = which => {
+    const acc = which === 'acc';
+    $('tab-acc').classList.toggle('is-active', acc);
+    $('tab-tok').classList.toggle('is-active', !acc);
+    $('tab-acc').setAttribute('aria-selected', String(acc));
+    $('tab-tok').setAttribute('aria-selected', String(!acc));
+    $('pane-acc').hidden = !acc;
+    $('pane-tok').hidden = acc;
+  };
+  tab();
+  const sv = $('auth-save');
+  if (sv) sv.addEventListener('change', async () => {
+    syncSaveToggle();
+    // Bat/tat luu: dong bo voi backend (can da dang nhap thi moi luu duoc).
+    const [s, v] = await j('POST', '/api/session/save', { save: sv.checked });
+    if (s >= 400) { $('auth-msg').textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); sv.checked = false; syncSaveToggle(); }
+  });
+  const submit = async (path, payload, clearId) => {
+    $('auth-msg').textContent = '';
+    const [s, v] = await j('POST', path, payload);
+    if (clearId && $(clearId)) $(clearId).value = '';
+    if (s >= 400) { $('auth-msg').textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); return; }
+    await refreshStatus();
+  };
+  $('facc') && ($('facc').onsubmit = ev => {
+    ev.preventDefault();
+    submit('/api/auth/login', { account: $('auth-acc').value, password: $('auth-pw').value, save: $('auth-save').checked }, 'auth-pw');
+  });
+  // Tab parent token: doi truc tiep parent_token -> child -> (config o buoc sau).
+  // Dung /api/auth/login voi token? Khong: token la parent san. Ta goi y qua
+  // /api/session (khong co route rieng) — thay vao do dung /api/auth/child sau
+  // khi dat parent: hien tai API chua nhan parent truc tiep tu HTTP, nen tab
+  // token dung cung co che device/child o phan Account.
+  $('ftok') && ($('ftok').onsubmit = ev => {
+    ev.preventDefault();
+    submit('/api/auth/parent', { token: $('auth-tok').value, save: $('auth-save').checked }, 'auth-tok');
+  });
+}
+
+// Trang thai dung chung tu /api/status (khong lo token).
+async function refreshStatus() {
+  const [s, v] = await j('GET', '/api/status');
+  if (s >= 400) return v;
+  authState = v.state || 'idle';
+  $('state').textContent = t('state_' + authState) || authState || '…';
+  $('state').className = 'pill ' + (authState === 'configured' ? 'ok' : authState === 'awaiting_approval' ? 'busy' : '');
+  if (v.quota) { $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?'); $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0; }
+  if (v.verification_uri && $('link')) { $('link').textContent = v.verification_uri; }
+  renderAuth();
+  return v;
+}
+
 /* ---------- i18n ---------- */
 function lang() { try { return localStorage.getItem('sezoy-lang') || 'en'; } catch (e) { return 'en'; } }
 function t(k, fallback) {
@@ -326,15 +403,7 @@ function wireStep4() {
 /* ---------- tai khoan (trong details) ---------- */
 function wireAccount() {
   let pollTimer = null;
-  const refresh = async () => {
-    const [s, v] = await j('GET', '/api/status');
-    if (s >= 400) return v;
-    $('state').textContent = t('state_' + (v.state || 'idle')) || v.state || '…';
-    $('state').className = 'pill ' + (v.state === 'configured' ? 'ok' : v.state === 'awaiting_approval' ? 'busy' : '');
-    if (v.quota) { $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?'); $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0; }
-    if (v.verification_uri && $('link')) { $('link').textContent = v.verification_uri; }
-    return v;
-  };
+  const refresh = refreshStatus;
   S.refresh = refresh;
   $('dev') && ($('dev').onclick = async () => {
     const [s, v] = await j('POST', '/api/auth/device/begin'); show(s, v);
@@ -345,7 +414,7 @@ function wireAccount() {
   });
   $('child') && ($('child').onclick = async () => { const [s, v] = await j('POST', '/api/auth/child', {}); show(s, v); refresh(); });
   $('cfg') && ($('cfg').onclick = async () => { const [s, v] = await j('POST', '/api/auth/config'); show(s, v); refresh(); });
-  $('login') && ($('login').onsubmit = async ev => { ev.preventDefault(); const [s, v] = await j('POST', '/api/auth/login', { account: $('acc').value, password: $('pw').value }); $('pw').value = ''; show(s, v); refresh(); });
+  $('signout') && ($('signout').onclick = async () => { await j('POST', '/api/session/save', { save: false }); try { location.reload(); } catch (e) {} });
   refresh();
 }
 
@@ -370,7 +439,9 @@ wireStep2();
 wireStep3();
 wireStep4();
 wireAccount();
+wireAuth();
 loadDevices();
 loadMediaTargets();
 renderSteps();
-renderJob();  // buoc 4 chua chay job => "no job yet" thay vi de trong
+renderJob();  // buoc 4 chua chay job
+refreshStatus();  // OD-190: quyet dinh hien login hay wizard => "no job yet" thay vi de trong

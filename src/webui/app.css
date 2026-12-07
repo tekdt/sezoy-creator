@@ -15,6 +15,8 @@
   --accent-soft: #e7edfb;
   --done: #067647;
   --done-soft: #e7f5ee;
+  --warn: #b25e09;
+  --warn-soft: #fdf3e6;
   --danger: #b42318;
   --danger-soft: #fdeceb;
   --radius: 12px;
@@ -31,6 +33,7 @@
     --fg: #e6e8ec; --muted: #9aa2ad; --line: #2a2f38; --line-strong: #3a4049;
     --accent: #6f9bff; --accent-fg: #0b1220; --accent-soft: #1c2740;
     --done: #4ade80; --done-soft: #12261a; --danger: #ff8a80; --danger-soft: #34191a;
+    --warn: #f0b060; --warn-soft: #2a2013;
     --shadow: 0 1px 2px rgba(0, 0, 0, .4);
   }
 }
@@ -172,3 +175,25 @@ body {
 .foot-nav { display: flex; gap: 8px; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+
+/* ==== OD-190: man hinh dang nhap (chan dau) ==== */
+.auth-wrap { flex: 1 1 auto; min-height: 0; display: grid; place-items: start center; padding: 32px 16px; overflow: auto; }
+.auth-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 22px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
+.auth-title { margin: 0; font-size: 18px; font-weight: 650; }
+/* card dau tien chi 1 cot du man hinh rong */
+.auth-card .grid-form { grid-template-columns: 1fr; }
+
+/* tabs */
+.tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); }
+.tab { font: inherit; font-weight: 600; padding: 8px 12px; border: 0; background: transparent; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; transition: color var(--ease), border-color var(--ease); }
+.tab:hover { color: var(--fg); }
+.tab.is-active { color: var(--accent); border-bottom-color: var(--accent); }
+.tabpane { padding-top: 6px; }
+.tabpane[hidden] { display: none; }
+
+/* toggle luu phien + canh bao */
+.auth-save { align-items: flex-start; gap: 9px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); }
+.auth-save span { display: flex; flex-direction: column; gap: 2px; }
+.auth-save .hint { margin-top: 0; }
+.msg-warn { color: var(--warn); background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--line)); border-radius: var(--radius-sm); padding: 8px 10px; }
+.msg-warn[hidden] { display: none; }

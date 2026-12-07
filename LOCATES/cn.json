@@ -92,6 +92,16 @@
     "confirm2_sidecar": "我确认这只复制文件，不格式化任何分区",
     "verdict_system_disk": "系统磁盘 — 已拒绝（永不写入）",
     "boot_timeout": "引导菜单超时（秒）",
-    "boot_timeout_hint": "Windows 仍为默认项。仅在 N 秒内显示菜单，以便 Windows 故障时选择 Creator 项。"
+    "boot_timeout_hint": "Windows 仍为默认项。仅在 N 秒内显示菜单，以便 Windows 故障时选择 Creator 项。",
+    "auth_title": "登录 SEZOY",
+    "auth_intro": "登录后可创建启动分区/磁盘。凭据仅用于签发启动令牌。",
+    "auth_tab_account": "账号",
+    "auth_tab_token": "父令牌",
+    "auth_parent_token": "父令牌",
+    "auth_save_label": "记住登录 30 天",
+    "auth_save_hint": "仅限技术人员自己的电脑。凭据将加密保存在本机磁盘。",
+    "auth_save_warn": "凭据将被写入本机磁盘（已加密）。请勿在客户电脑上启用。",
+    "btn_signout": "退出登录",
+    "auth_linux_weak": "注意（Linux）：存储文件由机器密钥保护，强度低于 Windows DPAPI。"
   }
 }

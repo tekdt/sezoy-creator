@@ -414,6 +414,13 @@ impl<B: AuthBackend> AuthEngine<B> {
         Ok(())
     }
 
+    /// `OD-190`: dùng `parent_token` người dùng **dán tay** (tab "Parent token"
+    /// của GUI) — tương đương kết quả `login_with_password` nhưng không cần
+    /// account. Token RAW không được log/echo.
+    pub fn use_parent_token(&mut self, token: &Secret) -> Result<(), SaasError> {
+        self.resume_parent_token(token)
+    }
+
     /// Dựng [`ClientConfig`] từ `child_token` hiện có + [`ClientSpec`].
     /// Validate fail-closed TRƯỚC khi trả về (`SaasError::Config`) để CLI báo
     /// đúng mã thay vì ghi file hỏng.

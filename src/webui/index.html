@@ -18,7 +18,49 @@
   </div>
 </header>
 
-<main id="main" class="wizard">
+<!-- ===== man hinh DANG NHAP (chan dau; an khi state=configured) ===== -->
+<main id="auth" class="auth-wrap" role="main" hidden>
+  <section class="auth-card" aria-labelledby="auth-title">
+    <h2 id="auth-title" class="auth-title" data-i18n="auth_title">Sign in to SEZOY</h2>
+    <p class="muted small" data-i18n="auth_intro">Sign in to create boot partitions/drives. Credentials are only used to issue a boot token.</p>
+
+    <!-- 2 tab: tai khoan | parent token -->
+    <div class="tabs" role="tablist" aria-label="Sign-in method">
+      <button id="tab-acc" class="tab is-active" role="tab" aria-selected="true" aria-controls="pane-acc" data-i18n="auth_tab_account">Account</button>
+      <button id="tab-tok" class="tab" role="tab" aria-selected="false" aria-controls="pane-tok" data-i18n="auth_tab_token">Parent token</button>
+    </div>
+
+    <div id="pane-acc" class="tabpane" role="tabpanel" aria-labelledby="tab-acc">
+      <form id="facc" class="grid-form">
+        <label class="field"><span data-i18n="account">Account</span>
+          <input id="auth-acc" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <label class="field"><span data-i18n="password">Password</span>
+          <input id="auth-pw" type="password" autocomplete="current-password"></label>
+        <div class="actions"><button type="submit" class="btn btn-primary" data-i18n="btn_login">Sign in</button></div>
+      </form>
+    </div>
+
+    <div id="pane-tok" class="tabpane" role="tabpanel" aria-labelledby="tab-tok" hidden>
+      <form id="ftok" class="grid-form">
+        <label class="field"><span data-i18n="auth_parent_token">Parent token</span>
+          <input id="auth-tok" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <div class="actions"><button type="submit" class="btn btn-primary" data-i18n="btn_login">Sign in</button></div>
+      </form>
+    </div>
+
+    <!-- toggle luu phien: MAC DINH TAT -->
+    <label class="check auth-save">
+      <input type="checkbox" id="auth-save">
+      <span><span data-i18n="auth_save_label">Remember sign-in for 30 days</span>
+        <span class="hint small muted" data-i18n="auth_save_hint">Only on a technician's own machine. Credentials are stored encrypted on this disk.</span>
+      </span>
+    </label>
+    <p id="auth-warn" class="msg msg-warn" hidden data-i18n="auth_save_warn">Credentials will be written to this machine's disk (encrypted). Do not enable on a customer's machine.</p>
+    <p id="auth-msg" class="msg msg-err" aria-live="polite"></p>
+  </section>
+</main>
+
+<main id="main" class="wizard" hidden>
 
   <!-- ===== thanh cac buoc ===== -->
   <ol id="steps" class="steps" aria-label="Steps">
@@ -112,13 +154,9 @@
           <button id="dev" class="btn" data-i18n="btn_device">Sign in with device code</button>
           <button id="child" class="btn" data-i18n="btn_child">Exchange child token</button>
           <button id="cfg" class="btn" data-i18n="btn_config">Write sezoy-client.json</button>
+          <button id="signout" class="btn btn-quiet" data-i18n="btn_signout">Sign out</button>
         </div>
         <p id="link" class="msg"></p>
-        <form id="login" class="grid-form">
-          <label class="field"><span data-i18n="account">Account</span><input id="acc" autocomplete="username"></label>
-          <label class="field"><span data-i18n="password">Password</span><input id="pw" type="password" autocomplete="current-password"></label>
-          <div class="actions"><button type="submit" class="btn" data-i18n="btn_login">Sign in with password</button></div>
-        </form>
         <p id="err" class="msg msg-err"></p>
         <pre id="out" class="log"></pre>
       </details>
