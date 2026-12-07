@@ -222,6 +222,23 @@ impl MediaLayout {
         core_img: Option<&[u8]>,
     ) -> Result<BuiltMedia, MediaError> {
         let fat = mkmedia::build_fat16(fat_bytes, &self.files).map_err(MediaError::Media)?;
+        // `OD-191`: GPT + BIOS cần **bố cục riêng** (phân vùng BIOS Boot 0xEF02
+        // chứa core.img). Đường cũ ghi core.img vào byte 512 = LBA1 = **GPT
+        // header** ⇒ xoá bảng phân vùng ⇒ `grub>` shell (đo thật VM win10x86,
+        // ảnh O4). Nhánh GPT ở đây đòi `boot_img_440` là **512 byte gốc** (caller
+        // GPT truyền bản 512; caller MBR truyền 440 như cũ).
+        if table == crate::table::TableKind::Gpt {
+            if let (Some(core), Some(boot)) = (core_img, boot_img_440) {
+                let image =
+                    mkmedia::wrap_in_gpt_legacy(&fat, core, boot).map_err(MediaError::Media)?;
+                let sha256 = mkmedia::sha256_hex(&image);
+                return Ok(BuiltMedia {
+                    image,
+                    files: self.names(),
+                    sha256,
+                });
+            }
+        }
         let mut image = match table {
             crate::table::TableKind::Gpt => mkmedia::wrap_in_gpt(&fat, part_start_lba),
             crate::table::TableKind::Mbr => mkmedia::wrap_in_mbr(&fat, part_start_lba),
@@ -797,5 +814,97 @@ mod tests {
         // Thieu config => canh bao.
         let w = sanity_check(&p, &[]);
         assert!(w.iter().any(|s| s.contains("grub.cfg")), "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod od191_tests {
+    use super::*;
+    use crate::bootplan::{Firmware, SecureBoot};
+    use crate::table::TableKind;
+
+    fn layout_gpt_bios() -> MediaLayout {
+        // Du 1 file bat ky; khong can du bo asset cho bai kiem bo cuc.
+        let files = vec![crate::mkmedia::MediaFile::new(
+            "/boot/grub/grub.cfg".to_string(),
+            b"# cfg".to_vec(),
+        )];
+        MediaLayout {
+            files,
+            plan: crate::bootplan::plan(&crate::bootplan::Target::new(
+                crate::TargetArch::X86_64,
+                Firmware::Bios,
+                SecureBoot::NotApplicable,
+            ))
+            .expect("plan bios"),
+        }
+    }
+
+    /// `OD-191` LOI THAT: `pack_full` GPT+BIOS truoc day ghi core.img vao byte
+    /// 512 = LBA1 = GPT header => xoa bang phan vung => `grub>` shell (do that
+    /// VM win10x86 boot anh O4). Bat bien moi: header + bang GPT CON NGUYEN sau
+    /// khi nhung boot code, va core.img nam trong phan vung BIOS Boot.
+    #[test]
+    fn gpt_bios_keeps_gpt_header_and_writes_boot_img() {
+        let layout = layout_gpt_bios();
+        // boot.img 512 byte gia (mang 440 byte ma khac 0).
+        let mut boot = vec![0u8; 512];
+        for b in boot[..440].iter_mut() {
+            *b = 0x90; // NOP
+        }
+        let core = vec![0xCCu8; 4096]; // 8 sector
+        let built = layout
+            .pack_full(32 * 1024 * 1024, 3072, TableKind::Gpt, Some(&boot), Some(&core))
+            .expect("pack gpt+bios");
+        let img = &built.image;
+
+        // (a) GPT header @LBA1 VAN LA "EFI PART" (khong bi core de).
+        assert_eq!(&img[512..520], b"EFI PART", "GPT header @LBA1 phai con nguyen");
+
+        // (b) Bang entry @LBA2: P1 type = BIOS Boot (0xEF02...), P2 = ESP.
+        let t = 2 * 512;
+        let p1 = &img[t..t + 16];
+        // BIOS_BOOT_TYPE GUID little-endian: 16 28 ... (0x21686148-6449-6e6f-...)
+        assert_eq!(
+            p1.to_vec(),
+            crate::table::gpt::BIOS_BOOT_TYPE.to_vec(),
+            "P1 phai la BIOS Boot (0xEF02)"
+        );
+        let esp = &img[t + 128..t + 128 + 16];
+        assert_eq!(
+            esp.to_vec(),
+            crate::table::gpt::ESP_TYPE.to_vec(),
+            "P2 phai la ESP"
+        );
+
+        // (c) core.img byte dau nam @BIOS Boot (LBA 2048), da them padding 0.
+        let b = 2048 * 512;
+        assert_eq!(img[b], 0xCC, "core.img @BIOS Boot LBA 2048");
+
+        // (d) boot.img ma da vao LBA0; `patch_boot_img` CO TINH ghi de
+        //     kernel_sector @0x5C..0x60 = lba_bios, drive @0x64 = 0xFF — do la
+        //     hanh vi DUNG (tro toi core.img). Kiểm mã ngoài vùng patch.
+        assert_eq!(&img[0..0x5C], &[0x90u8; 0x5C][..], "boot.img ma @LBA0");
+        assert_eq!(&img[0x65..440], &[0x90u8; 440 - 0x65][..], "boot.img ma sau 0x64");
+        let ks = u32::from_le_bytes(img[0x5C..0x60].try_into().unwrap());
+        assert_eq!(ks, 2048, "boot.img kernel_sector -> BIOS Boot LBA 2048");
+        assert_eq!(img[0x64], 0xFF, "boot.img drive = firmware 0xFF");
+        assert_eq!(&img[510..512], &[0x55, 0xAA], "MBR signature");
+    }
+
+    /// Blocklist cua core phai tro `lba_bios + 1` (proc tiep theo `core`), KHONG
+    /// phai LBA2 (dung cho MBR). Thieu patch => diskboot doc LBA2 = bang GPT.
+    #[test]
+    fn gpt_bios_patches_core_blocklist_to_bios_partition() {
+        let layout = layout_gpt_bios();
+        let mut boot = vec![0u8; 512];
+        boot[..440].fill(0x90);
+        let core = vec![0u8; 4096];
+        let built = layout
+            .pack_full(32 * 1024 * 1024, 3072, TableKind::Gpt, Some(&boot), Some(&core))
+            .expect("pack");
+        let b = 2048 * 512;
+        let start = u32::from_le_bytes(built.image[b + 0x1F4..b + 0x1F8].try_into().unwrap());
+        assert_eq!(start, 2048 + 1, "blocklist start = lba_bios + 1");
     }
 }

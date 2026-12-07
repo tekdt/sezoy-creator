@@ -316,6 +316,23 @@ impl Toolkit {
         }
         Ok(b[..440].to_vec())
     }
+
+    /// `OD-191`: 512 byte **gốc** của `boot.img` — dành cho đường GPT+BIOS, nơi
+    /// `wrap_in_gpt_legacy` tự chép 440 byte mã rồi **giữ nguyên** bảng phân vùng
+    /// bảo vệ `0xEE` nó tự dựng (`patch_boot_img` làm việc này). Vì sao không tái
+    /// dùng [`boot_img_440`](Self::boot_img_440): nó cắt mất 72 byte bảng phân
+    /// vùng, và `patch_boot_img` đòi 512 byte để biết `mbr_goc`.
+    pub fn boot_img_512(&self) -> Result<Vec<u8>, MkError> {
+        let p = self.dir.join("i386-pc").join("boot.img");
+        let b = std::fs::read(&p).map_err(|e| MkError::Io(e.to_string()))?;
+        if b.len() != 512 {
+            return Err(MkError::Io(format!(
+                "boot.img phai 512 byte, duoc {}",
+                b.len()
+            )));
+        }
+        Ok(b)
+    }
 }
 
 #[cfg(test)]

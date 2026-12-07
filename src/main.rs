@@ -1286,9 +1286,12 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        // `OD-188`: anh cho target BIOS phai nhung ma boot Legacy (boot.img 440
-        // + core.img vao gap), neu khong firmware BIOS bao "Operating System
-        // not found" (do voi VM win10x86). Duong `--disk` da lam; `--image` thi chua.
+        // `OD-188`: anh cho target BIOS phai nhung ma boot Legacy (boot.img
+        // + core.img), neu khong firmware BIOS bao "Operating System not
+        // found" (do voi VM win10x86). Duong `--disk` da lam; `--image` thi chua.
+        // `OD-191`: GPT can boot.img **512 byte goc** (bo cuc BIOS Boot rieng,
+        // `wrap_in_gpt_legacy` tu ghep bang phan vung bao ve); MBR dung 440
+        // nhu cu (core nam trong MBR gap).
         let mut img_core: Option<Vec<u8>> = None;
         let mut img_boot: Option<Vec<u8>> = None;
         if target.firmware == bootplan::Firmware::Bios {
@@ -1296,9 +1299,23 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
                 sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), img_table)
             }) {
                 Some((c, b)) => {
-                    println!("image-legacy core.img {} B + boot.img 440 B", c.len());
+                    let boot = if img_table == sezoy_creator::table::TableKind::Gpt {
+                        sezoy_creator::mkimage::Toolkit::new(std::path::Path::new(
+                            a.grub_toolkit.as_deref().unwrap_or(""),
+                        ))
+                        .boot_img_512()
+                        .ok()
+                        .unwrap_or(b)
+                    } else {
+                        b
+                    };
+                    println!(
+                        "image-legacy core.img {} B + boot.img {} B",
+                        c.len(),
+                        boot.len()
+                    );
                     img_core = Some(c);
-                    img_boot = Some(b);
+                    img_boot = Some(boot);
                 }
                 None => {
                     eprintln!(

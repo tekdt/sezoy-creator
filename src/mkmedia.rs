@@ -572,19 +572,14 @@ pub fn wrap_in_gpt(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
 
     // --- Bảng entry @LBA2 ---
     let mut table = vec![0u8; (N_ENT as usize) * 128];
-    gpt::build_entry_into(&mut table, 0, ESP_GUID, [0x11; 16], data_start, data_end, "SEZOY");
+    gpt::build_entry_into(
+        &mut table, 0, ESP_GUID, [0x11; 16], data_start, data_end, "SEZOY",
+    );
     let tbl_off = 2 * SECTOR as usize;
     out[tbl_off..tbl_off + table.len()].copy_from_slice(&table);
 
     // --- Header chính @LBA1 ---
-    let mut h = gpt::build_header(
-        1,
-        last_lba,
-        2,
-        N_ENT,
-        data_start,
-        data_end,
-    );
+    let mut h = gpt::build_header(1, last_lba, 2, N_ENT, data_start, data_end);
     gpt::set_crc_header(&mut h, &table);
     out[SECTOR as usize..2 * SECTOR as usize].copy_from_slice(&h);
 
@@ -606,6 +601,138 @@ pub fn wrap_in_gpt(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
     // --- Dữ liệu FAT ---
     let d = data_start as usize * SECTOR as usize;
     out[d..d + fat.len()].copy_from_slice(fat);
+    Ok(out)
+}
+
+/// `OD-191`: bọc ảnh FAT trong **GPT + mã boot Legacy BIOS** — dành cho media
+/// **GPT + BIOS** (ô O4/O6 của ma trận 6 ô).
+///
+/// # Vì sao cần (lỗi thật đo 2026-12-07)
+///
+/// [`wrap_in_gpt`] chỉ có **một** entry (ESP @`start_lba`). Trên GPT, BIOS không
+/// có "MBR gap" để chứa `core.img`: nó cần một **phân vùng BIOS Boot** riêng
+/// (type `0xEF02`). Đường `--image` cũ (`pack_full`) lại ghi `core.img` vào
+/// **byte 512 = LBA 1** — đúng chỗ **GPT header** — nên **xoá sạch** header +
+/// bảng phân vùng vừa dựng. Kết quả đo trên VM `win10x86` boot ảnh O4: GRUB
+/// nạp được (boot.img @LBA0 đúng) nhưng `part_gpt` không tìm thấy bảng ⇒
+/// prefix `(hd0,2)` vô nghĩa ⇒ rơi `grub>` shell.
+///
+/// # Bố cục (khớp `examples/dual-sb-img.rs::layout_gpt` đã ĐO PASS)
+///
+/// ```text
+/// LBA 0        protective MBR (type 0xEE), boot.img trỏ BIOS Boot
+/// LBA 1        GPT header chính
+/// LBA 2..33    bảng entry (128)
+/// LBA 2048     P1 BIOS Boot (0xEF02, 1024 KiB) — chứa core.img, vá blocklist
+/// LBA 3072     P2 ESP (C12A7328-.., fat_sectors) — chứa dữ liệu FAT
+/// LBA cuối     header dự phòng; ngay trước nó là bảng dự phòng
+/// ```
+///
+/// `boot_img` phải là **512 byte gốc** của `boot.img` (KHÔNG cắt 440 — hàm này
+/// tự chép 440 byte mã rồi giữ nguyên bảng phân vùng bảo vệ đã dựng).
+pub fn wrap_in_gpt_legacy(fat: &[u8], core: &[u8], boot_img: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::legacy::{patch_blocklist, patch_boot_img};
+    use crate::table::gpt;
+    if !fat.len().is_multiple_of(SECTOR) {
+        return Err("anh FAT khong la boi so sector 512".into());
+    }
+    if boot_img.len() != 512 {
+        return Err(format!("boot.img phai 512 byte, nhan {}", boot_img.len()));
+    }
+    let core_sectors = (core.len().div_ceil(SECTOR)) as u64;
+    const BIOS_LBA: u64 = DEFAULT_PART_START_LBA as u64; // 2048
+    const BIOS_N: u64 = 2048; // 1024 KiB — đủ cho core.img i386-pc
+    if core_sectors > BIOS_N {
+        return Err(format!(
+            "core.img {core_sectors} sector vuot phan vung BIOS Boot {BIOS_N}"
+        ));
+    }
+    let esp_lba = BIOS_LBA + BIOS_N; // 3072
+    let esp_n = (fat.len() / SECTOR) as u64;
+    let data_end = esp_lba + esp_n - 1;
+    const N_ENT: u32 = 128;
+    const TBL_SECTORS: u64 = (N_ENT as u64 * 128) / SECTOR as u64; // 32
+    let last_lba = data_end + TBL_SECTORS + 1;
+    let total_sectors = last_lba + 1;
+    let mut out = vec![0u8; total_sectors as usize * SECTOR];
+
+    // --- 1. core.img @BIOS Boot, vá blocklist trỏ lba+1 (không phải LBA2) ---
+    {
+        let mut c = core.to_vec();
+        let can = (core_sectors as usize) * SECTOR;
+        c.resize(can, 0);
+        patch_blocklist(&mut c, BIOS_LBA, core_sectors)
+            .map_err(|e| format!("patch blocklist: {e}"))?;
+        let off = BIOS_LBA as usize * SECTOR;
+        out[off..off + c.len()].copy_from_slice(&c);
+    }
+
+    // --- 2. Dữ liệu FAT @ESP ---
+    {
+        let d = esp_lba as usize * SECTOR;
+        out[d..d + fat.len()].copy_from_slice(fat);
+    }
+
+    // --- 3. Bảng entry @LBA2 (P1 BIOS Boot 0xEF02, P2 ESP) ---
+    let mut table = vec![0u8; (N_ENT as usize) * 128];
+    gpt::build_entry_into(
+        &mut table,
+        0,
+        gpt::BIOS_BOOT_TYPE,
+        [0x11; 16],
+        BIOS_LBA,
+        BIOS_LBA + BIOS_N - 1,
+        "SEZOY_GRUB",
+    );
+    gpt::build_entry_into(
+        &mut table,
+        1,
+        gpt::ESP_TYPE,
+        [0x22; 16],
+        esp_lba,
+        data_end,
+        "SEZOY_BOOT",
+    );
+    let tbl_off = 2 * SECTOR;
+    out[tbl_off..tbl_off + table.len()].copy_from_slice(&table);
+
+    // --- 4. Header chính @LBA1 + header/bảng dự phòng ở cuối ---
+    // Dải "usable" 34..(last_lba-33) theo chuẩn GPT.
+    let usable_start = 34u64;
+    let usable_end = last_lba - TBL_SECTORS - 1;
+    let mut h = gpt::build_header(1, last_lba, 2, N_ENT, usable_start, usable_end);
+    gpt::set_crc_header(&mut h, &table);
+    out[SECTOR..2 * SECTOR].copy_from_slice(&h);
+    let bak_tbl_off = (last_lba - TBL_SECTORS + 1) as usize * SECTOR;
+    out[bak_tbl_off..bak_tbl_off + table.len()].copy_from_slice(&table);
+    let mut hb = gpt::build_header(
+        last_lba,
+        1,
+        last_lba - TBL_SECTORS + 1,
+        N_ENT,
+        usable_start,
+        usable_end,
+    );
+    gpt::set_crc_header(&mut hb, &table);
+    out[last_lba as usize * SECTOR..(last_lba + 1) as usize * SECTOR].copy_from_slice(&hb);
+
+    // --- 5. Protective MBR @LBA0 (dựng trước) rồi boot.img trỏ BIOS Boot ---
+    {
+        let m = &mut out[0..SECTOR];
+        let p = &mut m[446..446 + 16];
+        p[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
+        p[4] = 0xEE; // GPT protective
+        p[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+        p[8..12].copy_from_slice(&1u32.to_le_bytes());
+        p[12..16].copy_from_slice(&((total_sectors.min(u32::MAX as u64) - 1) as u32).to_le_bytes());
+        m[510] = 0x55;
+        m[511] = 0xAA;
+    }
+    let mbr_goc = out[440..512].to_vec(); // 72 byte: bảng phân vùng + 55AA
+    let s0 =
+        patch_boot_img(boot_img, BIOS_LBA, &mbr_goc).map_err(|e| format!("patch boot.img: {e}"))?;
+    out[0..SECTOR].copy_from_slice(&s0);
+
     Ok(out)
 }
 
@@ -1043,7 +1170,11 @@ mod od188_tests {
         assert_eq!(start, 2048, "du lieu FAT bat dau @LBA 2048");
         // Backup header o sector cuoi
         let last = img.len() / 512 - 1;
-        assert_eq!(&img[last * 512..last * 512 + 8], b"EFI PART", "backup header");
+        assert_eq!(
+            &img[last * 512..last * 512 + 8],
+            b"EFI PART",
+            "backup header"
+        );
     }
 
     /// Toàn vẹn dữ liệu FAT: byte FAT phải nằm đúng `start_lba`.
