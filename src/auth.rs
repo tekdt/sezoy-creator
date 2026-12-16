@@ -61,6 +61,12 @@ pub trait AuthBackend {
         parent_token: &Secret,
         label: &str,
     ) -> Result<ChildToken, SaasError>;
+    /// `POST /api/v1/child-tokens` — liệt kê child token đã cấp (`CH-1245`).
+    fn list_child_tokens(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+    ) -> Result<saas::ChildTokenList, SaasError>;
 }
 
 /// Backend production: chuyển thẳng sang `saas.rs` (transport + verify).
@@ -105,6 +111,14 @@ impl<T: Transport> AuthBackend for SaasBackend<T> {
         label: &str,
     ) -> Result<ChildToken, SaasError> {
         saas::issue_child_token(&mut self.transport, base_url, parent_token, label)
+    }
+
+    fn list_child_tokens(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+    ) -> Result<saas::ChildTokenList, SaasError> {
+        saas::list_child_tokens(&mut self.transport, base_url, parent_token)
     }
 }
 
@@ -225,6 +239,35 @@ impl<B: AuthBackend> AuthEngine<B> {
             AuthState::HaveChildToken(t) => Some(t),
             _ => None,
         }
+    }
+
+    /// `<id>` công khai của child token hiện tại (`CH-1245`) — so khớp với
+    /// lựa chọn trong danh sách dropdown ở bước 4.
+    pub fn child_token_id(&self) -> Option<&str> {
+        self.child_token_id.as_deref()
+    }
+
+    /// Đặt child token đã tạo từ trước (secret lấy từ kho mã hoá trên máy
+    /// này, `CH-1245`) — kỹ thuật viên CHỌN lại token cũ khi ghi ổ đĩa thay
+    /// vì tạo mới. Sai định dạng `<id>.<secret>` ⇒ lỗi, không đổi trạng thái.
+    pub fn set_child_token(&mut self, token: Secret) -> Result<(), SaasError> {
+        let id = token
+            .public_id()
+            .ok_or(SaasError::Malformed("child_token"))?
+            .to_string();
+        self.child_token_id = Some(id);
+        self.state = AuthState::HaveChildToken(token);
+        Ok(())
+    }
+
+    /// Đăng xuất (`CH-1245`): xoá **mọi** token trong bộ nhớ và về `Idle`.
+    /// Việc xoá phiên 30 ngày đã lưu trên đĩa do tầng HTTP quyết (hỏi người
+    /// dùng trước) — hàm này chỉ chạm bộ nhớ của engine.
+    pub fn sign_out(&mut self) {
+        self.state = AuthState::Idle;
+        self.parent_token_giu = None;
+        self.child_token_id = None;
+        self.quota = None;
     }
 
     /// Hạn mức SaaS cấp kèm `/child-token` — **chỉ hiển thị** (`OD-014`).
@@ -381,9 +424,14 @@ impl<B: AuthBackend> AuthEngine<B> {
     ///
     /// Chưa có `parent_token` ⇒ [`SaasError::WrongState`], **không** gọi mạng.
     pub fn exchange_child_token(&mut self, label: &str) -> Result<Secret, SaasError> {
+        // `CH-1245`: sau khi đã `Configured` (ghi config xong) vẫn đổi được
+        // child token mới từ parent token đã giữ bền — không bắt đăng nhập lại.
         let parent = match &self.state {
             AuthState::HaveParentToken(t) => t.clone(),
-            _ => return Err(SaasError::WrongState("chua co parent_token")),
+            _ => match &self.parent_token_giu {
+                Some(t) => t.clone(),
+                None => return Err(SaasError::WrongState("chua co parent_token")),
+            },
         };
         let child = self.backend.child_token(&self.base_url, &parent, label)?;
         // Chỉ giữ `<id>` công khai + quota; `<secret>` nằm trong state token.
@@ -391,6 +439,20 @@ impl<B: AuthBackend> AuthEngine<B> {
         self.quota = child.quota;
         self.state = AuthState::HaveChildToken(child.token.clone());
         Ok(child.token)
+    }
+
+    /// Liệt kê child token đã cấp cho parent token hiện có (`CH-1245`) —
+    /// đồng thời cập nhật quota đã biết để GUI hiện số thiết bị còn tạo được.
+    pub fn list_child_tokens(&mut self) -> Result<saas::ChildTokenList, SaasError> {
+        let parent = match self.parent_token() {
+            Some(t) => t.clone(),
+            None => return Err(SaasError::WrongState("chua co parent_token")),
+        };
+        let list = self.backend.list_child_tokens(&self.base_url, &parent)?;
+        if let Some(q) = list.quota {
+            self.quota = Some(q);
+        }
+        Ok(list)
     }
 
     /// Ghi `sezoy-client.json` (validate fail-closed như `saas.rs`) và đánh dấu
@@ -529,6 +591,7 @@ mod tests {
         polls: VecDeque<PollOutcome>,
         login: Option<Result<Secret, SaasError>>,
         child: Option<Result<ChildToken, SaasError>>,
+        list: Option<Result<saas::ChildTokenList, SaasError>>,
         calls: Vec<&'static str>,
         seen_login: Option<(String, String)>,
     }
@@ -540,6 +603,7 @@ mod tests {
                 polls: VecDeque::new(),
                 login: None,
                 child: None,
+                list: None,
                 calls: Vec::new(),
                 seen_login: None,
             }
@@ -587,6 +651,17 @@ mod tests {
         ) -> Result<ChildToken, SaasError> {
             self.calls.push("child");
             self.child
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+
+        fn list_child_tokens(
+            &mut self,
+            _base_url: &str,
+            _parent_token: &Secret,
+        ) -> Result<saas::ChildTokenList, SaasError> {
+            self.calls.push("list");
+            self.list
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }
@@ -969,6 +1044,35 @@ mod tests {
             .unwrap();
         e.exchange_child_token("usb-lab").unwrap();
         e
+    }
+
+    /// `CH-1245`: sau `Configured` vẫn đổi được child token mới từ parent
+    /// token đã giữ bền; `set_child_token` dùng lại secret từ kho máy;
+    /// `sign_out` xoá sạch mọi token.
+    #[test]
+    fn exchange_after_configured_set_child_and_sign_out() {
+        let mut e = child_engine();
+        let dir = std::env::temp_dir().join(format!("sezoy-auth-test-{}", std::process::id()));
+        let spec = ClientSpec {
+            resource_id: "res_1".to_string(),
+            ..ClientSpec::default()
+        };
+        let cfg = e.client_config(&spec).unwrap();
+        e.write_config(&dir, &cfg).unwrap();
+        assert!(matches!(e.state(), AuthState::Configured(_)));
+        // Vẫn đổi được child token mới (nút "Đổi child token" ở menu Account).
+        e.exchange_child_token("usb-lab-2").unwrap();
+        assert_eq!(e.child_token_id(), Some("cid"));
+        // Dùng lại secret cũ từ kho máy.
+        e.set_child_token(Secret::new("cid9.s9secret")).unwrap();
+        assert_eq!(e.child_token_id(), Some("cid9"));
+        assert!(e.set_child_token(Secret::new("khong-co-dau-cham")).is_err());
+        // Đăng xuất: sạch token, đổi child tiếp theo phải lỗi wrong_state.
+        e.sign_out();
+        assert!(matches!(e.state(), AuthState::Idle));
+        assert!(e.parent_token().is_none());
+        assert!(e.child_token().is_none());
+        assert!(e.exchange_child_token("usb-lab-3").is_err());
     }
 
     #[test]

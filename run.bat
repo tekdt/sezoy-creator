@@ -73,7 +73,7 @@ cargo run %PROFILE% --example %NAME% -- %*
 set "RC=%ERRORLEVEL%"
 popd & exit /b %RC%
 :do_gui
-if "%SEZOY_BASE_URL%"=="" set "SEZOY_BASE_URL=https://saas.tekdt.org"
+if "%SEZOY_BASE_URL%"=="" set "SEZOY_BASE_URL=https://tekdt.org"
 if "%SEZOY_LABEL%"=="" set "SEZOY_LABEL=local"
 if "%SEZOY_OUT%"=="" set "SEZOY_OUT=%REPO%\.run-out"
 if "%SEZOY_RES%"=="" set "SEZOY_RES=local-resource"

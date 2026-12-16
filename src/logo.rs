@@ -238,7 +238,7 @@ pub const SEZOY_LOGO_PNG_B64: &str = concat!(
 /// [`SEZOY_LOGO_PNG_B64`] khi dung HTML (`httpview::index_html`).
 pub const LOGO_PLACEHOLDER: &str = "__SEZOY_LOGO_B64__";
 
-fn decode_base64(s: &str) -> Vec<u8> {
+pub(crate) fn decode_base64(s: &str) -> Vec<u8> {
     fn val(b: u8) -> u32 {
         match b {
             b'A'..=b'Z' => (b - b'A') as u32,

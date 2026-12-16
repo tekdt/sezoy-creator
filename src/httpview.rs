@@ -250,6 +250,8 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/auth/login"
                 | "/api/auth/parent"
                 | "/api/auth/child"
+                | "/api/auth/child-tokens"
+                | "/api/auth/signout"
                 | "/api/auth/config"
                 | "/api/devices"
                 | "/api/device/select"
@@ -291,6 +293,8 @@ impl<B: AuthBackend> HttpView<B> {
             ("POST", "/api/auth/login") => self.login(&req.body),
             ("POST", "/api/auth/parent") => self.auth_parent(&req.body),
             ("POST", "/api/auth/child") => self.child(&req.body),
+            ("GET", "/api/auth/child-tokens") => self.child_tokens(),
+            ("POST", "/api/auth/signout") => self.signout(&req.body),
             ("POST", "/api/auth/config") => self.write_config(),
             ("GET", "/api/devices") => self.list_devices(),
             ("POST", "/api/device/select") => self.select_device(&req.body),
@@ -454,8 +458,142 @@ impl<B: AuthBackend> HttpView<B> {
     fn child(&mut self, body: &[u8]) -> HttpResponse {
         let label = parse_label(body).unwrap_or_else(|| self.engine.client_label().to_string());
         match self.engine.exchange_child_token(&label) {
-            Ok(_) => HttpResponse::json(200, &self.snapshot()),
+            Ok(_) => {
+                // `CH-1245`: lưu secret trên máy này (mã hoá theo máy) để
+                // kỹ thuật viên chọn lại token cũ ở bước 4 — SaaS chỉ giữ
+                // hash nên không lấy lại secret từ server được.
+                self.store_current_child(&label);
+                HttpResponse::json(200, &self.snapshot())
+            }
             Err(e) => err_json_saas(&e),
+        }
+    }
+
+    /// Lưu child token hiện tại vào kho mã hoá trên máy (`CH-1245`). Lỗi lưu
+    /// không chặn luồng chính — token vẫn dùng được cho lần ghi này.
+    fn store_current_child(&self, label: &str) {
+        let (Some(tok), Some(id)) = (self.engine.child_token(), self.engine.child_token_id())
+        else {
+            return;
+        };
+        let k = crate::session::khoa_may();
+        let _ = crate::childtokens::luu_token(
+            k.as_ref(),
+            crate::childtokens::StoredChild {
+                id: id.to_string(),
+                label: label.to_string(),
+                token: tok.expose().to_string(),
+            },
+        );
+    }
+
+    /// `GET /api/auth/child-tokens` — danh sách child token của parent token
+    /// hiện tại (`CH-1245`, **không có secret**) kèm cờ `has_local_secret`
+    /// (token có được tạo trên máy này và secret còn trong kho mã hoá hay
+    /// không) + quota. GUI gọi **một lần ngay sau đăng nhập** và mỗi khi vào
+    /// bước 4 để đổ dropdown chọn token.
+    fn child_tokens(&mut self) -> HttpResponse {
+        let list = match self.engine.list_child_tokens() {
+            Ok(l) => l,
+            Err(e) => return err_json_saas(&e),
+        };
+        let k = crate::session::khoa_may();
+        let local: Vec<String> = crate::childtokens::danh_sach_id(k.as_ref());
+        let arr: Vec<Value> = list
+            .tokens
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "label": t.label,
+                    "status": t.status,
+                    "bound": t.bound,
+                    "bound_at": t.bound_at,
+                    "created_at": t.created_at,
+                    "last_seen_at": t.last_seen_at,
+                    "has_local_secret": local.iter().any(|x| x == &t.id),
+                })
+            })
+            .collect();
+        let mut v = json!({ "child_tokens": arr });
+        if let Some(q) = list.quota {
+            v["quota"] = json!({ "used": q.used, "limit": q.limit, "remaining": q.remaining });
+        }
+        HttpResponse::json(200, &v)
+    }
+
+    /// `POST /api/auth/signout {"forget_save":bool}` (`CH-1245`): đăng xuất
+    /// **thật** — xoá mọi token trong engine (trước đây nút Đăng xuất chỉ
+    /// gọi `/api/session/save{save:false}` rồi reload, engine vẫn giữ parent
+    /// token nên trạng thái không đổi mà các bước đã chọn bị reset).
+    /// `forget_save=true` ⇒ xoá thêm phiên 30 ngày đã lưu trên đĩa (GUI chỉ
+    /// gửi true sau khi kỹ thuật viên đồng ý ở hộp hỏi); `false` ⇒ giữ
+    /// nguyên file phiên.
+    fn signout(&mut self, body: &[u8]) -> HttpResponse {
+        let forget = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("forget_save").and_then(Value::as_bool))
+            .unwrap_or(false);
+        self.engine.sign_out();
+        self.session_save = false;
+        if forget {
+            if let Err(e) = crate::session::xoa() {
+                return err_json(500, "io", &e.to_string());
+            }
+        }
+        let mut v = self.snapshot();
+        v["session"] = self.session_status();
+        HttpResponse::json(200, &v)
+    }
+
+    /// Đảm bảo job ghi đĩa có child token + `sezoy-client.json` (`CH-1245`):
+    /// * `child_choice` vắng/`"new"` ⇒ **tự tạo child token mới** từ parent
+    ///   token (mặc định của dropdown bước 4), lưu secret vào kho máy.
+    /// * `child_choice=<id>` ⇒ dùng lại token đó: secret chỉ có trong kho mã
+    ///   hoá trên máy này (SaaS chỉ giữ hash); không có ⇒ `409`
+    ///   `child_token_unavailable` thay vì ghi media không dùng được.
+    /// Sau đó **tự ghi** `sezoy-client.json` vào out-dir — kỹ thuật viên
+    /// không cần nút ghi config thủ công nữa.
+    fn ensure_child_for_job(&mut self, v: &Value) -> Result<(), HttpResponse> {
+        let choice = v
+            .get("child_choice")
+            .and_then(Value::as_str)
+            .unwrap_or("new")
+            .trim();
+        if choice.is_empty() || choice == "new" {
+            let label = self.engine.client_label().to_string();
+            self.engine
+                .exchange_child_token(&label)
+                .map_err(|e| err_json_saas(&e))?;
+            self.store_current_child(&label);
+        } else {
+            let already = self.engine.child_token().is_some()
+                && self.engine.child_token_id() == Some(choice);
+            if !already {
+                let k = crate::session::khoa_may();
+                match crate::childtokens::tim(k.as_ref(), choice) {
+                    Some(secret) => self
+                        .engine
+                        .set_child_token(Secret::new(secret))
+                        .map_err(|e| err_json_saas(&e))?,
+                    None => {
+                        return Err(err_json(
+                            409,
+                            "child_token_unavailable",
+                            "This child token was not created on this machine, so its secret is unavailable here. Create a new child token instead.",
+                        ))
+                    }
+                }
+            }
+        }
+        let cfg = self
+            .engine
+            .client_config(&self.spec)
+            .map_err(|e| err_json_saas(&e))?;
+        match self.engine.write_config(&self.out_dir, &cfg) {
+            Ok(_) => Ok(()),
+            Err(WriteError::Invalid(ce)) => Err(err_json(400, ce.code(), "Invalid configuration")),
+            Err(WriteError::Io(_)) => Err(err_json(500, "io", "Failed to write file")),
         }
     }
 
@@ -820,6 +958,11 @@ impl<B: AuthBackend> HttpView<B> {
             Ok(t) => t,
             Err(e) => return err_json(400, "bad_target", &e),
         };
+        // `CH-1245`: media phải mang child token — tự tạo (hoặc dùng lại theo
+        // dropdown bước 4) + tự ghi `sezoy-client.json` trước khi lắp cây.
+        if let Err(r) = self.ensure_child_for_job(v) {
+            return r;
+        }
         // `OD-190`: asset iPXE (ipxe.lkrn/shim/grub) da GHIM HASH trong
         // `assets.rs`; `serve` tu tai vao `--assets-dir` khi thieu. Nguoi dung
         // khong phai chuan bi gi. Loi tai => `lap` bao thieu asset ro rang.
@@ -982,6 +1125,12 @@ impl<B: AuthBackend> HttpView<B> {
                 return err_json(400, "empty_iso", &format!("Empty iso: {}", p.display()));
             }
             list.push((format!("/{name}"), data));
+        }
+        // `CH-1245`: tự tạo/dùng lại child token + ghi `sezoy-client.json`
+        // TRƯỚC khi chụp `auth` cho media — sau mọi cổng an toàn ở trên,
+        // trước `lap` để autoexec.ipxe mang đúng token sẽ ghi đĩa.
+        if let Err(r) = self.ensure_child_for_job(v) {
+            return r;
         }
         // Nội dung ESP do `mediabuild` lắp: grub.cfg HAI NHÁNH lúc chạy
         // ($grub_platform × $shim_lock), autoexec.ipxe ở gốc ESP, shim+grub+module.
@@ -1407,7 +1556,10 @@ mod tests {
     use super::*;
     use crate::assess::{ExistingPartition, TableKind};
     use crate::devicesrc::StaticSource;
-    use crate::saas::{ChildToken, ClientConfig, DeviceAuthorization, PollOutcome, Quota};
+    use crate::saas::{
+        ChildToken, ChildTokenInfo, ChildTokenList, ClientConfig, DeviceAuthorization,
+        PollOutcome, Quota,
+    };
     use std::collections::VecDeque;
 
     struct Fake {
@@ -1415,6 +1567,7 @@ mod tests {
         polls: VecDeque<PollOutcome>,
         login: Option<Result<Secret, SaasError>>,
         child: Option<Result<ChildToken, SaasError>>,
+        list: Option<Result<crate::saas::ChildTokenList, SaasError>>,
         seen_password: Option<String>,
     }
 
@@ -1425,6 +1578,7 @@ mod tests {
                 polls: VecDeque::new(),
                 login: None,
                 child: None,
+                list: None,
                 seen_password: None,
             }
         }
@@ -1450,6 +1604,15 @@ mod tests {
             _l: &str,
         ) -> Result<ChildToken, SaasError> {
             self.child
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+        fn list_child_tokens(
+            &mut self,
+            _b: &str,
+            _p: &Secret,
+        ) -> Result<crate::saas::ChildTokenList, SaasError> {
+            self.list
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }
@@ -1809,7 +1972,10 @@ mod tests {
         // JS: CSRF + full flow.
         let js = app_js();
         assert!(js.contains("X-SEZOY-Request"), "js thieu CSRF header");
-        assert!(js.contains("device/poll"), "js thieu device/poll");
+        // `CH-1245`: nut dang nhap ma thiet bi da bo khoi menu Account —
+        // JS khong con goi device/begin|poll; thay vao do co signout that.
+        assert!(!js.contains("device/poll"), "js con goi device/poll da bo");
+        assert!(js.contains("/api/auth/signout"), "js thieu signout");
         assert!(js.contains("api/auth"), "js thieu api/auth");
         // Route tinh tra dung content-type.
         let css = v.handle(&req_h(
@@ -1886,6 +2052,18 @@ mod tests {
             js.contains("boot_timeout: Number(($('btimeout') || {}).value) || 3"),
             "gia tri o timeout phai di len job/start"
         );
+        // `CH-1245`: timeout nam trong #timeout-row (an voi USB), buoc 4 co
+        // dropdown chon child token va gui `child_choice` len job/start.
+        assert!(h.contains("id=\"timeout-row\""), "thieu vung timeout boot");
+        assert!(
+            js.contains("S.selected.removable"),
+            "timeout phai an khi dia la USB (removable)"
+        );
+        assert!(h.contains("id=\"childsel\""), "thieu dropdown child token buoc 4");
+        assert!(
+            js.contains("child_choice:"),
+            "lua chon child token phai di len job/start"
+        );
     }
 
     #[test]
@@ -1895,10 +2073,10 @@ mod tests {
         assert_eq!(r.status, 200);
         let j = body_json(&r);
         assert_eq!(j["metadata"]["code"], "vi");
-        assert!(j["translations"]["btn_device"]
+        assert!(j["translations"]["btn_child"]
             .as_str()
             .unwrap()
-            .contains("Đăng nhập"));
+            .contains("child token"));
     }
 
     #[test]
@@ -1946,7 +2124,24 @@ mod tests {
     }
 
     fn view_with(src: StaticSource) -> HttpView<Fake> {
-        view(Fake::default()).with_device_source(Box::new(src))
+        // `CH-1245`: job-start tự tạo child token qua `ensure_child_for_job`
+        // — Fake mặc định không có child sẽ làm các ca ghi-đĩa ở đây lỗi auth
+        // thay vì chạm cổng cần kiểm. Seed sẵn một child hợp lệ.
+        view(fake_with_child()).with_device_source(Box::new(src))
+    }
+
+    /// Fake có sẵn child token hợp lệ cho các ca job-start (`CH-1245`).
+    fn fake_with_child() -> Fake {
+        Fake {
+            // `CH-1245`: job/start tự tạo child token nên engine phải có
+            // parent token (đăng nhập trước) — seed cả hai.
+            login: Some(Ok(Secret::new("ptid.ptsecret"))),
+            child: Some(Ok(ChildToken {
+                token: Secret::new("cid.csecret"),
+                quota: None,
+            })),
+            ..Fake::default()
+        }
     }
 
     fn mbr_full() -> Vec<ExistingPartition> {
@@ -2364,7 +2559,12 @@ mod tests {
     /// `no_iso`). Kiểm: status != 400, error != no_iso.
     #[test]
     fn job_start_cay_no_longer_requires_iso() {
-        let mut v = view(Fake::default()).with_assets_dir(std::env::temp_dir());
+        let mut v = view(fake_with_child()).with_assets_dir(std::env::temp_dir());
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
         let r = v.handle(&req(
             "POST",
             "/api/job/start",
@@ -2379,9 +2579,14 @@ mod tests {
     /// ngay rồi GUI poll thấy lỗi. Chứng minh dây start→poll chạy thật.
     #[test]
     fn job_start_cay_bad_iso_ends_in_error_state() {
-        let mut v = view(Fake::default())
+        let mut v = view(fake_with_child())
             .with_assets_dir(std::env::temp_dir())
             .with_media_isos(vec![std::env::temp_dir().join("khong-co-iso-nay.iso")]);
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
         let r = v.handle(&req(
             "POST",
             "/api/job/start",
@@ -2500,6 +2705,12 @@ mod tests {
     fn job_start_ghi_dia_no_longer_requires_iso() {
         let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
         let mut v = view_with(StaticSource(vec![dev])).with_assets_dir(std::env::temp_dir());
+        // `CH-1245`: dang nhap truoc de job/start tu tao duoc child token.
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
         v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
         let r = v.handle(&req(
             "POST",
@@ -2641,6 +2852,13 @@ mod tests {
             "auth_save_hint",
             "auth_save_warn",
             "btn_signout",
+            // `CH-1245`: dropdown child token buoc 4 + hoi xoa phien khi dang xuat.
+            "child_token_label",
+            "child_token_new",
+            "child_bound",
+            "child_local_unavailable",
+            "signout_forget_confirm",
+            "err_child_token_unavailable",
         ] {
             for lang in ["en", "cn", "vi"] {
                 let v = i18n::locale_json(lang).unwrap();
@@ -2676,6 +2894,89 @@ mod tests {
         assert_eq!(body_json(&r)["error"], "not_authenticated");
         let r2 = v.handle(&req("GET", "/api/session", ""));
         assert_eq!(body_json(&r2)["save_enabled"], false);
+    }
+
+    /// `CH-1245`: `GET /api/auth/child-tokens` trả danh sách (kèm bind +
+    /// cờ secret cục bộ) và cập nhật quota cho `/api/status`.
+    #[test]
+    fn child_tokens_route_lists_with_bound_and_quota() {
+        let f = Fake {
+            login: Some(Ok(Secret::new("ptid.ptsecret"))),
+            list: Some(Ok(ChildTokenList {
+                tokens: vec![
+                    ChildTokenInfo {
+                        id: "cid1".into(),
+                        label: "USB khach A".into(),
+                        status: "active".into(),
+                        bound: true,
+                        bound_at: "2026-12-01T00:00:00Z".into(),
+                        created_at: "2026-11-01T00:00:00Z".into(),
+                        last_seen_at: String::new(),
+                    },
+                    ChildTokenInfo {
+                        id: "cid2".into(),
+                        label: String::new(),
+                        status: "active".into(),
+                        bound: false,
+                        bound_at: String::new(),
+                        created_at: "2026-12-01T00:00:00Z".into(),
+                        last_seen_at: String::new(),
+                    },
+                ],
+                quota: Some(Quota {
+                    used: 2,
+                    limit: 20,
+                    remaining: 18,
+                }),
+            })),
+            ..Fake::default()
+        };
+        let mut v = view(f);
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
+        let r = v.handle(&req("GET", "/api/auth/child-tokens", ""));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let j = body_json(&r);
+        assert_eq!(j["child_tokens"][0]["id"], "cid1");
+        assert_eq!(j["child_tokens"][0]["bound"], true);
+        assert_eq!(j["child_tokens"][1]["bound"], false);
+        assert!(j["child_tokens"][0].get("has_local_secret").is_some());
+        assert_eq!(j["quota"]["remaining"], 18);
+        // Khong lo secret nao trong response.
+        assert!(!String::from_utf8_lossy(&r.body).contains("ptsecret"));
+        // Quota da cap nhat vao snapshot de menu Account hien so con lai.
+        let st = body_json(&v.handle(&req("GET", "/api/status", "")));
+        assert_eq!(st["quota"]["remaining"], 18);
+    }
+
+    /// `CH-1245`: đăng xuất xoá token trong engine — sau đó đổi child token
+    /// phải bị từ chối `wrong_state` (trước đây engine vẫn giữ parent token
+    /// nên "đăng xuất" không có tác dụng).
+    #[test]
+    fn signout_clears_engine_state() {
+        let f = Fake {
+            login: Some(Ok(Secret::new("ptid.ptsecret"))),
+            ..Fake::default()
+        };
+        let mut v = view(f);
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
+        let r = v.handle(&req(
+            "POST",
+            "/api/auth/signout",
+            r#"{"forget_save":false}"#,
+        ));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(body_json(&r)["state"], "idle");
+        let r = v.handle(&req("POST", "/api/auth/child", "{}"));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "wrong_state");
     }
 
     /// `OD-190`: save=false ⇒ xoá file phiên, luôn 200 (không lỗi nếu thiếu file).

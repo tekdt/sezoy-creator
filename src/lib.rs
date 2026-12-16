@@ -24,6 +24,7 @@ pub mod assets;
 pub mod assetsdir;
 pub mod auth;
 pub mod bootplan;
+pub mod childtokens;
 pub mod datafs;
 pub mod device;
 pub mod devicebuf;

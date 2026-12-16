@@ -88,7 +88,48 @@ async function refreshStatus() {
   if (v.quota) { $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?'); $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0; }
   if (v.verification_uri && $('link')) { $('link').textContent = v.verification_uri; }
   renderAuth();
+  // `CH-1245`: ngay khi đã đăng nhập, tải MỘT lần danh sách child token
+  // (kèm trạng thái bind + quota) để đổ dropdown bước 4 và hiện số thiết
+  // bị còn tạo được trong menu Account — không chờ tới lúc ghi đĩa.
+  if (signedIn) void loadChildTokens();
   return v;
+}
+
+/* ---------- CH-1245: danh sach child token ---------- */
+let childTokensLoaded = [];
+function fillChildOptions(list, prev) {
+  const sel = $('childsel'); if (!sel) return;
+  sel.innerHTML = '';
+  const mk = (val, text, disabled) => {
+    const o = document.createElement('option');
+    o.value = val; o.textContent = text; o.disabled = !!disabled;
+    sel.appendChild(o);
+  };
+  // Mac dinh: tao child token MOI cho lan ghi nay.
+  mk('new', t('child_token_new'), false);
+  list.forEach(tok => {
+    if (tok.status === 'revoked') return;
+    let text = tok.id + (tok.label ? ' · ' + tok.label : '') + (tok.bound ? ' (' + t('child_bound') + ')' : '');
+    // Secret chi co o may da tao ra token (SaaS chi giu hash) — token tao
+    // o may khac khong dung lai duoc tai day nen disable kem chu thich.
+    const usable = tok.has_local_secret === true;
+    if (!usable) text += ' (' + t('child_local_unavailable') + ')';
+    mk(tok.id, text, !usable);
+  });
+  const keep = [...sel.options].some(o => o.value === prev && !o.disabled);
+  sel.value = keep ? prev : 'new';
+}
+async function loadChildTokens() {
+  const sel = $('childsel'); if (!sel) return;
+  const prev = sel.value || 'new';
+  const [s, v] = await j('GET', '/api/auth/child-tokens');
+  if (s >= 400) { fillChildOptions(childTokensLoaded, prev); return; }
+  childTokensLoaded = v.child_tokens || [];
+  if (v.quota) {
+    $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?');
+    $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0;
+  }
+  fillChildOptions(childTokensLoaded, prev);
 }
 
 /* ---------- i18n ---------- */
@@ -199,6 +240,10 @@ function renderSteps() {
   const done = [1, 2, 3].filter(stepDone).length;
   $('pbar').value = Math.max(1, S.step);
   $('pnote').textContent = t('step_of').replace('{n}', S.step).replace('{total}', 4);
+  // `CH-1245`: timeout menu boot chi ap cho O CUNG (boot entry firmware);
+  // USB tu boot, khong co gi de cho ⇒ an ca truong lan chu thich.
+  const tr = $('timeout-row');
+  if (tr) tr.hidden = !!(S.selected && S.selected.removable);
   $('back').disabled = S.step <= 1;
   const nextBtn = $('next');
   const canNext = S.step < 4 && stepDone(S.step);
@@ -243,6 +288,9 @@ function goStep(n) {
   // `CH-1241`: vao buoc 2 thi tu kiem asset (ke ca tai asset ghim con thieu);
   // Next chi sang khi kiem xong va dat — khong con nut Check Asset rieng.
   if (n === 2) void checkAssets();
+  // `CH-1245`: vao buoc 4 thi tai lai danh sach child token (token vua tao
+  // o lan ghi truoc phai xuat hien de chon tiep).
+  if (n === 4) void loadChildTokens();
 }
 
 /* ---------- buoc 1: dia ---------- */
@@ -473,9 +521,11 @@ function wireStep4() {
     allow_system_disk_sidecar: isSys,
     table: S.table, datafs: S.datafs, label: S.label,
     boot_timeout: Number(($('btimeout') || {}).value) || 3,
+    // `CH-1245`: "new" (mac dinh) hoac id token cu do ky thuat vien chon.
+    child_choice: (($('childsel') || {}).value) || 'new',
   });
     if (s >= 400) { jtext().textContent = errLine(s, v); return; }
-    lastJob = v.job || null; renderJob(); startJobPoll();
+    lastJob = v.job || null; renderJob(); startJobPoll(); void loadChildTokens();
   });
   $('jcancel') && ($('jcancel').onclick = async () => { const [s, v] = await j('POST', '/api/job/cancel'); if (s < 400) { lastJob = v.job || null; renderJob(); } });
 }
@@ -497,19 +547,27 @@ function wireAccount() {
     document.addEventListener('click', close);
     document.addEventListener('keydown', ev => { if (ev.key === 'Escape') close(); });
   }
-  let pollTimer = null;
   const refresh = refreshStatus;
   S.refresh = refresh;
-  $('dev') && ($('dev').onclick = async () => {
-    const [s, v] = await j('POST', '/api/auth/device/begin'); show(s, v);
-    if (s < 400 && v.state === 'awaiting_approval') {
-      if (pollTimer) clearInterval(pollTimer);
-      pollTimer = setInterval(async () => { const [s2, v2] = await j('GET', '/api/auth/device/poll'); show(s2, v2); refresh(); if (s2 < 400 && v2.state && v2.state !== 'awaiting_approval') { clearInterval(pollTimer); pollTimer = null; } }, 2000);
-    }
-  });
+  // `CH-1245`: bo nut "Dang nhap bang ma thiet bi" va "Ghi sezoy-client.json"
+  // khoi menu Account — ky thuat vien da dang nhap bang parent token/mat
+  // khau, con file config tu dong ghi kem khi bat dau ghi dia (job/start).
   $('child') && ($('child').onclick = async () => { const [s, v] = await j('POST', '/api/auth/child', {}); show(s, v); refresh(); });
-  $('cfg') && ($('cfg').onclick = async () => { const [s, v] = await j('POST', '/api/auth/config'); show(s, v); refresh(); });
-  $('signout') && ($('signout').onclick = async () => { await j('POST', '/api/session/save', { save: false }); try { location.reload(); } catch (e) {} });
+  // `CH-1245`: Dang xuat THAT. Neu may dang luu phien 30 ngay con han thi
+  // hoi ky thuat vien co xoa luon phien da luu khong; dong y ⇒ xoa file
+  // phien (lan mo sau bat dang nhap lai), khong dong y ⇒ chi dang xuat khoi
+  // phien hien tai, giu nguyen phien da luu. Khong co phien luu ⇒ dang
+  // xuat thang, khong hoi, khong cham vao file phien.
+  $('signout') && ($('signout').onclick = async () => {
+    let forget = false;
+    const [ss, sv] = await j('GET', '/api/session');
+    if (sv && sv.saved && sv.con_han) {
+      forget = window.confirm(t('signout_forget_confirm'));
+    }
+    const [s, v] = await j('POST', '/api/auth/signout', { forget_save: forget });
+    if (s >= 400) { show(s, v); return; }
+    try { location.reload(); } catch (e) { }
+  });
   refresh();
 }
 

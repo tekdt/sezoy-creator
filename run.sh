@@ -50,7 +50,7 @@ case "$CMD" in
     # `SEZOY_ASSETS` mac dinh la <repo>/assets: thieu no thi buoc 2 cua wizard
     # khong bao gio "ready" (khong co asset de kiem) => nguoi dung bi ket o buoc 2.
     # Lan dau: `bash run.sh fetch-assets --assets-dir assets --target x86_64-uefi-sb`.
-    BASE="${SEZOY_BASE_URL:-https://saas.tekdt.org}"
+    BASE="${SEZOY_BASE_URL:-https://tekdt.org}"
     LABEL="${SEZOY_LABEL:-local}"
     OUT="${SEZOY_OUT:-$PWD/.run-out}"
     RES="${SEZOY_RES:-local-resource}"

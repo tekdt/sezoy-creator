@@ -24,9 +24,7 @@
       <div id="acct-panel" class="acct-panel" role="menu" hidden>
         <div class="quota"><p id="qtext" class="muted"></p><progress id="qbar" class="bar" max="1" value="0"></progress></div>
         <div class="actions wrap">
-          <button id="dev" class="btn" data-i18n="btn_device">Sign in with device code</button>
           <button id="child" class="btn" data-i18n="btn_child">Exchange child token</button>
-          <button id="cfg" class="btn" data-i18n="btn_config">Write sezoy-client.json</button>
           <button id="signout" class="btn btn-quiet" data-i18n="btn_signout">Sign out</button>
         </div>
         <p id="link" class="msg"></p>
@@ -150,15 +148,25 @@
         <p id="csum" class="summary"></p>
         <label class="check"><input type="checkbox" id="cf1"> <span id="cf1-label"></span></label>
         <label class="check"><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
-        <label class="field"><span data-i18n="boot_timeout">Boot menu timeout (seconds)</span>
-          <input id="btimeout" type="number" min="1" max="300" value="3"></label>
-        <p class="hint muted small" data-i18n="boot_timeout_hint"></p>
+        <!-- `CH-1245`: timeout menu boot chỉ có nghĩa khi ghi vào Ổ CỨNG
+             (boot entry firmware trên đĩa nội bộ). USB tự boot, không có
+             menu firmware để chờ ⇒ ẩn cả trường lẫn chú thích với USB. -->
+        <div id="timeout-row">
+          <label class="field"><span data-i18n="boot_timeout">Boot menu timeout (seconds)</span>
+            <input id="btimeout" type="number" min="1" max="300" value="3"></label>
+          <p class="hint muted small" data-i18n="boot_timeout_hint"></p>
+        </div>
         <p id="cfmsg" class="msg"></p>
       </div>
     </div>
 
     <!-- Buoc 4: tao + tien do -->
     <div class="pane" id="s4" role="group" hidden>
+      <!-- `CH-1245`: chọn child token ngay nơi bắt đầu ghi đĩa. Mặc định
+           tạo token MỚI; chọn token cũ thì dùng lại secret đã lưu mã hoá
+           trên máy này. Token đã bind với máy khác hiện "(bound)". -->
+      <label class="field"><span data-i18n="child_token_label">Child token for this boot device</span>
+        <select id="childsel"></select></label>
       <div class="actions actions--center">
         <button id="jstart" class="btn btn-primary" data-i18n="btn_job_start">Create boot media</button>
         <button id="jcancel" class="btn btn-quiet" data-i18n="btn_job_cancel" disabled>Cancel</button>

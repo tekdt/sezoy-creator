@@ -164,6 +164,32 @@ impl ChildToken {
     }
 }
 
+/// Thông tin một child token đã cấp (KHÔNG có secret — SaaS chỉ giữ hash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildTokenInfo {
+    /// Định danh công khai của token.
+    pub id: String,
+    /// Nhãn lúc tạo (có thể rỗng).
+    pub label: String,
+    /// `active` / `revoked` / trạng thái khác từ SaaS.
+    pub status: String,
+    /// Đã bind với một máy (đã có lần boot đầu ghi bo mạch) hay chưa.
+    pub bound: bool,
+    /// Mốc bind (ISO-8601) nếu đã bind, rỗng nếu chưa.
+    pub bound_at: String,
+    /// Mốc tạo token.
+    pub created_at: String,
+    /// Mốc dùng gần nhất, rỗng nếu chưa dùng.
+    pub last_seen_at: String,
+}
+
+/// Kết quả `/child-tokens`: danh sách token của client + quota hiện tại.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildTokenList {
+    pub tokens: Vec<ChildTokenInfo>,
+    pub quota: Option<Quota>,
+}
+
 // ───────────────────────────── Transport ─────────────────────────────
 
 /// Một response HTTP thô.
@@ -577,6 +603,47 @@ fn parse_child_token_payload(status: u16, p: &Value) -> Result<ChildToken, SaasE
     })
 }
 
+/// Parse response của `child-tokens` — danh sách token + quota (**không
+/// verify**, unit test). Thiếu cột nào thì mặc định rỗng/false, trừ mảng
+/// `child_tokens` bắt buộc ở 200 (thiếu ⇒ sai hình dạng).
+pub fn parse_child_token_list(status: u16, raw: &str) -> Result<ChildTokenList, SaasError> {
+    parse_child_token_list_payload(status, &payload_of(raw)?)
+}
+
+fn parse_child_token_list_payload(status: u16, p: &Value) -> Result<ChildTokenList, SaasError> {
+    let is_error = get_str(p, "status") == Some("error");
+    if status == 200 && !is_error {
+        let arr = p
+            .get("child_tokens")
+            .and_then(Value::as_array)
+            .ok_or(SaasError::Malformed("child_tokens"))?;
+        let tokens = arr
+            .iter()
+            .filter_map(|t| {
+                let id = get_str(t, "child_token_id")?.trim().to_string();
+                if id.is_empty() {
+                    return None;
+                }
+                Some(ChildTokenInfo {
+                    id,
+                    label: get_str(t, "label").unwrap_or("").to_string(),
+                    status: get_str(t, "status").unwrap_or("active").to_string(),
+                    bound: t.get("bound").and_then(Value::as_bool).unwrap_or(false),
+                    bound_at: get_str(t, "bound_at").unwrap_or("").to_string(),
+                    created_at: get_str(t, "created_at").unwrap_or("").to_string(),
+                    last_seen_at: get_str(t, "last_seen_at").unwrap_or("").to_string(),
+                })
+            })
+            .collect();
+        let quota = p.get("quota").and_then(quota_from_value);
+        return Ok(ChildTokenList { tokens, quota });
+    }
+    Err(SaasError::Http {
+        status,
+        code: error_code(p),
+    })
+}
+
 /// Bóc `quota` (`{used,limit,remaining}`) từ payload `/child-token`.
 ///
 /// `remaining` có thể thiếu (bản SaaS cũ) ⇒ tính `limit - used`. Thiếu
@@ -679,6 +746,21 @@ pub fn issue_child_token<T: Transport>(
     let r = transport.post_json(&endpoint(base_url, "/api/v1/child-token"), &body)?;
     let p = payload_of_verified(&r.body)?;
     parse_child_token_payload(r.status, &p)
+}
+
+/// `POST /api/v1/child-tokens` — liệt kê child token của chính chủ
+/// `parent_token` (kèm trạng thái bind + quota, **không có secret**).
+/// Response **vẫn verify envelope** trước parse (`OD-008`).
+pub fn list_child_tokens<T: Transport>(
+    transport: &mut T,
+    base_url: &str,
+    parent_token: &Secret,
+) -> Result<ChildTokenList, SaasError> {
+    ensure_secure_base(base_url)?;
+    let body = serde_json::json!({ "parent_token": parent_token.expose() }).to_string();
+    let r = transport.post_json(&endpoint(base_url, "/api/v1/child-tokens"), &body)?;
+    let p = payload_of_verified(&r.body)?;
+    parse_child_token_list_payload(r.status, &p)
 }
 
 /// `POST /api/v1/parent-token` — đăng nhập `client_account`/`client_password`
@@ -1219,6 +1301,35 @@ mod tests {
         let raw = r#"{"payload":{"child_token":"CID.CSECRET","quota":{"used":2,"limit":20,"remaining":18},"kid":"saas-dev-r1"},"signature":"x"}"#;
         let ct = parse_child_token(200, raw).expect("khop hop dong PHP that");
         assert_eq!(ct.token.expose(), "CID.CSECRET");
+    }
+
+    /// `CH-1245`: danh sách child token kèm bind + quota (parse, không verify).
+    #[test]
+    fn parse_child_token_list_reads_bound_and_quota() {
+        let raw = r#"{"payload":{"child_tokens":[{"child_token_id":"cid1","label":"USB khach A","status":"active","bound":true,"bound_at":"2026-12-01T00:00:00Z","created_at":"2026-11-01T00:00:00Z","last_seen_at":"2026-12-10T00:00:00Z"},{"child_token_id":"cid2","label":"","status":"active","bound":false,"created_at":"2026-12-01T00:00:00Z"}],"quota":{"used":2,"limit":20,"remaining":18},"kid":"saas-dev-r1"},"signature":"x"}"#;
+        let list = parse_child_token_list(200, raw).expect("hinh dang dung");
+        assert_eq!(list.tokens.len(), 2);
+        assert_eq!(list.tokens[0].id, "cid1");
+        assert!(list.tokens[0].bound);
+        assert_eq!(list.tokens[0].bound_at, "2026-12-01T00:00:00Z");
+        assert!(!list.tokens[1].bound);
+        assert_eq!(list.tokens[1].bound_at, "");
+        assert_eq!(
+            list.quota,
+            Some(Quota {
+                used: 2,
+                limit: 20,
+                remaining: 18
+            })
+        );
+        let raw401 = r#"{"payload":{"status":"error","code":"invalid_token","kid":"saas-dev-r1"},"signature":"x"}"#;
+        assert_eq!(
+            parse_child_token_list(401, raw401),
+            Err(SaasError::Http {
+                status: 401,
+                code: "invalid_token".to_string()
+            })
+        );
     }
 
     /// `OD-177`: device-poll (đã duyệt) cũng trả `parent_token` trần.
