@@ -106,14 +106,16 @@ echo [run]   assets=%SEZOY_ASSETS%
 dir /b "%SEZOY_ASSETS%" >nul 2>&1
 if errorlevel 1 echo [run]   WARNING: %SEZOY_ASSETS% is empty - wizard step 2 will report missing assets.
 set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%"
-REM CH-1249: build truoc roi mo GUI trong cua so rieng (`start`). Nhan Ctrl+C
-REM ngay trong cua so SEZOY Creator (hoac dong cua so do) de dung — batch da
-REM thoat nen khong con loi cargo 0xc000013a, khong con hoi Terminate batch job.
+REM CH-1249 + CH-1251: build truoc roi chay GUI trong CHINH cua so console nay
+REM (`start /b`), khong mo cua so cmd rieng. `start /b` tra ve ngay nen batch ket
+REM thuc truoc khi server nhan Ctrl+C => khong con loi cargo 0xc000013a va khong
+REM con hoi "Terminate batch job (Y/N)?". Console van mo vi con tien trinh server
+REM gan vao; Ctrl+C o cua so goc gui thang toi server de tat.
 echo [run] cargo build %PROFILE%
 cargo build %PROFILE% --bin sezoy-creator
 if errorlevel 1 ( echo [run:error] build failed & popd & exit /b 1 )
 set "EXE=%REPO%\target\debug\sezoy-creator.exe"
 if defined PROFILE set "EXE=%REPO%\target\release\sezoy-creator.exe"
-echo [run] GUI window opening - press Ctrl+C (or close) in the SEZOY Creator window to stop it.
-start "SEZOY Creator" "%EXE%" %A%
+echo [run] GUI stays in THIS console - press Ctrl+C here to stop it.
+start /b "" "%EXE%" %A%
 popd & exit /b 0
