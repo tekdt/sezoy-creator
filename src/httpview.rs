@@ -601,7 +601,7 @@ impl<B: AuthBackend> HttpView<B> {
                         return Err(err_json(
                             409,
                             "child_token_unavailable",
-                            "This child token has no recoverable secret (issued before CH-1249), so it cannot be reused here. Create a new child token instead.",
+                            "This child token cannot be reused on this machine because the server has no stored copy of its secret. Choose another child token or create a new one.",
                         ))
                     }
                 }
@@ -794,7 +794,7 @@ impl<B: AuthBackend> HttpView<B> {
     /// không `Good` (kể cả `not_pinned` — CLI mới là nơi được phép opt-in).
     fn media_assets(&self, path: &str) -> HttpResponse {
         let Some(dir) = &self.assets_dir else {
-            return err_json(400, "assets_dir_not_set", "The server was not started with --assets-dir");
+            return err_json(400, "assets_dir_not_set", "Media files are missing on this machine. Reinstall or update the application.");
         };
         let Some(id) = query_param(path, "target") else {
             return err_json(400, "missing_target", "Missing ?target=");
@@ -1009,7 +1009,7 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(
                 400,
                 "assets_dir_not_set",
-                "The server was not started with --assets-dir (no directory is guessed)",
+                "Media files are missing on this machine. Reinstall or update the application.",
             );
         };
         let Some(id_t) = v
@@ -1160,7 +1160,7 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(
                 400,
                 "assets_dir_not_set",
-                "The server was not started with --assets-dir (no directory is guessed)",
+                "Media files are missing on this machine. Reinstall or update the application.",
             );
         };
         // `OD-190`: asset iPXE (ipxe.lkrn/shim/grub) da GHIM HASH trong
@@ -2604,7 +2604,7 @@ mod tests {
         let js = app_js();
         assert!(h.contains("id=\"march\""), "thieu chon kien truc media");
         assert!(!h.contains("id=\"mtarget\""), "khong duoc bat chon target");
-        assert!(!h.contains("id=\"mcheck\""), "nut Check Asset da bo (CH-1241)");
+        assert!(!h.contains("id=\"mcheck\""), "nut Check Asset da bo khoi HTML");
         assert!(
             h.contains("data-i18n=\"step_media\""),
             "thieu ten buoc media"

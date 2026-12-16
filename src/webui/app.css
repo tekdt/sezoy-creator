@@ -161,7 +161,7 @@ img.brand-mark { background: none; object-fit: contain; }
 #pbar::-webkit-progress-value { background: var(--done); }
 #pbar::-moz-progress-bar { background: var(--done); }
 .log { margin: 10px 0 0; padding: 12px; min-height: 80px; max-height: 30vh; overflow: auto; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
-/* Menu Account tren topbar (CH-1241): nut bam mo panel, khong chiem buoc 4. */
+/* Menu Account tren topbar: nut bam mo panel, khong chiem buoc 4. */
 .acct-menu { position: relative; }
 .acct-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); cursor: pointer; font: inherit; }
 .acct-btn:hover { background: var(--surface-2); }
@@ -187,7 +187,7 @@ img.brand-mark { background: none; object-fit: contain; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 
-/* ==== OD-190: man hinh dang nhap (chan dau) ==== */
+/* ==== man hinh dang nhap (chan dau) ==== */
 .auth-wrap { flex: 1 1 auto; min-height: 0; display: grid; place-items: start center; padding: 32px 16px; overflow: auto; }
 .auth-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 22px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px; }
 .auth-title { margin: 0; font-size: 18px; font-weight: 650; }

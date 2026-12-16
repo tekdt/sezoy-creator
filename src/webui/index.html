@@ -39,7 +39,7 @@
     <h2 id="auth-title" class="auth-title" data-i18n="auth_title">Sign in to SEZOY</h2>
     <p class="muted small" data-i18n="auth_intro">Sign in to create boot partitions/drives. Credentials are only used to issue a boot token.</p>
 
-    <!-- 2 tab: parent token (uu tien, mac dinh) | tai khoan (CH-1236) -->
+    <!-- 2 tab: parent token (uu tien, mac dinh) | tai khoan -->
     <div class="tabs" role="tablist" aria-label="Sign-in method">
       <button id="tab-tok" class="tab is-active" role="tab" aria-selected="true" aria-controls="pane-tok" data-i18n="auth_tab_token">Parent token</button>
       <button id="tab-acc" class="tab" role="tab" aria-selected="false" aria-controls="pane-acc" data-i18n="auth_tab_account">Account</button>
@@ -146,7 +146,7 @@
         <p id="csum" class="summary"></p>
         <label class="check"><input type="checkbox" id="cf1"> <span id="cf1-label"></span></label>
         <label class="check"><input type="checkbox" id="cf2"> <span id="cf2-label"></span></label>
-        <!-- `CH-1245`: timeout menu boot chỉ có nghĩa khi ghi vào Ổ CỨNG
+        <!-- timeout menu boot chỉ có nghĩa khi ghi vào Ổ CỨNG
              (boot entry firmware trên đĩa nội bộ). USB tự boot, không có
              menu firmware để chờ ⇒ ẩn cả trường lẫn chú thích với USB. -->
         <div id="timeout-row">
@@ -160,7 +160,7 @@
 
     <!-- Buoc 4: tao + tien do -->
     <div class="pane" id="s4" role="group" hidden>
-      <!-- `CH-1245`: chọn child token ngay nơi bắt đầu ghi đĩa. Mặc định
+      <!-- chọn child token ngay nơi bắt đầu ghi đĩa. Mặc định
            tạo token MỚI; chọn token cũ thì dùng lại secret đã lưu mã hoá
            trên máy này. Token đã bind với máy khác hiện "(bound)". -->
       <label class="field"><span data-i18n="child_token_label">Child token for this boot device</span>

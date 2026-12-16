@@ -109,7 +109,7 @@ fn boot_entry_legacy_bios(
     }
     if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
         return Err(ExecError::Unsupported(
-            "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (OD-174)".to_string(),
+            "writing a Windows boot entry requires SEZOY_ALLOW_BOOT_ENTRY=1".to_string(),
         ));
     }
     // (0) File boot sector PHAI co that. Entry tro file khong ton tai = menu
@@ -344,7 +344,7 @@ fn exec_action(
                 // chua lam (va khong duoc phep mo handle tho dia he thong tu
                 // day) ⇒ tu choi tuong minh, khong im lang lam nhanh UEFI.
                 return Err(ExecError::Unsupported(
-                    "boot entry Legacy BIOS chua ho tro tren Linux (OD-176)".to_string(),
+                    "a legacy BIOS boot entry is not supported on Linux yet".to_string(),
                 ));
             }
             let _ = (bootsector_path, firmware);
@@ -411,7 +411,7 @@ fn exec_action(
                 }
                 if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
                     return Err(ExecError::Unsupported(
-                        "boot entry Windows CAN co SEZOY_ALLOW_BOOT_ENTRY=1 (OD-174)".to_string(),
+                        "writing a Windows boot entry requires SEZOY_ALLOW_BOOT_ENTRY=1".to_string(),
                     ));
                 }
                 // (1) Entry **firmware**: `copy {bootmgr}`.

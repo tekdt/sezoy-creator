@@ -142,15 +142,15 @@ impl core::fmt::Display for PlanError {
         match self {
             PlanError::I386UefiSecureBootUnsupported => write!(
                 f,
-                "i386 + UEFI + Secure Boot BAT: KHONG ho tro (D1). iPXE chi ky \
-                 x86_64/aarch64 nen khong co shim iPXE cho i386 (OD-105). \
-                 Duong quay lai: enroll iPXE CA vao MOK, hoac dung GRUB2 lam \
-                 stage-2 truc tiep neu shim ho tro — can do them."
+                "i386 with UEFI and Secure Boot enabled is not supported: iPXE is \
+                 signed for x86_64/aarch64 only, so there is no iPXE shim for i386. \
+                 Workaround: enroll the iPXE CA in MOK, or boot GRUB2 as the second \
+                 stage when the shim allows it."
             ),
             PlanError::SecureBootOnBios => write!(
                 f,
-                "BIOS khong co Secure Boot: dung SecureBoot::NotApplicable, \
-                 khong phai On/Off."
+                "BIOS does not support Secure Boot: for a BIOS target leave Secure \
+                 Boot as not applicable."
             ),
             PlanError::Arm64HasNoBios => write!(
                 f,
@@ -275,16 +275,16 @@ pub fn plan(t: &Target) -> Result<BootPlan, PlanError> {
 pub fn open_debts(p: &BootPlan, t: &Target) -> Vec<&'static str> {
     let mut v = Vec::new();
     if t.arch == TargetArch::Aarch64 {
-        v.push("arm64: chua co VM/may de do that (OD-107 N4)");
+        v.push("arm64: not measured yet on a real VM or machine");
     }
     if p.grub == GrubFlavor::I386Efi {
-        v.push("i386-efi: chua do GRUB2 i386-efi tren may i386 UEFI SB TAT (OD-107 N3)");
+        v.push("i386-efi: GRUB2 i386-efi not measured yet on an i386 machine with Secure Boot off");
     }
     if p.grub == GrubFlavor::I386Pc {
-        v.push("BIOS: duong ipxe.lkrn da do o OD-104, nhung chua do day du tren media that");
+        v.push("BIOS: the ipxe.lkrn path is measured, the full media is not");
     }
     if p.shim_for_ipxe == ShimNeed::Required {
-        v.push("SB BAT: chuoi da do trong QEMU/OVMF (OD-111); chua do lai trong VMware");
+        v.push("Secure Boot on: the chain is measured under QEMU/OVMF, not re-measured under VMware");
     }
     v
 }
@@ -324,12 +324,13 @@ mod tests {
     fn d1_i386_uefi_secureboot_is_rejected() {
         let e = plan(&t(TargetArch::I386, Firmware::Uefi, SecureBoot::On)).unwrap_err();
         assert_eq!(e, PlanError::I386UefiSecureBootUnsupported);
-        // Thong bao phai neu duong quay lai (L3).
+        // Thong bao phai neu duong quay lai (L3) va KHONG lo ma ke hoach /
+        // ten kieu Rust ra cho nguoi dung cuoi.
         let msg = format!("{e}");
-        assert!(msg.contains("OD-105"), "phai neu nguon: {msg}");
+        assert!(msg.contains("Workaround"), "phai co duong lui: {msg}");
         assert!(
-            msg.contains("quay lai") || msg.contains("Duong"),
-            "phai co duong lui"
+            !msg.contains("SecureBoot::"),
+            "khong duoc lo ten kieu Rust: {msg}"
         );
     }
 
@@ -451,17 +452,18 @@ mod tests {
 
     #[test]
     fn open_debts_names_the_unverified_parts() {
-        // L2: ung vien phai duoc ghi ro la ung vien.
+        // L2: ung vien phai duoc ghi ro la ung vien — bang cau nguoi dung
+        // doc duoc, khong bang ma ke hoach.
         let tg = t(TargetArch::Aarch64, Firmware::Uefi, SecureBoot::On);
         let p = plan(&tg).unwrap();
         let d = open_debts(&p, &tg);
         assert!(
-            d.iter().any(|s| s.contains("N4")),
-            "arm64 phai neu N4: {d:?}"
+            d.iter().any(|s| s.contains("not measured yet on a real")),
+            "arm64 phai neu chua do that: {d:?}"
         );
         assert!(
             d.iter().any(|s| s.contains("VMware")),
-            "SB ON phai neu chua do VMware"
+            "Secure Boot on phai neu chua do VMware"
         );
         // Duong BIOS khong con no arm64.
         let tb = t(
@@ -470,6 +472,8 @@ mod tests {
             SecureBoot::NotApplicable,
         );
         let pb = plan(&tb).unwrap();
-        assert!(!open_debts(&pb, &tb).iter().any(|s| s.contains("N4")));
+        assert!(!open_debts(&pb, &tb)
+            .iter()
+            .any(|s| s.contains("not measured yet on a real")));
     }
 }

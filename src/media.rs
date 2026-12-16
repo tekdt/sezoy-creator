@@ -348,7 +348,7 @@ where
             | AssetKind::IpxeIsoX64Sb
             | AssetKind::IpxeIsoAa64Sb => {
                 return Err(MediaError::Media(format!(
-                    "{kind:?} la goi/bo cong cu, khong phai file media — dung `fetch::ensure`"
+                    "{kind:?} is a toolkit package, not a media file - fetch and unpack it first"
                 )))
             }
         };

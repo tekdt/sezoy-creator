@@ -651,7 +651,7 @@ fn cluster_step(offsets: &[u64]) -> Option<u64> {
 /// tường minh, không ghi bootsector nửa vời.
 #[cfg(target_os = "linux")]
 pub fn dat_bootsector_legacy(_mount: &str, _boot_code: &[u8], _rel: &str) -> Result<(), String> {
-    Err("bootsector Legacy chua ho tro tren Linux (OD-176)".to_string())
+    Err("a legacy BIOS boot sector is not supported on Linux yet".to_string())
 }
 
 /// Chép cây file media vào **volume đã gắn** — đường ghi của `Sidecar`.

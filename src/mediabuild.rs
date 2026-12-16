@@ -443,11 +443,11 @@ mod tests {
         let names: Vec<&str> = nd.files.iter().map(|(p, _)| p.as_str()).collect();
         assert!(
             names.contains(&"/autoexec.ipxe"),
-            "OD-189: thieu autoexec.ipxe (iPXE se bao 'No more network devices'): {names:?}"
+            "missing autoexec.ipxe (iPXE will report 'No more network devices'): {names:?}"
         );
         assert!(
             names.contains(&"/EFI/BOOT/grub.cfg"),
-            "OD-189: thieu diem vao /EFI/BOOT/grub.cfg cho nhanh SB (GRUB se roi 'grub>'): {names:?}"
+            "missing /EFI/BOOT/grub.cfg entry point for the Secure Boot branch (GRUB will drop to 'grub>'): {names:?}"
         );
         // Base trong autoexec phai la base tang bootloader.
         let script = nd

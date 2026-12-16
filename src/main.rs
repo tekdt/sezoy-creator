@@ -40,7 +40,7 @@ fn usage() {
     eprintln!("  serve       --base-url <url> --label <name> --out-dir <dir> \\");
     eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765] \\");
     eprintln!("              [--devices-json <snapshots.json>] [--assets-dir <dir>]");
-    eprintln!("              (local HTTP view, loopback only, OD-014;");
+    eprintln!("              (local HTTP view, loopback only;");
     eprintln!("               devices: real OS enumerator; --devices-json overrides for lab;");
     eprintln!("               auto-resume sezoy-client.json in --out-dir;");
     eprintln!("               --assets-dir enables /api/media/targets + /api/media/assets)");
@@ -59,11 +59,11 @@ fn usage() {
     eprintln!();
     eprintln!("  fetch-assets --assets-dir <dir> [--target <arch>-<bios|uefi[-sb|-nosb]>] \\");
     eprintln!("              [--curl <path>]");
-    eprintln!("              (collect assets from OFFICIAL sources (OD-132) by convention");
+    eprintln!("              (collect assets from OFFICIAL sources by convention");
     eprintln!("               <assets-dir>/<pinned-name>; no --target => every pinned asset)");
     eprintln!("              (allowlisted hosts only, sha256 checked, skips existing files)");
     eprintln!();
-    eprintln!("Project-wide for ISOs without Secure Boot support (OD-110).");
+    eprintln!("Project-wide for ISOs without Secure Boot support.");
 }
 
 fn main() -> ExitCode {
@@ -791,7 +791,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
-            "--help" => return Err("usage: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <seconds>] [--auth-base-url <url>]  (--disk pointing at the SYSTEM disk is REFUSED unless --allow-system-disk-sidecar is added; VM/lab only — OD-172). --auth-base-url: base embedded into iPXE phase-1 (default http://child.tekdt.org; plain http:// only for child.tekdt.org)".into()),
+            "--help" => return Err("usage: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <seconds>] [--auth-base-url <url>]  (--disk pointing at the SYSTEM disk is REFUSED unless --allow-system-disk-sidecar is added; VM/lab only). --auth-base-url: base embedded into iPXE phase-1 (default http://child.tekdt.org; plain http:// only for child.tekdt.org)".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
             // OD-172: CO NAY CHI DUNG TRONG MAY AO/LAB.
             "--allow-system-disk-sidecar" => a.allow_system_disk = true,

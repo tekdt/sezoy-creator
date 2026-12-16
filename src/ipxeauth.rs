@@ -83,7 +83,7 @@ impl SaasAuth {
 pub fn render_phase1(auth: &SaasAuth) -> String {
     format!(
         "#!ipxe\n\
-         # sezoy-creator: phase 1 - authenticate, then chain (OD-124).\n\
+         # sezoy-creator: phase 1 - authenticate, then chain.\n\
          # The auth service only authenticates; it returns the SEZOY URL.\n\
          echo SEZOY: authenticating\n\
          dhcp || goto no_dhcp\n\
@@ -117,7 +117,7 @@ pub fn render_phase1(auth: &SaasAuth) -> String {
 pub fn render_saas_response(sezoy_base: &str, phase1_path: &str) -> String {
     format!(
         "#!ipxe\n\
-         # sezoy-creator: phase 1 response - from the auth service (OD-124).\n\
+         # sezoy-creator: phase 1 response - from the auth service.\n\
          # From here on the flow is the SAME as on a LAN: SEZOY binary serves\n\
          # the phase 1 script (ISO menu).\n\
          echo SEZOY: authenticated - contacting SEZOY binary\n\

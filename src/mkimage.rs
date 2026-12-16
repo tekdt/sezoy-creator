@@ -200,7 +200,7 @@ impl Toolkit {
     pub fn ready_for(&self, flavor: GrubFlavor) -> Result<(), MkError> {
         let Some(spec) = spec_for(flavor) else {
             return Err(MkError::Unsupported(
-                "arm64 khong sinh duoc tu bo Windows (OD-107 D3)",
+                "arm64 media cannot be produced from the Windows toolkit",
             ));
         };
         if !self.dir.is_dir() {

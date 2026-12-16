@@ -6,13 +6,13 @@
 const H = { 'X-SEZOY-Request': '1' };
 const $ = id => document.getElementById(id);
 
-/* ---------- OD-190: man hinh dang nhap (chan dau) ---------- */
+/* ---------- man hinh dang nhap (chan dau) ---------- */
 let authState = 'idle';
 
 // Hien man hinh login khi CHUA dang nhap; chi khi da co parent token
 // (have_parent_token tro di) moi hien wizard. Chua dang nhap thi khong lo
 // buoc nao cua wizard (steps/dia/Back/Next deu nam trong #main da bi an).
-// `CH-1256`: `signedIn` la HAM doc `authState` moi lan goi. Truoc day no chi la
+// `signedIn` la HAM doc `authState` moi lan goi. Truoc day no chi la
 // bien `const` CUC BO trong `renderAuth`, nen `refreshStatus` goi `signedIn`
 // ngay sau dang nhap bi ReferenceError → khong tai duoc danh sach child token.
 function isSignedIn() {
@@ -93,14 +93,14 @@ async function refreshStatus() {
   if (v.quota) { $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?'); $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0; }
   if (v.verification_uri && $('link')) { $('link').textContent = v.verification_uri; }
   renderAuth();
-  // `CH-1245`: ngay khi đã đăng nhập, tải MỘT lần danh sách child token
+  // ngay khi đã đăng nhập, tải MỘT lần danh sách child token
   // (kèm trạng thái bind + quota) để đổ dropdown bước 4 và hiện số thiết
   // bị còn tạo được trong menu Account — không chờ tới lúc ghi đĩa.
   if (isSignedIn()) void loadChildTokens();
   return v;
 }
 
-/* ---------- CH-1245: danh sach child token ---------- */
+/* ---------- danh sach child token ---------- */
 let childTokensLoaded = [];
 function fillChildOptions(list, prev) {
   const sel = $('childsel'); if (!sel) return;
@@ -114,7 +114,7 @@ function fillChildOptions(list, prev) {
   mk('new', t('child_token_new'));
   list.forEach(tok => {
     if (tok.status === 'revoked') return;
-    // `CH-1248`: hien thi DAY DU moi child token cua parent token, khong
+    // hien thi DAY DU moi child token cua parent token, khong
     // vo hieu hoa token nao. Token tao o may khac van chon duoc; neu secret
     // khong co o kho may nay thi job/start moi bao loi ro rang (SaaS chi
     // giu hash, khong khoi phuc duoc secret da cap) — quyet dinh chon van
@@ -129,7 +129,7 @@ async function loadChildTokens() {
   const prev = sel.value || 'new';
   const [s, v] = await j('GET', '/api/auth/child-tokens');
   if (s >= 400) {
-    // `CH-1256`: KHONG nuot loi. Truoc day cho nay `return` im lang nen dropdown
+    // KHONG nuot loi. Truoc day cho nay `return` im lang nen dropdown
     // rong ma khong ai biet vi sao; nguoi dung chi thay nut Tao bao
     // "Unexpected state. Refresh and try again." (409 `wrong_state` khi engine
     // thieu parent token). Hien dung ma loi de biet can dang nhap lai.
@@ -180,7 +180,7 @@ function errLine(s, v) {
   return t('err_prefix') + ' ' + s + (m ? ' ' + m : '');
 }
 function show(s, v) {
-  // `CH-1248`: khong con khoi JSON tho (#out da bo khoi HTML cung nut doi
+  // khong con khoi JSON tho (#out da bo khoi HTML cung nut doi
   // child token) — chi hien cau loi dich theo ma loi khi co loi.
   if ($('err')) $('err').textContent = s >= 400 ? errLine(s, v) : '';
 }
@@ -223,7 +223,7 @@ function stepUnlocked(n) {
   return true;
 }
 
-// `CH-1241`: khong con tu nhay buoc — nut Next (chi sang khi buoc hien tai
+// khong con tu nhay buoc — nut Next (chi sang khi buoc hien tai
 // done) la duong tien duy nhat; renderSteps chi ve lai trang thai.
 function renderSteps() {
   const items = [...document.querySelectorAll('.step')];
@@ -254,7 +254,7 @@ function renderSteps() {
   const done = [1, 2, 3].filter(stepDone).length;
   $('pbar').value = Math.max(1, S.step);
   $('pnote').textContent = t('step_of').replace('{n}', S.step).replace('{total}', 4);
-  // `CH-1245`: timeout menu boot chi ap cho O CUNG (boot entry firmware);
+  // timeout menu boot chi ap cho O CUNG (boot entry firmware);
   // USB tu boot, khong co gi de cho ⇒ an ca truong lan chu thich.
   const tr = $('timeout-row');
   if (tr) tr.hidden = !!(S.selected && S.selected.removable);
@@ -271,7 +271,7 @@ function renderSteps() {
 function renderSummary() {
   const el = $('csum'); if (!el) return;
   const d = S.selected || {};
-  // `CH-1255`: ten dia theo cung quy tac voi buoc 1 (hang + dung luong), KHONG
+  // ten dia theo cung quy tac voi buoc 1 (hang + dung luong), KHONG
   // dung `headline` cua assess (chuoi tieng Viet) => giu giao dien mot ngon ngu.
   el.innerHTML =
     '<b>' + t('summary_drive') + ':</b> ' + esc(S.selected ? driveTitle(d) : '-') + '<br>' +
@@ -292,17 +292,17 @@ function goStep(n) {
   if (n < 1 || n > 4) return;
   if (n > S.step && !stepUnlocked(n)) return;
   S.step = n;
-  // `CH-1244`: vao buoc 3, xac nhan cu chi con hieu luc neu dia + tuy chon
+  // vao buoc 3, xac nhan cu chi con hieu luc neu dia + tuy chon
   // khong doi ke tu luc tick; doi roi thi bo tick, bat tick lai tu dau.
   if (n === 3) {
     if (confirmKey !== currentConfirmKey()) invalidateConfirm();
     else refreshConfirmed();
   }
   renderSteps();
-  // `CH-1241`: vao buoc 2 thi tu kiem asset (ke ca tai asset ghim con thieu);
+  // vao buoc 2 thi tu kiem asset (ke ca tai asset ghim con thieu);
   // Next chi sang khi kiem xong va dat — khong con nut Check Asset rieng.
   if (n === 2) void checkAssets();
-  // `CH-1245`: vao buoc 4 thi tai lai danh sach child token (token vua tao
+  // vao buoc 4 thi tai lai danh sach child token (token vua tao
   // o lan ghi truoc phai xuat hien de chon tiep).
   if (n === 4) void loadChildTokens();
 }
@@ -311,9 +311,9 @@ function goStep(n) {
 // Nhan trang thai assess theo I18N (`verdict_*`), khong hien `headline` tieng
 // Viet cua tang Rust tren giao dien tieng Anh.
 // `selectable` (dung duoc) KHAC `formattable` (format duoc): dia he thong dung
-// duoc o che do ghi ke (`Sidecar`, OD-171) nhung van khong format duoc.
+// duoc o che do ghi ke (`Sidecar`) nhung van khong format duoc.
 function verdictLabel(d) {
-  // `CH-1239`: dia he thong co volume ghi ke thi chon duoc (sidecar); khong
+  // dia he thong co volume ghi ke thi chon duoc (sidecar); khong
   // co volume du cho thi assess la Impossible ⇒ `selectable=false` truoc.
   if (d.selectable === false) return t('verdict_impossible');
   if (d.system_disk) return t('verdict_system_disk');
@@ -332,7 +332,7 @@ function sizeText(bytes) {
   }
   return (gb * 1024).toFixed(0) + ' MB';
 }
-// `CH-1255`: TEN CHINH cua dia = hang san xuat + dung luong (vd "Kingston 32 GB").
+// TEN CHINH cua dia = hang san xuat + dung luong (vd "Kingston 32 GB").
 // Uu tien `vendor`, roi `model`, roi `id` — serial KHONG bao gio lam ten chinh
 // (serial la thong tin phu, xem `deviceMeta`). Truoc day ten chinh la `id`, ma
 // `id` la GUID/serial nen nguoi dung chi thay so serial.
@@ -365,7 +365,7 @@ async function loadDevices() {
   if (s >= 400 || S.devices.length === 0) { $('devsum').textContent = t('devices_empty'); return; }
   $('devsum').textContent = t('devices_count').replace('{n}', S.devices.length);
   S.devices.forEach(d => {
-    // `OD-171`: chi chan khi assess ket luan Impossible. Dia he thong co
+    // chi chan khi assess ket luan Impossible. Dia he thong co
     // volume de ghi ke la HOP LE (che do `sidecar`).
     const blocked = d.selectable === false;
     const btn = document.createElement('button');
@@ -406,7 +406,7 @@ async function loadMediaTargets() {
   if (!S.assetsDir) { assetState = { kind: 'no_dir' }; paintAssetMsg(); }
   renderSteps();
 }
-// `CH-1248`: ket luan kiem asset la STATE de ve lai theo ngon ngu hien tai.
+// ket luan kiem asset la STATE de ve lai theo ngon ngu hien tai.
 // Truoc day cau ket luan (media_ready...) bi ghi thang textContent mot lan
 // luc kiem xong nen doi ngon ngu khong dich lai duoc — nhin nhu chuoi
 // tieng Viet hardcode khi nguoi dung doi sang tieng Anh. Fallback cua
@@ -434,7 +434,7 @@ function paintAssetMsg() {
     });
   }
 }
-// `CH-1241`: kiem asset TU DONG moi khi vao buoc 2 / doi arch / doi bang phan
+// kiem asset TU DONG moi khi vao buoc 2 / doi arch / doi bang phan
 // vung — nut Next chi sang khi kiem xong va dat. Khong con nut Check Asset.
 let assetsChecking = false;
 async function checkAssets() {
@@ -448,7 +448,7 @@ async function checkAssets() {
   paintAssetMsg();
   try {
     // `allow_unpinned=1`: GRUB2 shim/core do distro ky chua co hash trong bang
-    // ghim (`assets.rs`), nen neu khong co co nay buoc 2 KHONG BAO GIO ready.
+    // ghim, nen neu khong co co nay buoc 2 KHONG BAO GIO ready.
     // Cung nghia voi `--allow-unpinned` cua CLI; ket qua LUON duoc bao ra duoi
     // dang `unpinned_used` de khong ai tuong file do da duoc kiem hash.
     const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1&fetch=1');
@@ -489,7 +489,7 @@ function wireStep2() {
 // ghi ke thi cau do vo nghia (dich CHINH LA dia he thong) — doi sang hoi dung
 // dieu quan trong: "toi chap nhan khong format, chi chep file".
 function confirm1Label() {
-  // `CH-1248`: nhan xac nhan phai dung ngu nghia theo loai thiet bi. USB bi
+  // nhan xac nhan phai dung ngu nghia theo loai thiet bi. USB bi
   // dinh dang lai TOAN BO nen cau "tao phan vung moi o vung trong" la sai
   // voi USB; dia he thong ghi ke thi dung cau sidecar; o dia noi bo con lai
   // dung theo verdict (xoa bang phan vung hay them phan vung).
@@ -511,7 +511,7 @@ function refreshConfirmLabels() {
   const l1 = $('cf1-label'); if (l1) l1.textContent = confirm1Label();
   const l2 = $('cf2-label'); if (l2) l2.textContent = confirm2Label();
 }
-// `CH-1244`: xac nhan o buoc 3 chi dung cho dung dia + dung tuy chon luc
+// xac nhan o buoc 3 chi dung cho dung dia + dung tuy chon luc
 // tick. Doi dia (buoc 1) hay doi tuy chon (buoc 2/3) la bo tick ca hai o va
 // xoa xac nhan — truoc day checkbox con tick cu nhung `S.confirmed` da bi
 // xoa khi chon lai dia, nen Next khong bao gio sang du nhin thay da tick.
@@ -534,7 +534,7 @@ function refreshConfirmed() {
 function wireStep3() {
   const upd = () => {
     refreshConfirmLabels();
-    // `CH-1241` + `CH-1244`: tick DU CA HAI o moi enable Next, va chi khi
+    // tick DU CA HAI o moi enable Next, va chi khi
     // khoa hien tai khop khoa da xac nhan (dia/tuy chon khong doi ke tu luc tick).
     if ($('cf1').checked && $('cf2').checked) {
       confirmKey = currentConfirmKey();
@@ -558,7 +558,7 @@ function jobPct(p) { p = Number(p); return isFinite(p) ? Math.max(0, Math.min(10
 function renderJob() {
   if (!jtext()) return;
   const job = lastJob;
-  // `CH-1244`: chua chay job (hoac da xong/loi) thi khong co gi de huy.
+  // chua chay job (hoac da xong/loi) thi khong co gi de huy.
   const jc = $('jcancel');
   if (jc) jc.disabled = !(job && job.state === 'running');
   if (!job) { jtext().textContent = t('job_no_job'); jbar().value = 0; jlog().textContent = ''; return; }
@@ -590,7 +590,7 @@ function wireStep4() {
     // Media da arch: target suy ra tu arch (UEFI+SB; grub.cfg re nhanh luc chay).
     const target = targetFor(S.arch) || '';
     const isSys = !!(S.selected && S.selected.system_disk);
-    // `CH-1251`: USB (removable) LA dich GHI THAT. Truoc day chi dia he thong
+    // USB (removable) LA dich GHI THAT. Truoc day chi dia he thong
     // moi di `ghi-dia`; moi dia khac (ke ca USB) roi vao `cay-file` nen nut
     // "Create boot media" chi dung cay thu muc trong out-dir (`.run-out`) va
     // KHONG cham vao USB — dung loi owner bao. Tu day: da chon dia ghi duoc
@@ -605,7 +605,7 @@ function wireStep4() {
     allow_system_disk_sidecar: isSys,
     table: S.table, datafs: S.datafs, label: S.label,
     boot_timeout: Number(($('btimeout') || {}).value) || 3,
-    // `CH-1245`: "new" (mac dinh) hoac id token cu do ky thuat vien chon.
+    // "new" (mac dinh) hoac id token cu do ky thuat vien chon.
     child_choice: (($('childsel') || {}).value) || 'new',
   });
     if (s >= 400) { jtext().textContent = errLine(s, v); return; }
@@ -616,7 +616,7 @@ function wireStep4() {
 
 /* ---------- tai khoan (trong details) ---------- */
 function wireAccount() {
-  // `CH-1241`: Account la menu hamburger tren topbar (truoc day la khoi mo
+  // Account la menu hamburger tren topbar (truoc day la khoi mo
   // rong nam trong buoc 4). Bam nut de mo/dong; bam ra ngoai hoac Escape dong.
   const tg = $('acct-toggle'), panel = $('acct-panel');
   if (tg && panel) {
@@ -633,12 +633,12 @@ function wireAccount() {
   }
   const refresh = refreshStatus;
   S.refresh = refresh;
-  // `CH-1245`+`CH-1248`: menu Account khong con nut "Dang nhap bang ma thiet
+  // menu Account khong con nut "Dang nhap bang ma thiet
   // bi", "Ghi sezoy-client.json" hay "Doi child token". Dang nhap bang parent
   // token/mat khau; child token + file config tu tao kem khi bat dau ghi dia
   // (job/start), con token cu thi chon o dropdown buoc 4. Nut doi token tay
   // truoc day bam nhieu lan la tao lien tuc token moi vo ich.
-  // `CH-1245`: Dang xuat THAT. Neu may dang luu phien 30 ngay con han thi
+  // Dang xuat THAT. Neu may dang luu phien 30 ngay con han thi
   // hoi ky thuat vien co xoa luon phien da luu khong; dong y ⇒ xoa file
   // phien (lan mo sau bat dang nhap lai), khong dong y ⇒ chi dang xuat khoi
   // phien hien tai, giu nguyen phien da luu. Khong co phien luu ⇒ dang
@@ -666,7 +666,7 @@ function fillLangs() {
   sel.onchange = () => {
     try { localStorage.setItem('sezoy-lang', sel.value); } catch (e) { }
     applyI18n();
-    // `CH-1248`: ve lai moi chuoi DONG theo ngon ngu moi (ket luan asset,
+    // ve lai moi chuoi DONG theo ngon ngu moi (ket luan asset,
     // dong tien trinh buoc 4 — ke ca "Chua co tien trinh nao.", dropdown
     // child token, danh sach dia). Truoc day cac cau nay giu nguyen ngon
     // ngu luc render nen doi ngon ngu khong dich duoc.
@@ -696,4 +696,4 @@ loadDevices();
 loadMediaTargets();
 renderSteps();
 renderJob();  // buoc 4 chua chay job
-refreshStatus();  // OD-190: quyet dinh hien login hay wizard => hien trang thai job thay vi de trong
+refreshStatus();  // quyet dinh hien login hay wizard => hien trang thai job thay vi de trong

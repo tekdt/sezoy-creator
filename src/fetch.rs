@@ -89,7 +89,7 @@ impl core::fmt::Display for FetchError {
             FetchError::NotOfficial { url, host } => write!(
                 f,
                 "TU CHOI: host `{host}` khong nam trong danh sach CHINH THUC \
-                 ({url}). Chi tai tu nguon chinh thuc (OD-132)."
+                 ({url}). Chi tai tu nguon chinh thuc."
             ),
             FetchError::BadUrl(u) => write!(f, "URL sai dinh dang: {u}"),
             FetchError::Download(m) => write!(f, "tai that bai: {m}"),

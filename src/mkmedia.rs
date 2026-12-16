@@ -933,7 +933,7 @@ mod tests {
         // mkfat.py voi 64 MiB FAT16 cho: spc=4, clusters=32695 (OD-111).
         let l = Fat16Layout::for_size(DEFAULT_ESP_BYTES).unwrap();
         assert_eq!(l.sectors_per_cluster, 4);
-        assert_eq!(l.cluster_count, 32695, "khop ket qua mkfat.py (OD-111)");
+        assert_eq!(l.cluster_count, 32695, "khop ket qua mkfat.py");
         assert_eq!(l.root_entries, 512);
         assert_eq!(l.num_fats, 2);
         assert_eq!(l.reserved_sectors, 1);
