@@ -78,10 +78,10 @@ impl core::fmt::Display for KyTuKetQua {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             KyTuKetQua::KernelTuGan(c) => write!(f, "kernel tu gan {c}:"),
-            KyTuKetQua::TaDaGan(c) => write!(f, "da gan {c}: (kernel khong tu gan)"),
-            KyTuKetQua::HetKyTu => write!(f, "het ky tu o trong"),
-            KyTuKetQua::Loi(m) => write!(f, "loi: {m}"),
-            KyTuKetQua::KhongCan => write!(f, "khong can gan"),
+            KyTuKetQua::TaDaGan(c) => write!(f, "mounted {c}: (kernel does not auto-mount)"),
+            KyTuKetQua::HetKyTu => write!(f, "out of drive letters"),
+            KyTuKetQua::Loi(m) => write!(f, "error: {m}"),
+            KyTuKetQua::KhongCan => write!(f, "no need to mount"),
         }
     }
 }
@@ -373,10 +373,10 @@ pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
         let de_len = u16::from_le_bytes([d[6], d[7]]) as usize;
         let sl = out_buf
             .get(sl_off..sl_off + sl_len)
-            .ok_or_else(|| format!("offset name diem assign {sl_off}+{sl_len} outside buffer"))?;
+            .ok_or_else(|| format!("offset name assign point {sl_off}+{sl_len} outside buffer"))?;
         let de = out_buf
             .get(de_off..de_off + de_len)
-            .ok_or_else(|| format!("offset name device bi {de_off}+{de_len} outside buffer"))?;
+            .ok_or_else(|| format!("offset name device at {de_off}+{de_len} outside buffer"))?;
         let mut h = [0u8; 20];
         let sl_new = base + name_region.len();
         h[0..2].copy_from_slice(&(sl_new as u16).to_le_bytes());

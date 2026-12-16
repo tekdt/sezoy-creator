@@ -42,11 +42,11 @@ pub enum ExtractError {
 impl core::fmt::Display for ExtractError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ExtractError::UnknownDataTar(s) => write!(f, "data.tar.* khong nhan ra: {s}"),
-            ExtractError::MemberMissing(m) => write!(f, "thieu member: {m}"),
-            ExtractError::MemberIsDir(m) => write!(f, "member la thu muc: {m}"),
+            ExtractError::UnknownDataTar(s) => write!(f, "data.tar.* not recognized: {s}"),
+            ExtractError::MemberMissing(m) => write!(f, "missing member: {m}"),
+            ExtractError::MemberIsDir(m) => write!(f, "member is a directory: {m}"),
             ExtractError::Io(m) => write!(f, "io: {m}"),
-            ExtractError::Malformed(m) => write!(f, "goi hong: {m}"),
+            ExtractError::Malformed(m) => write!(f, "broken package: {m}"),
         }
     }
 }
@@ -95,7 +95,7 @@ fn extract_from_deb(pkg: &[u8], member: &str) -> Result<Vec<u8>, ExtractError> {
         }
     }
     Err(ExtractError::MemberMissing(format!(
-        "data.tar.* trong deb: {want}"
+        "data.tar.* in deb: {want}"
     )))
 }
 

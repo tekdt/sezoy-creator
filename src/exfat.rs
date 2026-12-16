@@ -57,13 +57,13 @@ impl core::fmt::Display for ExfatError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ExfatError::QuaNho { bytes, need } => {
-                write!(f, "phan vung {bytes} byte qua nho (can >= {need})")
+                write!(f, "partition {bytes} bytes is too small (need >= {need})")
             }
             ExfatError::SectorKhongHopLe(s) => {
-                write!(f, "sector {s} khong dung duoc cho exFAT (512..4096, 2^n)")
+                write!(f, "sector {s} is not usable for exFAT (512..4096, power of 2)")
             }
-            ExfatError::HinhHocKhongHopLe(m) => write!(f, "hinh hoc khong hop le: {m}"),
-            ExfatError::Io(m) => write!(f, "loi vao/ra: {m}"),
+            ExfatError::HinhHocKhongHopLe(m) => write!(f, "invalid geometry: {m}"),
+            ExfatError::Io(m) => write!(f, "I/O error: {m}"),
         }
     }
 }
@@ -159,7 +159,7 @@ pub fn compute_layout(bytes: u64, sector: u64) -> Result<BoCuc, ExfatError> {
     // `u32` tran?
     if cluster_heap_offset > u32::MAX as u64 || fat_length > u32::MAX as u64 {
         return Err(ExfatError::HinhHocKhongHopLe(format!(
-            "offset {cluster_heap_offset} hoac fat {fat_length} vuot u32"
+            "offset {cluster_heap_offset} or fat {fat_length} exceeds u32"
         )));
     }
 

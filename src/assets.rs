@@ -400,16 +400,16 @@ where
 /// trả `Err` kèm hash thực để người dùng đối chiếu.
 pub fn verify_download(kind: AssetKind, bytes: &[u8]) -> Result<&'static PinnedAsset, String> {
     let Some(pin) = pinned(kind) else {
-        return Err(format!("{kind:?}: chua ghim hash, khong dung duoc"));
+        return Err(format!("{kind:?}: hash not pinned, unusable"));
     };
     if pin.sha256.is_empty() {
         return Err(format!(
-            "{kind:?}: chua ghim hash (L2: ung vien, khong phai su that)"
+            "{kind:?}: hash not pinned (L2: candidate, not ground truth)"
         ));
     }
     if bytes.len() as u64 != pin.size {
         return Err(format!(
-            "{kind:?}: kich thuoc {} != {} ghim",
+            "{kind:?}: size {} != {} pinned",
             bytes.len(),
             pin.size
         ));
@@ -417,7 +417,7 @@ pub fn verify_download(kind: AssetKind, bytes: &[u8]) -> Result<&'static PinnedA
     let actual = sha256_hex(bytes);
     if actual != pin.sha256 {
         return Err(format!(
-            "{kind:?}: sha256 KHONG khop\n  ghim:  {}\n  thuc:  {}\n=> KHONG dung file nay",
+            "{kind:?}: sha256 MISMATCH\n  pinned: {}\n  actual: {}\n=> do NOT use this file",
             pin.sha256, actual
         ));
     }
@@ -432,14 +432,14 @@ pub fn verify_download(kind: AssetKind, bytes: &[u8]) -> Result<&'static PinnedA
 /// sau khi bóc (hash `sha256`).
 pub fn verify_pkg(kind: AssetKind, bytes: &[u8]) -> Result<(), String> {
     let Some(pin) = pinned(kind) else {
-        return Err(format!("{kind:?}: chua ghim, khong dung duoc"));
+        return Err(format!("{kind:?}: not pinned, unusable"));
     };
     if pin.pkg_sha256.is_empty() {
         return Ok(()); // chua do hash goi — khong bia; file dich van duoc kiem sau
     }
     if pin.pkg_size != 0 && bytes.len() as u64 != pin.pkg_size {
         return Err(format!(
-            "{kind:?}: kich thuoc GOI {} != {} ghim",
+            "{kind:?}: PACKAGE size {} != {} pinned",
             bytes.len(),
             pin.pkg_size
         ));
@@ -447,7 +447,7 @@ pub fn verify_pkg(kind: AssetKind, bytes: &[u8]) -> Result<(), String> {
     let actual = sha256_hex(bytes);
     if actual != pin.pkg_sha256 {
         return Err(format!(
-            "{kind:?}: sha256 GOI KHONG khop\n  ghim:  {}\n  thuc:  {}\n=> KHONG dung goi nay",
+            "{kind:?}: PACKAGE sha256 MISMATCH\n  pinned: {}\n  actual: {}\n=> do NOT use this package",
             pin.pkg_sha256, actual
         ));
     }
@@ -576,7 +576,7 @@ mod tests {
         let pin = pinned(AssetKind::IpxeBinary).unwrap();
         let bytes = vec![0x41u8; pin.size as usize];
         let e = verify_download(AssetKind::IpxeBinary, &bytes).unwrap_err();
-        assert!(e.contains("KHONG khop"), "phai noi ro khong khop: {e}");
+        assert!(e.contains("MISMATCH"), "phai noi ro khong khop: {e}");
         assert!(e.contains(pin.sha256), "phai in hash ghim de doi chieu");
     }
 

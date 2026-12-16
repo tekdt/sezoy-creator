@@ -337,7 +337,7 @@ impl<B: AuthBackend> AuthEngine<B> {
     pub fn poll_once(&mut self) -> Result<PollOutcome, SaasError> {
         let device_code = match &self.state {
             AuthState::AwaitingApproval(a) => a.device_code.clone(),
-            _ => return Err(SaasError::WrongState("poll truoc begin_device_grant")),
+            _ => return Err(SaasError::WrongState("poll before begin_device_grant")),
         };
         let out = self.backend.poll(&self.base_url, &device_code)?;
         match &out {
@@ -369,13 +369,13 @@ impl<B: AuthBackend> AuthEngine<B> {
     ) -> Result<Secret, SaasError> {
         let deadline = match &self.state {
             AuthState::AwaitingApproval(a) => a.expires_in.min(max_wait_sec).max(1),
-            _ => return Err(SaasError::WrongState("await truoc begin_device_grant")),
+            _ => return Err(SaasError::WrongState("await before begin_device_grant")),
         };
         let mut waited = 0u64;
         loop {
             let interval = match &self.state {
                 AuthState::AwaitingApproval(a) => a.interval.max(1),
-                _ => return Err(SaasError::WrongState("phien da ket thuc")),
+                _ => return Err(SaasError::WrongState("the session has ended")),
             };
             if waited + interval > deadline {
                 return Err(SaasError::Expired);
@@ -430,7 +430,7 @@ impl<B: AuthBackend> AuthEngine<B> {
             AuthState::HaveParentToken(t) => t.clone(),
             _ => match &self.parent_token_giu {
                 Some(t) => t.clone(),
-                None => return Err(SaasError::WrongState("chua co parent_token")),
+                None => return Err(SaasError::WrongState("no parent_token yet")),
             },
         };
         let child = self.backend.child_token(&self.base_url, &parent, label)?;
@@ -446,7 +446,7 @@ impl<B: AuthBackend> AuthEngine<B> {
     pub fn list_child_tokens(&mut self) -> Result<saas::ChildTokenList, SaasError> {
         let parent = match self.parent_token() {
             Some(t) => t.clone(),
-            None => return Err(SaasError::WrongState("chua co parent_token")),
+            None => return Err(SaasError::WrongState("no parent_token yet")),
         };
         let list = self.backend.list_child_tokens(&self.base_url, &parent)?;
         if let Some(q) = list.quota {
@@ -491,7 +491,7 @@ impl<B: AuthBackend> AuthEngine<B> {
     /// cứ nhận `Configured` sau khi `resume_config` ⇒ GUI tưởng đã đăng nhập
     /// (`state:"configured"`, `authenticated:true`) nhưng bước 4 gọi
     /// `/api/auth/child-tokens` / tạo child token thì engine trả
-    /// [`SaasError::WrongState`] `"chua co parent_token"` → HTTP `409
+    /// [`SaasError::WrongState`] `"no parent_token yet"` → HTTP `409
     /// wrong_state` ("Unexpected state. Refresh and try again."). Không có
     /// parent thì **không thể** liệt kê/tạo child token, nên trả `Ok(false)`
     /// và **không đổi state** (giữ `Idle`) để GUI hiện màn hình đăng nhập.
@@ -535,7 +535,7 @@ impl<B: AuthBackend> AuthEngine<B> {
     pub fn client_config(&self, spec: &ClientSpec) -> Result<ClientConfig, SaasError> {
         let child = match &self.state {
             AuthState::HaveChildToken(t) => t.clone(),
-            _ => return Err(SaasError::WrongState("chua co child_token")),
+            _ => return Err(SaasError::WrongState("no child_token yet")),
         };
         let cfg = ClientConfig {
             saas_url: saas::endpoint(&self.base_url, &spec.ticket_path),
@@ -821,7 +821,7 @@ mod tests {
         let mut e = engine(f);
         assert_eq!(
             e.poll_once(),
-            Err(SaasError::WrongState("poll truoc begin_device_grant"))
+            Err(SaasError::WrongState("poll before begin_device_grant"))
         );
         // Không có lời gọi backend nào.
         // (không truy cập được f sau khi move; dựa vào lỗi trả về trước backend)
@@ -833,7 +833,7 @@ mod tests {
         let mut e = engine(f);
         assert_eq!(
             e.exchange_child_token("usb-lab"),
-            Err(SaasError::WrongState("chua co parent_token"))
+            Err(SaasError::WrongState("no parent_token yet"))
         );
     }
 
@@ -1040,7 +1040,7 @@ mod tests {
         assert!(!dump.contains("hunter2-do-not-log"), "{dump}");
         assert!(!dump.contains("ptid.ptsecret"), "{dump}");
         assert!(
-            dump.contains("da che"),
+            dump.contains("redacted"),
             "Secret phải che giá trị trong Debug: {dump}"
         );
     }
@@ -1127,7 +1127,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             e.client_config(&ClientSpec::default()),
-            Err(SaasError::WrongState("chua co child_token"))
+            Err(SaasError::WrongState("no child_token yet"))
         );
     }
 

@@ -108,13 +108,13 @@ pub enum MediaError {
 impl core::fmt::Display for MediaError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            MediaError::Plan(e) => write!(f, "phuong an boot khong hop le: {e}"),
+            MediaError::Plan(e) => write!(f, "invalid boot layout: {e}"),
             MediaError::MissingAsset(k, name) => write!(
                 f,
-                "thieu asset {k:?} ({name}) — chua dong goi va khong co trong media"
+                "missing asset {k:?} ({name}) — not bundled and not in the media"
             ),
-            MediaError::Media(m) => write!(f, "loi dung media: {m}"),
-            MediaError::NoIso => write!(f, "khong co .iso iPXE nao de loopback"),
+            MediaError::Media(m) => write!(f, "media build error: {m}"),
+            MediaError::NoIso => write!(f, "no iPXE .iso for loopback"),
         }
     }
 }
@@ -250,7 +250,7 @@ impl MediaLayout {
         if let Some(boot) = boot_img_440 {
             if boot.len() != 440 {
                 return Err(MediaError::Media(format!(
-                    "boot.img phai 440 byte, nhan {}",
+                    "boot.img must be 440 bytes, got {}",
                     boot.len()
                 )));
             }
@@ -308,7 +308,7 @@ where
         if let Some(p) = pin {
             if spec.strict_hash && !p.sha256.is_empty() {
                 assets::verify_download(kind, &bytes)
-                    .map_err(|e| MediaError::Media(format!("asset {kind:?} sai hash: {e}")))?;
+                    .map_err(|e| MediaError::Media(format!("asset {kind:?} wrong hash: {e}")))?;
             }
         }
         let dest = match kind {
@@ -319,7 +319,7 @@ where
             // firmware nap, VA ten shim tim canh no.
             AssetKind::GrubCore => {
                 let core = grub_core_dest(plan.grub).ok_or_else(|| {
-                    MediaError::Media("BIOS khong dung GrubCore file EFI".to_string())
+                    MediaError::Media("BIOS does not use the GrubCore EFI file".to_string())
                 })?;
                 if plan.shim_for_grub == ShimNeed::NotNeeded {
                     let boot = grub_shim_dest(spec.target.arch);
@@ -358,7 +358,7 @@ where
     // --- 2. grub.cfg thật (loopback + chain) ---
     let iso_paths: Vec<&str> = spec.isos.iter().map(|(p, _)| p.as_str()).collect();
     let cfg = grubcfg::render(&plan, &iso_paths)
-        .map_err(|e| MediaError::Media(format!("sinh grub.cfg that bai: {e}")))?;
+        .map_err(|e| MediaError::Media(format!("generating grub.cfg failed: {e}")))?;
     put(
         &mut files,
         &mut names,
@@ -437,17 +437,17 @@ pub fn sanity_check(plan: &BootPlan, files: &[String]) -> Vec<String> {
     let has = |p: &str| files.iter().any(|f| f == p);
 
     if !has(grubcfg::LOOPBACK_CFG) {
-        warn.push("thieu /boot/grub/grub.cfg".to_string());
+        warn.push("missing /boot/grub/grub.cfg".to_string());
     }
     if plan.shim_for_ipxe == ShimNeed::Required && !has(&ipxe_shim_dest(TargetArch::X86_64)) {
         // chi canh bao; arch cu the da duoc kiem trong `assemble`
-        warn.push("phuong an doi shim iPXE ma khong thay shim".to_string());
+        warn.push("iPXE shim swap layout but no shim found".to_string());
     }
     if plan.grub_module_dir.is_some() && !files.iter().any(|f| f.contains("-efi/")) {
-        warn.push("phuong an UEFI ma thieu cay module GRUB2".to_string());
+        warn.push("UEFI layout without the GRUB2 module tree".to_string());
     }
     if !files.iter().any(|f| f.ends_with(".iso")) {
-        warn.push("khong co .iso nao".to_string());
+        warn.push("no .iso".to_string());
     }
     warn
 }
@@ -457,10 +457,10 @@ pub fn auth_sanity(files: &[String], has_auth: bool) -> Vec<String> {
     let mut w = Vec::new();
     let has = files.iter().any(|f| f == &format!("/{IPXE_SCRIPT_NAME}"));
     if has_auth && !has {
-        w.push(format!("thieu /{IPXE_SCRIPT_NAME} (spec co auth)"));
+        w.push(format!("missing /{IPXE_SCRIPT_NAME} (spec has auth)"));
     }
     if !has_auth && has {
-        w.push(format!("co /{IPXE_SCRIPT_NAME} nhung spec khong bat auth"));
+        w.push(format!("has /{IPXE_SCRIPT_NAME} but the spec does not enable auth"));
     }
     w
 }

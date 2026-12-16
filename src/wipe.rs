@@ -67,18 +67,18 @@ pub enum DonError {
 impl core::fmt::Display for DonError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            DonError::KhongPhaiThietBi(d) => write!(f, "khong phai thiet bi: {d:?}"),
+            DonError::KhongPhaiThietBi(d) => write!(f, "not a device: {d:?}"),
             DonError::KhongBietDoDai => write!(
                 f,
-                "khong biet do dai thiet bi — khong xoa duoc vung du phong o tail_of"
+                "unknown device size — cannot wipe the spare area at tail_of"
             ),
             DonError::QuaNho { bytes, need } => {
-                write!(f, "thiet bi {bytes} byte qua nho (can >= {need})")
+                write!(f, "device {bytes} bytes is too small (need >= {need})")
             }
             DonError::MoThatBai { path, reason_do } => {
-                write!(f, "mo {path} that bai: {reason_do}")
+                write!(f, "opening {path} failed: {reason_do}")
             }
-            DonError::Io(m) => write!(f, "loi vao/ra: {m}"),
+            DonError::Io(m) => write!(f, "I/O error: {m}"),
         }
     }
 }
@@ -179,12 +179,12 @@ fn write_build_block<D: Write + Seek>(
 ) -> Result<(), DonError> {
     if !vi_tri.is_multiple_of(ssb) {
         return Err(DonError::Io(format!(
-            "vi tri {vi_tri} khong can theo {ssb}"
+            "position {vi_tri} not aligned to {ssb}"
         )));
     }
     if !(du_lieu.len() as u64).is_multiple_of(ssb) {
         return Err(DonError::Io(format!(
-            "do dai {} khong la boi so cua {ssb}",
+            "length {} is not a multiple of {ssb}",
             du_lieu.len()
         )));
     }
@@ -194,9 +194,9 @@ fn write_build_block<D: Write + Seek>(
     while da < du_lieu.len() {
         let n = f
             .write(&du_lieu[da..])
-            .map_err(|e| DonError::Io(format!("ghi {vi_tri}+{da}: {e}")))?;
+            .map_err(|e| DonError::Io(format!("write {vi_tri}+{da}: {e}")))?;
         if n == 0 {
-            return Err(DonError::Io(format!("ghi {vi_tri}+{da}: 0 byte")));
+            return Err(DonError::Io(format!("write {vi_tri}+{da}: 0 bytes")));
         }
         da += n;
     }

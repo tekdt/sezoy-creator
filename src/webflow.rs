@@ -193,7 +193,7 @@ impl WebFlow {
         F: FnOnce() -> Result<Vec<MediaFile>, String> + Send + 'static,
     {
         if self.dang_chay() {
-            return Err("job dang chay".to_string());
+            return Err("job already running".to_string());
         }
         self.dem += 1;
         let thu_muc = goc.join(format!("media-{}", self.dem));
@@ -218,7 +218,7 @@ impl WebFlow {
     /// `GiaiDoan` ⇒ chặng [`Stage::WriteDisk`] chiếm trọn dải `0..=100`.
     pub fn bat_dau_ghi_dia(&mut self, yc: YeuCauOwned) -> Result<u64, String> {
         if self.dang_chay() {
-            return Err("job dang chay".to_string());
+            return Err("job already running".to_string());
         }
         self.dem += 1;
         let store = JobStore::moi(CheDo::GhiDia);

@@ -80,19 +80,19 @@ pub fn parse_target(s: &str) -> Result<Target, String> {
         .collect();
     if parts.len() < 2 {
         return Err(format!(
-            "target `{s}` sai dang — dung <arch>-<bios|uefi>[-sb|-nosb]"
+            "target `{s}` is malformed — use <arch>-<bios|uefi>[-sb|-nosb]"
         ));
     }
     let arch = match parts[0].as_str() {
         "x86_64" | "amd64" | "x64" => TargetArch::X86_64,
         "i386" | "i686" | "x86" => TargetArch::I386,
         "aarch64" | "arm64" | "aa64" => TargetArch::Aarch64,
-        other => return Err(format!("arch `{other}` khong ho tro (x86_64|i386|aarch64)")),
+        other => return Err(format!("arch `{other}` is not supported (x86_64|i386|aarch64)")),
     };
     match parts[1].as_str() {
         "bios" => {
             if parts.len() != 2 {
-                return Err(format!("`{s}`: BIOS khong co Secure Boot, bo phan duoi"));
+                return Err(format!("`{s}`: BIOS has no Secure Boot, dropping the trailing part"));
             }
             Ok(Target::new(arch, Firmware::Bios, SecureBoot::NotApplicable))
         }
@@ -102,16 +102,16 @@ pub fn parse_target(s: &str) -> Result<Target, String> {
                 Some("nosb") => SecureBoot::Off,
                 _ => {
                     return Err(format!(
-                        "`{s}`: UEFI phai noi ro Secure Boot — them `-sb` hoac `-nosb`"
+                        "`{s}`: UEFI must state Secure Boot — add `-sb` or `-nosb`"
                     ))
                 }
             };
             if parts.len() != 3 {
-                return Err(format!("`{s}`: qua nhieu phan, dung <arch>-uefi-sb|nosb"));
+                return Err(format!("`{s}`: too many parts, use <arch>-uefi-sb|nosb"));
             }
             Ok(Target::new(arch, Firmware::Uefi, sb))
         }
-        other => Err(format!("firmware `{other}` khong ho tro (bios|uefi)")),
+        other => Err(format!("firmware `{other}` is not supported (bios|uefi)")),
     }
 }
 
@@ -192,12 +192,12 @@ impl AssetDir {
 pub fn read_grub_modules(subdir: &str, dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     if !GRUB_MODULE_DIRS.contains(&subdir) {
         return Err(format!(
-            "thu muc module `{subdir}` khong hop le (chi {})",
+            "module directory `{subdir}` is invalid (only {})",
             GRUB_MODULE_DIRS.join("|")
         ));
     }
     if !dir.is_dir() {
-        return Err(format!("khong phai thu muc: {}", dir.display()));
+        return Err(format!("not a directory: {}", dir.display()));
     }
 
     let mut rel: Vec<PathBuf> = Vec::new();
@@ -252,7 +252,7 @@ pub fn ensure_grub_toolkit(assets: &Path) -> Result<Option<PathBuf>, String> {
         Ok(Some(dir))
     } else {
         Err(format!(
-            "{} thieu grub-mkimage/i386-pc sau khi giai nen",
+            "{} is missing grub-mkimage/i386-pc after extraction",
             dir.display()
         ))
     }
@@ -264,7 +264,7 @@ pub fn ensure_grub_toolkit(assets: &Path) -> Result<Option<PathBuf>, String> {
 fn extract_zip_to(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("zip hong: {e}"))?;
-    std::fs::create_dir_all(dest).map_err(|e| format!("tao {}: {e}", dest.display()))?;
+    std::fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
     for i in 0..zip.len() {
         let mut f = zip
             .by_index(i)
@@ -276,22 +276,22 @@ fn extract_zip_to(bytes: &[u8], dest: &Path) -> Result<(), String> {
             continue;
         }
         if rel.starts_with('/') || rel.split('/').any(|p| p.is_empty() || p == "..") {
-            return Err(format!("zip entry khong an toan: {raw}"));
+            return Err(format!("unsafe zip entry: {raw}"));
         }
         // Windows nhan `/` lam dau phan cach nen `join` la du.
         let out = dest.join(&rel);
         if f.is_dir() {
-            std::fs::create_dir_all(&out).map_err(|e| format!("tao {}: {e}", out.display()))?;
+            std::fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
             continue;
         }
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("tao {}: {e}", parent.display()))?;
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         let mut data = Vec::with_capacity(f.size() as usize);
         f.read_to_end(&mut data)
             .map_err(|e| format!("doc entry {raw}: {e}"))?;
-        std::fs::write(&out, data).map_err(|e| format!("ghi {}: {e}", out.display()))?;
+        std::fs::write(&out, data).map_err(|e| format!("write {}: {e}", out.display()))?;
     }
     Ok(())
 }
@@ -309,7 +309,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         } else if ty.is_file() {
             let r = p
                 .strip_prefix(root)
-                .map_err(|_| format!("{} nam ngoai {}", p.display(), root.display()))?;
+                .map_err(|_| format!("{} is outside {}", p.display(), root.display()))?;
             out.push(r.to_path_buf());
         }
     }
@@ -333,7 +333,7 @@ pub fn write_tree(files: &[MediaFile], out_dir: &Path) -> Result<usize, String> 
 /// Như [`write_tree`] nhưng **báo tiến độ** và **huỷ được** (job GUI nền).
 ///
 /// `tien_do(da_ghi, tong_file)` được gọi một lần với `(0, tong)` trước khi ghi
-/// và sau **mỗi** file ghi xong. Trả `true` ⇒ dừng ngay và trả `Err("da huy")`;
+/// và sau **mỗi** file ghi xong. Trả `true` ⇒ dừng ngay và trả `Err("cancelled")`;
 /// người gọi phân biệt huỷ với lỗi bằng cờ huỷ của chính mình. Chữ ký này giữ
 /// [`write_tree`] cũ nguyên hành vi (`|_, _| false`).
 pub fn write_tree_theo_doi<F>(
@@ -346,42 +346,42 @@ where
 {
     if out_dir.exists() {
         if !out_dir.is_dir() {
-            return Err(format!("{} khong phai thu muc", out_dir.display()));
+            return Err(format!("{} is not a directory", out_dir.display()));
         }
         let mut rd =
             std::fs::read_dir(out_dir).map_err(|e| format!("doc {}: {e}", out_dir.display()))?;
         if rd.next().is_some() {
             return Err(format!(
-                "thu muc dich khong rong: {} — xoa truoc khi dung",
+                "target directory is not empty: {} — delete it before use",
                 out_dir.display()
             ));
         }
     }
     let total = files.len();
     if tien_do(0, total) {
-        return Err("da huy".to_string());
+        return Err("cancelled".to_string());
     }
     let mut n = 0usize;
     for f in files {
         let rel = f
             .path
             .strip_prefix('/')
-            .ok_or_else(|| format!("duong dan trong anh phai bat dau `/`: {}", f.path))?;
+            .ok_or_else(|| format!("path inside the image must start with `/`: {}", f.path))?;
         if rel
             .split('/')
             .any(|c| c == ".." || c == "." || c.is_empty())
         {
-            return Err(format!("duong dan trong anh khong hop le: {}", f.path));
+            return Err(format!("path inside the image is invalid: {}", f.path));
         }
         if rel.contains('\\') {
-            return Err(format!("duong dan trong anh phai dung `/`: {}", f.path));
+            return Err(format!("path inside the image must use `/`: {}", f.path));
         }
         let dst = out_dir.join(rel);
         crate::fetch::write_atomic(&dst, &f.data)
-            .map_err(|e| format!("ghi {}: {e}", dst.display()))?;
+            .map_err(|e| format!("write {}: {e}", dst.display()))?;
         n += 1;
         if tien_do(n, total) {
-            return Err("da huy".to_string());
+            return Err("cancelled".to_string());
         }
     }
     Ok(n)
@@ -619,7 +619,7 @@ mod tests {
             dem >= 2
         })
         .unwrap_err();
-        assert_eq!(e, "da huy");
+        assert_eq!(e, "cancelled");
         assert!(d2.join("a.txt").is_file());
         assert!(
             !d2.join("b.txt").exists(),

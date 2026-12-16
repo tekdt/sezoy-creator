@@ -8,7 +8,7 @@ use super::RawDisk;
 
 /// Luôn lỗi: chưa có đường đã đo cho nền này.
 pub fn enumerate() -> Result<Vec<RawDisk>, String> {
-    Err("enumerator dia chua co cho nen nay (chi Windows/Linux)".to_string())
+    Err("disk enumerator is not available on this platform (Windows/Linux only)".to_string())
 }
 
 /// Nền khác: chưa có đường đo vị trí volume.

@@ -107,12 +107,12 @@ pub fn fix_dot_entries<D: Read + Write + Seek>(v: &mut D) -> Result<usize, Strin
     // --- Kiểm biên bắt buộc: trả lỗi rõ thay vì `failed to fill whole buffer` ---
     let pham_vi = |c: u64| -> Result<u64, String> {
         if c < 2 {
-            return Err(format!("cluster {c} nam trong vung reserved"));
+            return Err(format!("cluster {c} lies in the reserved region"));
         }
         let off = bp.data_start + (c - 2) * cs;
         if off + cs > limit {
             return Err(format!(
-                "cluster {c} vuot thiet bi (offset {off} + {cs} > {limit})"
+                "cluster {c} exceeds the device (offset {off} + {cs} > {limit})"
             ));
         }
         Ok(off)
@@ -147,7 +147,7 @@ pub fn fix_dot_entries<D: Read + Write + Seek>(v: &mut D) -> Result<usize, Strin
     while let Some(dir) = hang.pop() {
         da_consider += 1;
         if da_consider > 4096 {
-            return Err("cay thu muc qua sau (nghi vong lap)".into());
+            return Err("directory tree too deep (possible loop)".into());
         }
         let mut c = dir;
         loop {
@@ -231,7 +231,7 @@ pub fn fix_dot_entries<D: Read + Write + Seek>(v: &mut D) -> Result<usize, Strin
         moi[32..64].copy_from_slice(&dotdot);
         if 64 + keep.len() > moi.len() {
             return Err(format!(
-                "thu muc cluster {minh} co {} byte muc con — vuot 1 cluster",
+                "cluster directory {minh} has {} bytes of entries — exceeds 1 cluster",
                 keep.len()
             ));
         }

@@ -98,16 +98,16 @@ pub enum GhiError {
 impl core::fmt::Display for GhiError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            GhiError::KhongPhaiThietBi(d) => write!(f, "khong phai thiet bi: {d}"),
+            GhiError::KhongPhaiThietBi(d) => write!(f, "not a device: {d}"),
             GhiError::MoThatBai { path, reason_do } => {
-                write!(f, "mo {path} that bai: {reason_do}")
+                write!(f, "opening {path} failed: {reason_do}")
             }
-            GhiError::Io(m) => write!(f, "loi vao/ra: {m}"),
+            GhiError::Io(m) => write!(f, "I/O error: {m}"),
             GhiError::QuaNho { need, co } => {
-                write!(f, "noi dung {need} byte vuot phan vung {co} byte")
+                write!(f, "content of {need} bytes exceeds the {co}-byte partition")
             }
-            GhiError::Gpt(m) => write!(f, "bang phan vung: {m}"),
-            GhiError::Fat(m) => write!(f, "he thong file: {m}"),
+            GhiError::Gpt(m) => write!(f, "partition table: {m}"),
+            GhiError::Fat(m) => write!(f, "filesystem: {m}"),
         }
     }
 }
@@ -158,7 +158,7 @@ impl<D: Write + Seek> Write for VungPhanVung<D> {
         if con == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "ghi vuot ranh gioi phan vung",
+                "write past the partition boundary",
             ));
         }
         let n = buf.len().min(con as usize);
@@ -183,7 +183,7 @@ impl<D: Seek> Seek for VungPhanVung<D> {
         if moi < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "seek am trong phan vung",
+                "negative seek within the partition",
             ));
         }
         self.pos = moi as u64;
@@ -213,11 +213,11 @@ pub struct KetQua {
 /// sai**: rỗng, và kết thúc bằng dấu phân cách (thư mục).
 fn check_path(p: &str) -> Result<(), GhiError> {
     if p.is_empty() {
-        return Err(GhiError::KhongPhaiThietBi("duong dan rong".into()));
+        return Err(GhiError::KhongPhaiThietBi("empty path".into()));
     }
     if p.ends_with('/') || p.ends_with('\\') {
         return Err(GhiError::KhongPhaiThietBi(format!(
-            "{p} ket thuc bang dau phan cach — day la thu muc, khong phai thiet bi"
+            "{p} ends with a separator — this is a directory, not a device"
         )));
     }
     Ok(())
@@ -275,7 +275,7 @@ pub fn write_part_region_va_chain_build(
     let sector_count = part_region_bytes / SECTOR;
     let bat = gpt
         .find_first_place(sector_count)
-        .ok_or_else(|| GhiError::Gpt("khong tim duoc cho dat phan vung".into()))?;
+        .ok_or_else(|| GhiError::Gpt("could not find a place to put the partition".into()))?;
 
     gpt[1] = gptman::GPTPartitionEntry {
         partition_type_guid: ESP_TYPE_GUID,
@@ -326,13 +326,13 @@ fn write_fat16<D: Read + Write + Seek>(
         VungPhanVung::new(&mut *dev, offset, len).map_err(|e| GhiError::Io(e.to_string()))?,
         opts,
     )
-    .map_err(|e| GhiError::Fat(format!("dinh dang: {e}")))?;
+    .map_err(|e| GhiError::Fat(format!("format: {e}")))?;
 
     let fs = fatfs::FileSystem::new(
         VungPhanVung::new(&mut *dev, offset, len).map_err(|e| GhiError::Io(e.to_string()))?,
         fatfs::FsOptions::new(),
     )
-    .map_err(|e| GhiError::Fat(format!("mo lai: {e}")))?;
+    .map_err(|e| GhiError::Fat(format!("reopen: {e}")))?;
 
     // ⚠️ Khối BẮT BUỘC: `root_dir()` trả `Dir<'b, T>` **mượn** `fs`, nên
     // `fs.unmount()` (nhận `self` theo giá trị) không gọi được khi còn ai mượn.
@@ -350,14 +350,14 @@ fn write_fat16<D: Read + Write + Seek>(
                     Ok(x) => x,
                     Err(_) => tm
                         .open_dir(d)
-                        .map_err(|e| GhiError::Fat(format!("mo thu muc {d}: {e}")))?,
+                        .map_err(|e| GhiError::Fat(format!("open directory {d}: {e}")))?,
                 };
             }
             let mut fh = tm
                 .create_file(part[part.len() - 1])
-                .map_err(|e| GhiError::Fat(format!("tao {duong}: {e}")))?;
+                .map_err(|e| GhiError::Fat(format!("create {duong}: {e}")))?;
             fh.write_all(content)
-                .map_err(|e| GhiError::Fat(format!("ghi {duong}: {e}")))?;
+                .map_err(|e| GhiError::Fat(format!("write {duong}: {e}")))?;
             fh.flush()
                 .map_err(|e| GhiError::Fat(format!("flush {duong}: {e}")))?;
             so += 1;
@@ -403,7 +403,7 @@ pub fn read_back_count(path: &str, part_region_bytes_start: u64) -> Result<(usiz
     let (so, p) = gpt
         .iter()
         .find(|(_, p)| p.is_used())
-        .ok_or_else(|| GhiError::Gpt("khong co phan vung nao".into()))?;
+        .ok_or_else(|| GhiError::Gpt("no partitions".into()))?;
     let _ = so;
     let offset = p.starting_lba * SECTOR;
     let len = (p.ending_lba - p.starting_lba + 1) * SECTOR;

@@ -135,15 +135,15 @@ impl fmt::Display for SectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SectorError::QuaNho(b) => {
-                write!(f, "kich thuoc sector {b} < {MIN}")
+                write!(f, "sector size {b} < {MIN}")
             }
             SectorError::QuaLon(b) => {
-                write!(f, "kich thuoc sector {b} > {MAX}")
+                write!(f, "sector size {b} > {MAX}")
             }
             SectorError::KhongPhaiLuyThua2(b) => write!(
                 f,
-                "kich thuoc sector {b} khong phai luy thua cua 2 \
-                 (520/528 la SAS data-integrity, khong dung duoc)"
+                "sector size {b} is not a power of 2 \
+                 (520/528 is SAS data-integrity, unsupported)"
             ),
         }
     }

@@ -103,8 +103,8 @@ impl DataFs {
             DataFs::Ext4 => (true, "module ext4fs"),
             DataFs::Ntfs => (true, "module ntfs"),
             DataFs::HfsPlus => (true, "module hfsplus"),
-            DataFs::Apfs => (false, "chua co module apfs"),
-            DataFs::Raw => (true, "khong dinh dang"),
+            DataFs::Apfs => (false, "no apfs module"),
+            DataFs::Raw => (true, "not formatted"),
         }
     }
 
@@ -119,43 +119,43 @@ impl DataFs {
         let linux = cfg!(target_os = "linux");
 
         match self {
-            DataFs::Fat32 => (true, "tuong thich ca ba nen (vfat/exFAT driver)"),
-            DataFs::Exfat => (true, "ca ba nen doc/ghi duoc (Linux in-kernel)"),
+            DataFs::Fat32 => (true, "compatible with all three platforms (vfat/exFAT driver)"),
+            DataFs::Exfat => (true, "all three platforms read/write it (Linux in-kernel)"),
             // Owner chot: MOI nen tang deu thay dinh dang nay. Ly do: USB ext4
             // van cam duoc vao Windows/macOS (qua driver ben thu ba), va nguoi
             // dung co the muon chuan bi USB cho may khac.
-            DataFs::Ext4 => (true, "Linux native; Windows/macOS can driver ben thu ba"),
+            DataFs::Ext4 => (true, "Linux native; Windows/macOS need a third-party driver"),
             DataFs::Ntfs => {
                 if win {
-                    (true, "Windows ghi day du; macOS CHI DOC")
+                    (true, "Windows reads/writes fully; macOS READ-ONLY")
                 } else if linux {
                     (
                         false,
-                        "Linux co ntfs3 nhung journaling chua du chin cho du lieu nguoi dung",
+                        "Linux has ntfs3 but its journaling is not mature enough for user data",
                     )
                 } else if mac {
-                    (false, "macOS chi doc NTFS, khong ghi duoc")
+                    (false, "macOS is read-only for NTFS, cannot write")
                 } else {
-                    (false, "nen tang khong ho tro NTFS")
+                    (false, "the platform does not support NTFS")
                 }
             }
             DataFs::Apfs => {
                 if mac {
-                    (true, "dinh dang mac dinh cua macOS")
+                    (true, "macOS default filesystem")
                 } else {
-                    (false, "APFS chi macOS doc/ghi duoc")
+                    (false, "APFS is read/write only on macOS")
                 }
             }
             DataFs::HfsPlus => {
                 if mac {
-                    (true, "macOS cu; macOS moi van doc duoc")
+                    (true, "old macOS; newer macOS can still read it")
                 } else if linux {
-                    (false, "Linux chi doc HFS+, khong dinh dang duoc")
+                    (false, "Linux is read-only for HFS+, cannot format")
                 } else {
-                    (false, "Windows khong doc duoc HFS+")
+                    (false, "Windows cannot read HFS+")
                 }
             }
-            DataFs::Raw => (true, "khong dinh dang — nguoi dung tu xu ly"),
+            DataFs::Raw => (true, "not formatted — the user handles it"),
         }
     }
 }
@@ -200,10 +200,10 @@ impl core::fmt::Display for DataFsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             DataFsError::KhongHoToNen { ma, reason_do } => {
-                write!(f, "dinh dang {ma} khong dung duoc o day: {reason_do}")
+                write!(f, "filesystem {ma} is not usable here: {reason_do}")
             }
-            DataFsError::ChuaCaiDat(m) => write!(f, "chua cai dat dinh dang {m}"),
-            DataFsError::DinhDang(m) => write!(f, "dinh dang that bai: {m}"),
+            DataFsError::ChuaCaiDat(m) => write!(f, "could not set up filesystem {m}"),
+            DataFsError::DinhDang(m) => write!(f, "format failed: {m}"),
         }
     }
 }
@@ -267,13 +267,13 @@ fn determine_form_fat32<D: Write + Seek + std::io::Read>(
     const GB32: u64 = 32 * 1024 * 1024 * 1024;
     if bytes > GB32 {
         return Err(DataFsError::DinhDang(format!(
-            "FAT32 toi da 32 GB (phan vung {:.1} GB) — dung exFAT",
+            "FAT32 maxes out at 32 GB (partition {:.1} GB) — use exFAT",
             bytes as f64 / 1e9
         )));
     }
     if bytes < 64 * 1024 * 1024 {
         return Err(DataFsError::DinhDang(format!(
-            "FAT32 can >= 64 MB (phan vung {:.0} MB)",
+            "FAT32 needs >= 64 MB (partition {:.0} MB)",
             bytes as f64 / 1e6
         )));
     }
@@ -288,7 +288,7 @@ fn determine_form_fat32<D: Write + Seek + std::io::Read>(
         n[i] = c.to_ascii_uppercase() as u8;
     }
     let region = crate::ghidja::VungPhanVung::new(&mut *f, offset, bytes)
-        .map_err(|e| DataFsError::DinhDang(format!("cua so byte: {e}")))?;
+        .map_err(|e| DataFsError::DinhDang(format!("byte window: {e}")))?;
     let opts = fatfs::FormatVolumeOptions::new()
         .fat_type(fatfs::FatType::Fat32)
         .bytes_per_sector(512)

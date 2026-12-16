@@ -40,14 +40,14 @@ pub enum ExecError {
 impl core::fmt::Display for ExecError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            ExecError::Gate(e) => write!(f, "cong an toan chan: {e}"),
+            ExecError::Gate(e) => write!(f, "safety gate blocked: {e}"),
             ExecError::WriteFailed { device, reason } => {
-                write!(f, "ghi {device} that bai: {reason}")
+                write!(f, "writing {device} failed: {reason}")
             }
             ExecError::CommandFailed { command, status } => {
-                write!(f, "lenh that bai ({status}): {command}")
+                write!(f, "command failed ({status}): {command}")
             }
-            ExecError::Unsupported(m) => write!(f, "chua ho tro: {m}"),
+            ExecError::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
@@ -90,7 +90,7 @@ fn boot_entry_legacy_bios(
 ) -> Result<(), ExecError> {
     let Some(mount) = boot_entry_mount(&script.device_path) else {
         return Err(ExecError::Unsupported(
-            "khong suy duoc diem gan cua media — khong ghi mu".to_string(),
+            "cannot determine the media mount point — refusing a blind write".to_string(),
         ));
     };
     // Rỗng ⇒ diem mac dinh. Giu duong dung tay (test/duong cu) khong phai sua.
@@ -101,7 +101,7 @@ fn boot_entry_legacy_bios(
     };
     let timeout = timeout_seconds.max(1);
     rep.steps.push(format!(
-        "them entry Legacy BIOS (bootsector) tro {mount}{}; timeout {timeout}s",
+        "add Legacy BIOS entry (bootsector) pointing to {mount}{}; timeout {timeout}s",
         path.trim_start_matches('\\')
     ));
     if dry_run {
@@ -128,7 +128,7 @@ fn boot_entry_legacy_bios(
     ];
     if run(&check).is_err() {
         return Err(ExecError::Unsupported(format!(
-            "thieu file boot sector {full} tren volume dich — khong tao entry hong"
+            "missing boot-sector file {full} on the target volume — not creating a broken entry"
         )));
     }
     // (1) Tao entry `bootsector` (khong phai bootapp: BIOS nap raw sector).
@@ -148,7 +148,7 @@ fn boot_entry_legacy_bios(
     })?;
     let guid = boot_entry_guid(&out).ok_or_else(|| ExecError::CommandFailed {
         command: create.join(" "),
-        status: format!("khong doc duoc GUID trong output: {}", out.trim()),
+        status: format!("cannot read GUID from output: {}", out.trim()),
     })?;
     let braced = format!("{{{guid}}}");
     // (2) Tro entry toi volume da chep + file boot sector cua media.
@@ -237,7 +237,7 @@ pub fn execute(
 
     // --- 0. Cổng đầu: xác minh trước khi làm bất cứ gì ------------------
     let before = probe().ok_or(ExecError::Unsupported(
-        "khong doc duoc trang thai thiet bi — dung, khong ghi".to_string(),
+        "cannot read device state — stopping, not writing".to_string(),
     ))?;
     writer::final_gate(script, &before).map_err(ExecError::Gate)?;
     rep.steps.push(format!(
@@ -250,7 +250,7 @@ pub fn execute(
         // Kiểm LẠI ngay trước bước phá huỷ: ghi bảng phân vùng xoá dấu hiệu
         // phân vùng cũ, nên trạng thái đọc lúc đầu không đủ để tin.
         let now = probe().ok_or(ExecError::Unsupported(
-            "mat trang thai thiet bi truoc buoc pha huy — dung".to_string(),
+            "lost device state before the destructive step — stopping".to_string(),
         ))?;
         writer::final_gate(script, &now).map_err(ExecError::Gate)?;
         exec_action(a, script, run, write, dry_run, &mut rep)?;
@@ -281,7 +281,7 @@ fn exec_action(
     match a {
         WriteAction::TaoPhanVungRoiGhi { partition_bytes } => {
             rep.steps.push(format!(
-                "tao GPT + phan vung {} byte + ghi noi dung QUA OFFSET (khong ky tu o dia)",
+                "create GPT + {} byte partition + write content VIA OFFSET (no on-disk signature)",
                 partition_bytes
             ));
             if dry_run {
@@ -296,7 +296,7 @@ fn exec_action(
             // `Sidecar` — chep cay file media vao volume DA GAN. Khong tao bang
             // phan vung, khong ghi sector 0 (`OD-171`).
             rep.steps
-                .push(format!("ghi ke vao volume {mount} (khong format)"));
+                .push(format!("sidecar write to volume {mount} (no format)"));
             if dry_run {
                 return Ok(());
             }
@@ -354,7 +354,7 @@ fn exec_action(
             #[cfg(target_os = "linux")]
             {
                 rep.steps.push(format!(
-                    "boot entry UEFI bang efibootmgr tren disk {disk_number}"
+                    "UEFI boot entry via efibootmgr on disk {disk_number}"
                 ));
                 if dry_run {
                     return Ok(());
@@ -399,12 +399,12 @@ fn exec_action(
                 let _ = disk_number;
                 let Some(mount) = boot_entry_mount(&script.device_path) else {
                     return Err(ExecError::Unsupported(
-                        "khong suy duoc diem gan cua media — khong ghi mu".to_string(),
+                        "cannot determine the media mount point — refusing a blind write".to_string(),
                     ));
                 };
                 let timeout = (*timeout_seconds).max(1);
                 rep.steps.push(format!(
-                    "them entry Creator tro {mount}{efi} (sau Windows), timeout {timeout}s"
+                    "add Creator entry pointing to {mount}{efi} (after Windows), timeout {timeout}s"
                 ));
                 if dry_run {
                     return Ok(());
@@ -443,7 +443,7 @@ fn exec_action(
                 })?;
                 let guid = boot_entry_guid(&out).ok_or_else(|| ExecError::CommandFailed {
                     command: copy.join(" "),
-                    status: format!("khong doc duoc GUID trong output: {}", out.trim()),
+                    status: format!("cannot read GUID from output: {}", out.trim()),
                 })?;
                 // (2) Tro entry toi volume da chep + file EFI cua media. Hai lenh
                 // RIENG (khong gop) de thong bao loi chi dung tham so hong.
@@ -1256,7 +1256,7 @@ mod tests {
         };
         let write = |_d: &str, _n: u64| Ok(());
         let e = execute(&s, &probe, &run, &write, false).unwrap_err();
-        assert!(e.to_string().contains("boot sector"), "{e}");
+        assert!(e.to_string().contains("boot-sector"), "{e}");
         let joined = spy.cmds.borrow().join("\n");
         assert!(
             !joined.contains("/create"),

@@ -68,9 +68,9 @@ impl Fat16Layout {
     /// `reserved=1`, `nfats=2`, `root_ents=512`, `spc=4`.
     pub fn for_size(total_bytes: u64) -> Result<Self, String> {
         let total_sectors = u32::try_from(total_bytes / SECTOR as u64)
-            .map_err(|_| format!("anh qua lon: {total_bytes} B"))?;
+            .map_err(|_| format!("image too large: {total_bytes} B"))?;
         if total_sectors < 1024 {
-            return Err(format!("anh qua nho: {total_sectors} sector (can >= 1024)"));
+            return Err(format!("image too small: {total_sectors} sectors (need >= 1024)"));
         }
         let reserved_sectors: u16 = 1;
         let num_fats: u8 = 2;
@@ -83,7 +83,7 @@ impl Fat16Layout {
             let data_start =
                 reserved_sectors as u32 + num_fats as u32 * fat_sectors as u32 + root_sectors;
             if data_start >= total_sectors {
-                return Err(format!("anh qua nho cho FAT16: {total_sectors} sector"));
+                return Err(format!("image too small for FAT16: {total_sectors} sectors"));
             }
             let n = (total_sectors - data_start) / sectors_per_cluster as u32;
             let need = (n as u64 * 2).div_ceil(SECTOR as u64);
@@ -92,8 +92,8 @@ impl Fat16Layout {
                 // FAT16 hop le trong [4085, 65524] cluster (Microsoft FAT spec).
                 if !(4085..=65524).contains(&cluster_count) {
                     return Err(format!(
-                        "FAT16 can 4085..65524 cluster, anh cho {cluster_count} \
-                         (doi kich thuoc anh hoac dung FAT32 — chua ho tro)"
+                        "FAT16 needs 4085..65524 clusters, the image gives {cluster_count} \
+                         (change the image size or use FAT32 — not supported yet)"
                     ));
                 }
                 return Ok(Fat16Layout {
@@ -389,7 +389,7 @@ pub fn build_fat16(total_bytes: u64, files: &[MediaFile]) -> Result<Vec<u8>, Str
     for f in &sorted {
         let (clus, _) = b.alloc(&f.data);
         if clus == 0xFFFF {
-            return Err(format!("het cho trong FAT cho {}", f.path));
+            return Err(format!("out of FAT space for {}", f.path));
         }
         file_clus.push((f.path.clone(), clus, f.data.len() as u32));
     }
@@ -450,7 +450,7 @@ pub fn build_fat16(total_bytes: u64, files: &[MediaFile]) -> Result<Vec<u8>, Str
         }
         let (c, _) = b.alloc(&full);
         if c == 0xFFFF {
-            return Err(format!("het cho trong FAT cho thu muc {d}"));
+            return Err(format!("out of FAT space for directory {d}"));
         }
         clus_of.push((d.clone(), c));
     }
@@ -500,7 +500,7 @@ pub fn build_fat16(total_bytes: u64, files: &[MediaFile]) -> Result<Vec<u8>, Str
 /// auto-mount (bằng chứng ARM64 trong `SECURITY_HARDENING_PROGRESS.md` dòng 112).
 pub fn wrap_in_mbr(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
     if !fat.len().is_multiple_of(SECTOR) {
-        return Err("anh FAT khong la boi so sector 512".into());
+        return Err("FAT image is not a multiple of 512-byte sectors".into());
     }
     let sectors = (fat.len() / SECTOR) as u32;
     let mbr_bytes = start_lba as usize * SECTOR;
@@ -539,7 +539,7 @@ pub fn wrap_in_mbr(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
 pub fn wrap_in_gpt(fat: &[u8], start_lba: u32) -> Result<Vec<u8>, String> {
     use crate::table::gpt;
     if !fat.len().is_multiple_of(SECTOR) {
-        return Err("anh FAT khong la boi so sector 512".into());
+        return Err("FAT image is not a multiple of 512-byte sectors".into());
     }
     // EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
     const ESP_GUID: [u8; 16] = [
@@ -634,17 +634,17 @@ pub fn wrap_in_gpt_legacy(fat: &[u8], core: &[u8], boot_img: &[u8]) -> Result<Ve
     use crate::legacy::{patch_blocklist, patch_boot_img};
     use crate::table::gpt;
     if !fat.len().is_multiple_of(SECTOR) {
-        return Err("anh FAT khong la boi so sector 512".into());
+        return Err("FAT image is not a multiple of 512-byte sectors".into());
     }
     if boot_img.len() != 512 {
-        return Err(format!("boot.img phai 512 byte, nhan {}", boot_img.len()));
+        return Err(format!("boot.img must be 512 bytes, got {}", boot_img.len()));
     }
     let core_sectors = (core.len().div_ceil(SECTOR)) as u64;
     const BIOS_LBA: u64 = DEFAULT_PART_START_LBA as u64; // 2048
     const BIOS_N: u64 = 2048; // 1024 KiB — đủ cho core.img i386-pc
     if core_sectors > BIOS_N {
         return Err(format!(
-            "core.img {core_sectors} sector vuot phan vung BIOS Boot {BIOS_N}"
+            "core.img {core_sectors} sectors exceed the BIOS Boot partition {BIOS_N}"
         ));
     }
     let esp_lba = BIOS_LBA + BIOS_N; // 3072

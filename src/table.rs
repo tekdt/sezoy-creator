@@ -204,7 +204,7 @@ pub fn lba_to_chs(lba: u64) -> (u8, u8, u8) {
 pub fn build_mbr(entries: &[MbrEntry]) -> Result<Vec<u8>, String> {
     if entries.len() > 4 {
         return Err(format!(
-            "MBR chi co 4 phan vung so cap, nhan {} — dung GPT",
+            "MBR has only 4 primary partitions, got {} — use GPT",
             entries.len()
         ));
     }
@@ -409,7 +409,7 @@ mod tests {
         assert!(build_mbr(&[e; 4]).is_ok());
         let err = build_mbr(&[e; 5]);
         assert!(err.is_err(), "5 entry phai bi tu choi");
-        assert!(err.unwrap_err().contains("4 phan vung"));
+        assert!(err.unwrap_err().contains("4 primary partitions"));
     }
 
     /// Entry ghi vào đúng offset 446 + i*16, và byte 510/511 = 55 AA.

@@ -348,7 +348,7 @@ struct AuthArgs {
 fn next_val<'a>(args: &'a [String], i: usize, key: &str) -> Result<&'a str, String> {
     args.get(i + 1)
         .map(|s| s.as_str())
-        .ok_or_else(|| format!("thieu gia tri cho {key}"))
+        .ok_or_else(|| format!("missing value for {key}"))
 }
 
 fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
@@ -436,7 +436,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             "--connect-timeout" => {
                 spec.connect_timeout_sec = next_val(args, i, key)?
                     .parse()
-                    .map_err(|_| "connect-timeout khong phai so".to_string())?;
+                    .map_err(|_| "connect-timeout is not a number".to_string())?;
                 i += 2;
             }
             "--tls-min-version" => {
@@ -455,9 +455,9 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         }
     }
     Ok(AuthArgs {
-        base_url: base_url.ok_or("thieu --base-url")?,
-        label: label.ok_or("thieu --label")?,
-        out_dir: out_dir.ok_or("thieu --out-dir")?,
+        base_url: base_url.ok_or("missing --base-url")?,
+        label: label.ok_or("missing --label")?,
+        out_dir: out_dir.ok_or("missing --out-dir")?,
         account,
         saas_slug,
         password_file,
@@ -475,14 +475,14 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
 fn read_password(file: Option<&str>, stdin: bool) -> Result<String, String> {
     let raw = match (file, stdin) {
         (Some(p), _) => {
-            std::fs::read_to_string(p).map_err(|e| format!("khong doc duoc {p}: {e}"))?
+            std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?
         }
         (None, true) => {
             use std::io::Read as _;
             let mut s = String::new();
             std::io::stdin()
                 .read_to_string(&mut s)
-                .map_err(|e| format!("doc stdin loi: {e}"))?;
+                .map_err(|e| format!("reading stdin failed: {e}"))?;
             s
         }
         (None, false) => return Err("missing --password-file or --password-stdin".to_string()),
@@ -814,7 +814,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
             *i += 1;
             args.get(*i)
                 .cloned()
-                .ok_or_else(|| format!("{k} thieu gia tri"))
+                .ok_or_else(|| format!("{k} missing value"))
         };
         match k {
             "--target" => a.target = v(&mut i)?,
@@ -825,7 +825,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 let raw = v(&mut i)?;
                 let (sub, dir) = raw
                     .split_once('=')
-                    .ok_or_else(|| format!("--grub-modules can dang <sub>=<dir>, nhan `{raw}`"))?;
+                    .ok_or_else(|| format!("--grub-modules needs the form <sub>=<dir>, got `{raw}`"))?;
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
@@ -848,7 +848,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.boot_timeout = Some(
                     v(&mut i)?
                         .parse::<u32>()
-                        .map_err(|_| "--boot-timeout phai la so nguyen (giay)".to_string())?,
+                        .map_err(|_| "--boot-timeout must be an integer (seconds)".to_string())?,
                 )
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -910,7 +910,7 @@ fn validate_auth_base(url: &str) -> Result<(), String> {
     }
     let Some(rest) = lower.strip_prefix("http://") else {
         return Err(format!(
-            "--auth-base-url phai la http:// hoac https://, nhan `{url}`"
+            "--auth-base-url must be http:// or https://, got `{url}`"
         ));
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -920,8 +920,8 @@ fn validate_auth_base(url: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "--auth-base-url: `http://{host}` khong duoc phep — http:// chi cho {:?} \
-             (iPXE BIOS khong co TLS; host khac phai https)",
+            "--auth-base-url: `http://{host}` is not allowed — http:// is only for {:?} \
+             (iPXE BIOS has no TLS; other hosts must use https)",
             AUTH_BASE_HTTP_ALLOWLIST
         ))
     }
@@ -930,15 +930,15 @@ fn validate_auth_base(url: &str) -> Result<(), String> {
 fn presence_text(p: &sezoy_creator::assets::Presence) -> String {
     use sezoy_creator::assets::Presence;
     match p {
-        Presence::Missing => "khong co file".to_string(),
+        Presence::Missing => "no file".to_string(),
         Presence::Corrupt { actual_sha256 } => {
             format!(
-                "sai sha256 (thuc: {})",
+                "wrong sha256 (actual: {})",
                 &actual_sha256[..16.min(actual_sha256.len())]
             )
         }
         Presence::Good => "ok".to_string(),
-        Presence::NotPinned => "chua ghim hash".to_string(),
+        Presence::NotPinned => "hash not pinned".to_string(),
     }
 }
 
@@ -973,7 +973,7 @@ fn cmd_fetch_assets(args: &[String]) -> ExitCode {
             *i += 1;
             args.get(*i)
                 .cloned()
-                .ok_or_else(|| format!("{k} thieu gia tri"))
+                .ok_or_else(|| format!("{k} missing value"))
         };
         let r = match k {
             "--assets-dir" => val(&mut i).map(|v| assets_dir = Some(v)),
@@ -1246,7 +1246,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             }
             Some(eng)
         }
-        _ => unreachable!("parse_media_args da bat cap --base-url/--client-config"),
+        _ => unreachable!("parse_media_args already handles --base-url/--client-config"),
     };
 
     // 5. Lap noi dung (ham thuan) — DUNG CHUNG voi GUI qua `mediabuild::lap`
@@ -1424,7 +1424,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
 /// bootsector: entry Legacy vẫn được tạo nhưng `executor` sẽ từ chối vì file
 /// không tồn tại — đúng hướng an toàn (không tạo mục menu chết).
 fn legacy_boot_code(a: &MediaArgs) -> Result<Vec<u8>, String> {
-    let dir = a.grub_toolkit.as_deref().ok_or("thieu --grub-toolkit")?;
+    let dir = a.grub_toolkit.as_deref().ok_or("missing --grub-toolkit")?;
     let boot = sezoy_creator::mkimage::Toolkit::new(dir)
         .boot_img_440()
         .map_err(|e| e.to_string())?;

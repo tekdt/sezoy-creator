@@ -357,7 +357,7 @@ where
     // `create_media` giu nguyen bat bien "luon tao bang phan vung".
     if yc.intent == crate::device::Intent::Sidecar {
         let Some(mount) = yc.mount.as_deref() else {
-            let e = WorkflowError::Loi("Sidecar thieu volume dich".to_string());
+            let e = WorkflowError::Loi("Sidecar is missing the target volume".to_string());
             store.dat_loi(&e.to_string());
             return Err(e);
         };
@@ -460,11 +460,11 @@ fn tao_boot_entry(
         })
     };
     let run = |c: &[String]| -> Result<String, String> {
-        let (prog, args) = c.split_first().ok_or("lenh rong")?;
+        let (prog, args) = c.split_first().ok_or("empty command")?;
         let out = std::process::Command::new(prog)
             .args(args)
             .output()
-            .map_err(|e| format!("chay {prog}: {e}"))?;
+            .map_err(|e| format!("run {prog}: {e}"))?;
         if out.status.success() {
             store.dat_tien_do_cay(1, 1);
             // `bcdedit /create` in GUID ra stdout — phai chuyen tiep, khong nuot.
@@ -495,7 +495,7 @@ pub fn tao_boot_entry_sau_khi_chep(
     firmware: Option<crate::bootplan::Firmware>,
 ) -> Result<(), String> {
     if crate::executor::boot_entry_mount(mount).is_none() {
-        return Err("chua ho tro: khong suy duoc diem gan cua media — khong ghi mu".to_string());
+        return Err("unsupported: cannot determine the media mount point — refusing a blind write".to_string());
     }
     let store = JobStore::moi(CheDo::GhiDia);
     voi_cho_phep_boot_entry(|| tao_boot_entry(mount, timeout_seconds, arch, firmware, &store))
@@ -540,11 +540,11 @@ fn tao_boot_entry(
         })
     };
     let run = |c: &[String]| -> Result<String, String> {
-        let (prog, args) = c.split_first().ok_or("lenh rong")?;
+        let (prog, args) = c.split_first().ok_or("empty command")?;
         let out = std::process::Command::new(prog)
             .args(args)
             .output()
-            .map_err(|e| format!("chay {prog}: {e}"))?;
+            .map_err(|e| format!("run {prog}: {e}"))?;
         if out.status.success() {
             store.dat_tien_do_cay(1, 1);
             // `bcdedit /create` in GUID ra stdout — phai chuyen tiep, khong nuot.
@@ -572,7 +572,7 @@ fn tao_boot_entry(
 pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result<(), String> {
     let name = rel.trim_start_matches(['\\', '/']);
     if name.is_empty() || name.split(['\\', '/']).any(|c| c == ".." || c == ".") {
-        return Err(format!("duong dan bootsector khong hop le: {rel}"));
+        return Err(format!("invalid bootsector path: {rel}"));
     }
     let dst = std::path::Path::new(mount).join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
     // --- 1. core.img: đổi cluster -> LBA sector, gộp mảnh, vá blocklist ---
@@ -580,13 +580,13 @@ pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result
     let mut core =
         std::fs::read(&core_path).map_err(|e| format!("doc {}: {e}", core_path.display()))?;
     let core_at = crate::diskprobe::file_clusters(&core_path)
-        .ok_or_else(|| format!("khong suy duoc vi tri cluster cua {}", core_path.display()))?;
+        .ok_or_else(|| format!("cannot determine the cluster position of {}", core_path.display()))?;
     // Lấy cluster size từ FILESYSTEM, không suy từ khoảng cách hai cluster
     // (file phân mảnh cho số sai ⇒ blocklist sai).
     let cluster_bytes = crate::diskprobe::cluster_bytes_of(mount)
         .filter(|b| *b >= 512 && b % 512 == 0)
         .or_else(|| cluster_step(&core_at))
-        .ok_or_else(|| "khong doc duoc cluster size cua volume".to_string())?;
+        .ok_or_else(|| "cannot read the volume cluster size".to_string())?;
     // `file_clusters` trả offset byte của TỪNG cluster ⇒ mỗi cluster phủ
     // `cluster_bytes / 512` sector. Bỏ sector 0 của file (boot.img nạp riêng).
     let sector_trong_cluster = cluster_bytes / 512;
@@ -599,7 +599,7 @@ pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result
     // Chỉ giữ đúng số sector của file (cluster cuối có thể dư).
     lba_theo_sector.truncate((core.len() as u64).div_ceil(512) as usize);
     if lba_theo_sector.is_empty() {
-        return Err(format!("{} rong", core_path.display()));
+        return Err(format!("{} is empty", core_path.display()));
     }
     let lba_core = lba_theo_sector.remove(0);
     let manh = crate::legacy::gop_manh(&lba_theo_sector).map_err(|e| e.to_string())?;
@@ -616,28 +616,28 @@ pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .open(&core_path)
-            .map_err(|e| format!("mo ghi {}: {e}", core_path.display()))?;
+            .map_err(|e| format!("open for write {}: {e}", core_path.display()))?;
         f.seek(SeekFrom::Start(0))
             .map_err(|e| format!("seek {}: {e}", core_path.display()))?;
         f.write_all(&core)
-            .map_err(|e| format!("ghi {}: {e}", core_path.display()))?;
+            .map_err(|e| format!("write {}: {e}", core_path.display()))?;
         f.sync_all()
             .map_err(|e| format!("sync {}: {e}", core_path.display()))?;
     }
     // Đo LẠI vị trí sau khi ghi: nếu NTFS vẫn dời file thì LBA đã vá là SAI —
     // dừng, KHÔNG tạo entry trỏ nhầm (mục menu chết).
     let sau = crate::diskprobe::file_clusters(&core_path)
-        .ok_or_else(|| format!("khong do lai duoc vi tri {}", core_path.display()))?;
+        .ok_or_else(|| format!("cannot re-measure position of {}", core_path.display()))?;
     if sau.first().map(|b| b / 512) != Some(lba_core) {
         return Err(format!(
-            "core.img doi cho sau khi va (LBA {lba_core} -> {:?}) — blocklist se tro sai",
+            "core.img moved after patching (LBA {lba_core} -> {:?}) — the blocklist will point to the wrong place",
             sau.first().map(|b| b / 512)
         ));
     }
     // --- 2. File bootsector: dựng với LBA thật, ghi đè bản mồi ---
     let bootsector =
         crate::legacy::bootsector_cho_core_file(boot_code, lba_core).map_err(|e| e.to_string())?;
-    std::fs::write(&dst, &bootsector).map_err(|e| format!("ghi {name}: {e}"))?;
+    std::fs::write(&dst, &bootsector).map_err(|e| format!("write {name}: {e}"))?;
     Ok(())
 }
 
@@ -666,31 +666,31 @@ fn chep_vao_volume(
     store: &JobStore,
 ) -> Result<(), String> {
     if files.is_empty() {
-        return Err("khong co file nao de ghi ke".to_string());
+        return Err("no file to write as sidecar".to_string());
     }
     let root = std::path::Path::new(mount);
     if !root.is_dir() {
-        return Err(format!("volume {mount} khong ton tai hoac chua gan"));
+        return Err(format!("volume {mount} does not exist or is not mounted"));
     }
     let total = files.len();
     let mut da = 0usize;
     for (path, data) in files {
         if store.bi_huy() {
-            return Err("da huy".to_string());
+            return Err("cancelled".to_string());
         }
         let rel = path.trim_start_matches('/');
         if rel.is_empty() || rel.split('/').any(|c| c == ".." || c == ".") {
-            return Err(format!("duong dan khong hop le: {path}"));
+            return Err(format!("invalid path: {path}"));
         }
         let dst = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         // Chốt chống trốn: đường dẫn đích phải nằm DƯỚI volume.
         if !dst.starts_with(root) {
-            return Err(format!("duong dan ra ngoai volume: {path}"));
+            return Err(format!("path escapes the volume: {path}"));
         }
         if let Some(dir) = dst.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("tao {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
-        std::fs::write(&dst, data).map_err(|e| format!("ghi {}: {e}", dst.display()))?;
+        std::fs::write(&dst, data).map_err(|e| format!("write {}: {e}", dst.display()))?;
         da += 1;
         store.dat_tien_do_cay(da, total);
     }
@@ -1145,7 +1145,7 @@ mod tests {
             assert!(
                 msg.contains("SEZOY_ALLOW_BOOT_ENTRY")
                     || msg.contains("{bootmgr}")
-                    || msg.contains("khong suy duoc diem gan"),
+                    || msg.contains("cannot determine the media mount point"),
                 "ly do tu choi phai ro: {msg}"
             );
         }
@@ -1186,7 +1186,7 @@ mod tests {
         let mut gia = DiaGia::moi(4096);
         let e = chay_ghi_dia(&store, &mut gia, &yc).unwrap_err();
         assert!(
-            e.to_string().contains("khong hop le") || e.to_string().contains("ngoai"),
+            e.to_string().contains("invalid") || e.to_string().contains("escapes"),
             "{e}"
         );
         assert!(

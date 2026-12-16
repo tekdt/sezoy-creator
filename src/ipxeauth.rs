@@ -148,20 +148,20 @@ pub fn check_contract(phase1: &str, saas_response: &str, auth: &SaasAuth) -> Vec
     let mut v = Vec::new();
     let a = auth.auth_url();
     if !phase1.contains(&a) {
-        v.push(format!("phase1 khong tro toi dich vu xac thuc ({a})"));
+        v.push(format!("phase1 does not point to the auth service ({a})"));
     }
     // Pha 1 KHONG duoc tro thang toi SEZOY (bo qua xac thuc).
     if phase1.contains("/sezoy/") {
-        v.push("phase1 tro toi SEZOY — BO QUA xac thuc".to_string());
+        v.push("phase1 points to SEZOY — SKIP authentication".to_string());
     }
     // Phan hoi cua dich vu xac thuc PHAI tro toi SEZOY.
     if !saas_response.contains("/sezoy/") {
-        v.push("phan hoi khong tro toi SEZOY".to_string());
+        v.push("the response does not point to SEZOY".to_string());
     }
     // Va KHONG duoc tro lai chinh dich vu xac thuc (vong lap / no phuc vu boot).
     let saas_host = auth.saas_base.trim_end_matches('/');
     if saas_response.contains(&format!("chain {saas_host}")) {
-        v.push("phan hoi tro lai chinh dich vu xac thuc — no KHONG phuc vu boot".to_string());
+        v.push("the response points back to the auth service itself — it does NOT serve boot".to_string());
     }
     v
 }
@@ -263,7 +263,7 @@ mod tests {
         let bad = "#!ipxe\nchain http://198.51.100.7/sezoy/phase1.ipxe\n";
         let r = render_saas_response("http://198.51.100.7", DEFAULT_SEZOY_PHASE1_PATH);
         let v = check_contract(bad, &r, &a);
-        assert!(v.iter().any(|s| s.contains("BO QUA xac thuc")), "{v:?}");
+        assert!(v.iter().any(|s| s.contains("SKIP authentication")), "{v:?}");
     }
 
     #[test]
@@ -274,7 +274,7 @@ mod tests {
         let bad = "#!ipxe\nchain https://saas.tekdt.org/sezoy/phase1.ipxe\n";
         let v = check_contract(&p1, bad, &a);
         assert!(
-            v.iter().any(|s| s.contains("KHONG phuc vu boot")),
+            v.iter().any(|s| s.contains("does NOT serve boot")),
             "phai bat duoc dich vu phuc vu boot: {v:?}"
         );
     }
@@ -285,7 +285,7 @@ mod tests {
         let p1 = render_phase1(&a);
         let bad = "#!ipxe\necho nothing\n";
         let v = check_contract(&p1, bad, &a);
-        assert!(v.iter().any(|s| s.contains("khong tro toi SEZOY")), "{v:?}");
+        assert!(v.iter().any(|s| s.contains("does not point to SEZOY")), "{v:?}");
     }
 
     #[test]

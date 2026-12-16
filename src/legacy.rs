@@ -127,26 +127,26 @@ impl core::fmt::Display for LegacyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             LegacyError::ThieuFile { path, reason_do } => {
-                write!(f, "thieu {path}: {reason_do}")
+                write!(f, "missing {path}: {reason_do}")
             }
             LegacyError::BootImgSaiKichThuoc(n) => {
-                write!(f, "boot.img phai 512 byte, duoc {n}")
+                write!(f, "boot.img must be 512 bytes, got {n}")
             }
             LegacyError::CoreQuaLon { need, co } => {
-                write!(f, "core.img {need} byte vuot phan vung {co} byte")
+                write!(f, "core.img {need} bytes exceed the {co}-byte partition")
             }
             LegacyError::KhongCoPhanVungBios => {
-                write!(f, "khong co phan vung BIOS Boot (type 0xEF02) trong GPT")
+                write!(f, "no BIOS Boot partition (type 0xEF02) in GPT")
             }
-            LegacyError::Io(m) => write!(f, "loi vao/ra: {m}"),
+            LegacyError::Io(m) => write!(f, "I/O error: {m}"),
             LegacyError::MkImage(m) => write!(f, "grub-mkimage: {m}"),
             LegacyError::PhanManh { so_manh, chi_tiet } => write!(
                 f,
-                "core.img bi phan manh ({so_manh} manh): blocklist mot day khong dung duoc — {chi_tiet}"
+                "core.img is fragmented ({so_manh} extents): a single-chunk blocklist will not work — {chi_tiet}"
             ),
             LegacyError::BlocklistSai { mong_doi, thuc_te } => write!(
                 f,
-                "blocklist sai: phai tro LBA {mong_doi}, dang tro {thuc_te}"
+                "wrong blocklist: should point to LBA {mong_doi}, points to {thuc_te}"
             ),
         }
     }
@@ -203,14 +203,14 @@ pub fn sinh_core_img(
         // khi nguoi dung chay tu shell do.
         .env("MSYS_NO_PATHCONV", "1")
         .output()
-        .map_err(|e| LegacyError::MkImage(format!("chay: {e}")))?;
+        .map_err(|e| LegacyError::MkImage(format!("run: {e}")))?;
     if !out.status.success() {
         return Err(LegacyError::MkImage(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ));
     }
     if !core_out.exists() {
-        return Err(LegacyError::MkImage("khong tao ra core.img".into()));
+        return Err(LegacyError::MkImage("did not produce core.img".into()));
     }
     Ok(())
 }
@@ -230,7 +230,7 @@ pub fn patch_boot_img(
     }
     if mbr_goc.len() != 72 {
         return Err(LegacyError::Io(format!(
-            "mbr phai 72 byte (440..512), duoc {}",
+            "mbr must be 72 bytes (440..512), got {}",
             mbr_goc.len()
         )));
     }
@@ -264,7 +264,7 @@ pub fn patch_blocklist(
 ) -> Result<(), LegacyError> {
     if sector_count < 2 {
         return Err(LegacyError::Io(format!(
-            "core.img chi {sector_count} sector — phai >= 2"
+            "core.img only {sector_count} sectors — must be >= 2"
         )));
     }
     if core.len() < BL_SEG + 2 {
@@ -497,7 +497,7 @@ const BL_FIRST: usize = 512 - BL_SLOT_BYTES;
 pub fn bootsector_cho_core_file(boot_code: &[u8], lba_core: u64) -> Result<Vec<u8>, LegacyError> {
     if boot_code.len() < 440 {
         return Err(LegacyError::Io(format!(
-            "boot.img code phai >= 440 byte, duoc {}",
+            "boot.img code must be >= 440 bytes, got {}",
             boot_code.len()
         )));
     }
@@ -533,7 +533,7 @@ pub struct ManhCore {
 /// `> u16::MAX` sector (không xảy ra với file ≤ 32 MiB, nhưng chặn tường minh).
 pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
     if lba_theo_sector.is_empty() {
-        return Err(LegacyError::Io("blocklist rong".into()));
+        return Err(LegacyError::Io("empty blocklist".into()));
     }
     let mut manh: Vec<ManhCore> = Vec::with_capacity(8);
     for &lba in lba_theo_sector {
@@ -541,7 +541,7 @@ pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
         match cuoi {
             // Nối vào mảnh trước nếu liền sector và chưa tràn `u16`.
             Some(m) if m.lba + m.so_sector as u64 == lba && m.so_sector < u16::MAX => {
-                let last = manh.last_mut().expect("vua kiem");
+                let last = manh.last_mut().expect("just checked");
                 last.so_sector += 1;
             }
             _ => manh.push(ManhCore { lba, so_sector: 1 }),
@@ -552,7 +552,7 @@ pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
     if BL_FIRST + BL_SLOT_BYTES > 512 || dung > BL_FIRST {
         return Err(LegacyError::PhanManh {
             so_manh: manh.len(),
-            chi_tiet: format!("{dung} byte blocklist > {BL_FIRST} byte còn trống trong sector đầu"),
+            chi_tiet: format!("{dung} bytes of blocklist > {BL_FIRST} bytes free in the first sector"),
         });
     }
     Ok(manh)
@@ -566,18 +566,18 @@ pub fn gop_manh(lba_theo_sector: &[u64]) -> Result<Vec<ManhCore>, LegacyError> {
 pub fn patch_blocklist_nhieu_manh(core: &mut [u8], manh: &[ManhCore]) -> Result<(), LegacyError> {
     if core.len() < 512 {
         return Err(LegacyError::Io(format!(
-            "core.img phai >= 1 sector, duoc {} byte",
+            "core.img must be >= 1 sector, got {} bytes",
             core.len()
         )));
     }
     if manh.is_empty() {
-        return Err(LegacyError::Io("khong co manh nao".into()));
+        return Err(LegacyError::Io("no extents".into()));
     }
     let dung = manh.len() * BL_SLOT_BYTES;
     if dung > BL_FIRST {
         return Err(LegacyError::PhanManh {
             so_manh: manh.len(),
-            chi_tiet: format!("{dung} byte > {BL_FIRST} byte con trong"),
+            chi_tiet: format!("{dung} bytes > {BL_FIRST} bytes free"),
         });
     }
     // Segment tăng 0x200 mỗi 32 sector — đúng `setup.c:196`.

@@ -236,33 +236,33 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
 
     // --- 1. Đĩa hệ thống: tuyệt đối không ghi toàn bộ ---
     if dev.system_disk {
-        detail.push("Đây là ĐĨA HỆ THỐNG đang chạy.".to_string());
+        detail.push("This is the RUNNING SYSTEM DISK.".to_string());
         // `Sidecar` (ghi ké) là đường DUY NHẤT hợp lệ trên đĩa hệ thống
         // (`OD-128`). Điều kiện thật là có volume ĐÃ GẮN còn đủ chỗ
         // (`OD-171`) — không phải `free_in_largest`, vốn chỉ là con số tổng.
         if let Some(v) = best_sidecar_volume(dev) {
             detail.push(format!(
-                "Ghi ké vào {} (còn {:.1} MB trống) — KHÔNG format, KHÔNG xoá phân vùng.",
+                "Sidecar write to {} ({:.1} MB free) — NO format, NO partition deletion.",
                 v.mount,
                 v.free_bytes as f64 / 1048576.0
             ));
             options.push(Option_::Sidecar);
             return Assessment {
                 verdict: Verdict::NonDestructive,
-                headline: "Đĩa hệ thống — chỉ GHI KÉ (không xoá phân vùng nào)".to_string(),
+                headline: "System disk — SIDECAR WRITE only (no partition deleted)".to_string(),
                 detail,
                 options,
             };
         }
         detail.push(format!(
-            "Không có volume đã gắn nào còn ≥ {} MB trống (cần cho ESP + `.iso`).",
+            "No mounted volume has >= {} MB free (needed for ESP + `.iso`).",
             BOOT_PARTITION_BYTES / 1048576
         ));
         return Assessment {
             verdict: Verdict::Impossible(
-                "không đủ chỗ để ghi ké; và không được xoá phân vùng trên đĩa hệ thống".to_string(),
+                "not enough space for a sidecar write; and partitions on the system disk must not be deleted".to_string(),
             ),
-            headline: "KHÔNG THỂ: đĩa hệ thống, không đủ chỗ ghi ké".to_string(),
+            headline: "IMPOSSIBLE: system disk, not enough space for a sidecar write".to_string(),
             detail,
             options: Vec::new(),
         };
@@ -275,20 +275,20 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
     let need = BOOT_PARTITION_BYTES;
 
     detail.push(format!(
-        "Bảng phân vùng: {} — đang dùng {} phân vùng{}.",
+        "Partition table: {} — {} partitions in use{}.",
         match dev.table {
-            TableKind::None => "CHƯA CÓ".to_string(),
+            TableKind::None => "NONE".to_string(),
             TableKind::Mbr => "MBR".to_string(),
             TableKind::Gpt { entries } => format!("GPT ({entries} entry)"),
         },
         used,
         match slots {
-            Some(n) => format!(", còn {n} slot trống"),
+            Some(n) => format!(", {n} free partition slots"),
             None => String::new(),
         }
     ));
     detail.push(format!(
-        "Vùng trống liền mạch lớn nhất: {:.1} MB (phân vùng boot cần {} MB).",
+        "Largest contiguous free region: {:.1} MB (the boot partition needs {} MB).",
         free as f64 / 1048576.0,
         need / 1048576
     ));
@@ -304,7 +304,7 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
         options.push(Option_::Reformat);
         return Assessment {
             verdict: Verdict::NonDestructive,
-            headline: "Đĩa trắng — tạo phân vùng boot, không mất gì".to_string(),
+            headline: "Blank disk — create a boot partition, no data loss".to_string(),
             detail,
             options,
         };
@@ -316,12 +316,12 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
         options.push(Option_::AddBootPartition { at_offset: at });
         options.push(Option_::Reformat);
         detail.push(format!(
-            "=> Có thể TẠO phân vùng boot mới ở offset {:.1} MB, GIỮ NGUYÊN dữ liệu.",
+            "=> Can CREATE a new boot partition at offset {:.1} MB, KEEPING existing data.",
             at as f64 / 1048576.0
         ));
         return Assessment {
             verdict: Verdict::NonDestructive,
-            headline: "Thêm phân vùng boot — KHÔNG mất dữ liệu".to_string(),
+            headline: "Add a boot partition — NO data loss".to_string(),
             detail,
             options,
         };
@@ -332,19 +332,19 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
     // xoá một phân vùng nhỏ để lấy slot, thay vì xoá cả đĩa.
     if !slot_ok && space_ok {
         detail.push(format!(
-            "HẾT SLOT ({} entry đã dùng) — không thêm được entry mới dù còn {:.1} MB trống.",
+            "NO SLOTS LEFT ({} entries used) — cannot add a new entry even with {:.1} MB free.",
             used,
             free as f64 / 1048576.0
         ));
         detail.push(
-            "Có thể xoá MỘT phân vùng nhỏ để lấy slot, hoặc xoá cả bảng phân vùng.".to_string(),
+            "You may delete ONE small partition to free a slot, or delete the whole partition table.".to_string(),
         );
         options.push(Option_::Reformat);
         let lost_mb = dev.partitions.iter().map(|p| p.size).sum::<u64>() as f64 / 1048576.0;
         return Assessment {
             verdict: Verdict::Destructive,
             headline: format!(
-                "Hết slot phân vùng — phải xoá ít nhất một phân vùng ({lost_mb:.0} MB)"
+                "Partition slots exhausted — must delete at least one partition ({lost_mb:.0} MB)"
             ),
             detail,
             options,
@@ -354,23 +354,23 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
     // --- 5. Thiếu chỗ hoặc thiếu slot, nhưng `shrink` có thể cứu ---
     if !space_ok && !dev.shrink_blocked {
         detail
-            .push("Có thể THU NHỎ phân vùng lớn nhất để lấy chỗ — không phá dữ liệu.".to_string());
+            .push("Can SHRINK the largest partition to free space — no data loss.".to_string());
         if slot_ok {
             options.push(Option_::AddBootPartition { at_offset: 0 });
             options.push(Option_::Reformat);
             return Assessment {
                 verdict: Verdict::NonDestructive,
-                headline: "Thu nhỏ phân vùng rồi thêm boot — KHÔNG mất dữ liệu".to_string(),
+                headline: "Shrink a partition then add boot — NO data loss".to_string(),
                 detail,
                 options,
             };
         }
         // Hết slot MBR ⇒ phải xoá. GPT thì không bao giờ hết slot trước khi hết chỗ.
-        detail.push("Nhưng HẾT SLOT phân vùng ⇒ buộc phải xoá bảng phân vùng.".to_string());
+        detail.push("But partition slots are exhausted => the partition table must be deleted.".to_string());
     }
     if !space_ok && dev.shrink_blocked {
         detail.push(
-            "KHÔNG thu nhỏ được: có file không di chuyển được chặn (đo thật: exFAT + ISO 8.5 GB)."
+            "Cannot shrink: an unmovable file blocks it (measured: exFAT + 8.5 GB ISO)."
                 .to_string(),
         );
     }
@@ -379,11 +379,11 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
     options.push(Option_::Reformat);
     let lost_mb = dev.partitions.iter().map(|p| p.size).sum::<u64>() as f64 / 1048576.0;
     detail.push(format!(
-        "Phương án duy nhất còn lại: XOÁ bảng phân vùng — mất {lost_mb:.0} MB dữ liệu hiện có."
+        "The only remaining option: DELETE the partition table — loses {lost_mb:.0} MB of existing data."
     ));
     Assessment {
         verdict: Verdict::Destructive,
-        headline: format!("Phải XOÁ toàn bộ phân vùng ({:.0} MB dữ liệu)", lost_mb),
+        headline: format!("Must DELETE all partitions ({:.0} MB of data)", lost_mb),
         detail,
         options,
     }
@@ -496,7 +496,7 @@ mod tests {
         };
         let a = assess(&d);
         assert_eq!(a.verdict, Verdict::NonDestructive, "{:?}", a.detail);
-        assert!(a.headline.contains("KHÔNG mất dữ liệu"), "{}", a.headline);
+        assert!(a.headline.contains("NO data loss"), "{}", a.headline);
     }
 
     /// Ca **USB thật đã đo**: GPT 128 entry, 3 phân vùng, `shrink` bị chặn,
@@ -526,16 +526,16 @@ mod tests {
         };
         let a = assess(&d);
         assert_eq!(a.verdict, Verdict::Destructive, "{:?}", a.detail);
-        assert!(a.headline.contains("XOÁ"), "{}", a.headline);
+        assert!(a.headline.contains("DELETE"), "{}", a.headline);
         assert!(
             a.detail
                 .iter()
-                .any(|s| s.contains("125 slot") || s.contains("còn 125")),
+                .any(|s| s.contains("125 free partition slots")),
             "phai noi ro con 125 slot nhung khong du cho: {:?}",
             a.detail
         );
         assert!(
-            a.detail.iter().any(|s| s.contains("KHÔNG thu nhỏ được")),
+            a.detail.iter().any(|s| s.contains("Cannot shrink")),
             "phai giai thich vi sao shrink hong: {:?}",
             a.detail
         );
@@ -558,7 +558,7 @@ mod tests {
         let a = assess(&d);
         assert_eq!(a.verdict, Verdict::Destructive, "{:?}", a.detail);
         assert!(
-            a.detail.iter().any(|s| s.contains("HẾT SLOT")),
+            a.detail.iter().any(|s| s.contains("NO SLOTS LEFT")),
             "{:?}",
             a.detail
         );
@@ -582,7 +582,7 @@ mod tests {
         };
         let a = assess(&d);
         assert_eq!(a.verdict, Verdict::NonDestructive, "{:?}", a.detail);
-        assert!(a.headline.contains("Thu nhỏ"), "{}", a.headline);
+        assert!(a.headline.contains("Shrink a partition"), "{}", a.headline);
     }
 
     // ---------- đĩa hệ thống ----------
@@ -607,7 +607,7 @@ mod tests {
         assert_eq!(
             a.verdict,
             Verdict::Impossible(
-                "không đủ chỗ để ghi ké; và không được xoá phân vùng trên đĩa hệ thống".into()
+                "not enough space for a sidecar write; and partitions on the system disk must not be deleted".into()
             )
         );
     }

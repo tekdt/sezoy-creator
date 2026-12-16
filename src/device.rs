@@ -136,32 +136,32 @@ impl core::fmt::Display for Refusal {
         match self {
             Refusal::NotAdmin => write!(
                 f,
-                "thieu quyen Admin/sudo — Creator phai chay co quyen (D4), \
-                 khong tu ha xuong duong khac"
+                "missing Admin/sudo rights — Creator must run elevated (D4), \
+                 it will not fall back to another path"
             ),
             Refusal::SystemDisk => write!(
                 f,
-                "TU CHOI: dich la DIA HE THONG ma yeu cau ghi TOAN BO — \
-                 se xoa he dieu hanh dang chay. Dung che do Sidecar."
+                "REFUSED: the target is the SYSTEM DISK but a WHOLE-DISK write was requested — \
+                 this would erase the running OS. Use Sidecar mode."
             ),
             Refusal::NotRemovable => write!(
                 f,
-                "TU CHOI: ghi toan bo len dia CO DINH (khong thao roi) — \
-                 se xoa du lieu nguoi dung, khong hoan tac duoc"
+                "REFUSED: whole-disk write to a FIXED disk (non-removable) — \
+                 this would erase user data, irreversibly"
             ),
             Refusal::InsufficientConfirmations { need, have } => {
-                write!(f, "chua du canh bao: can {need}, da xac nhan {have}")
+                write!(f, "not enough confirmations: need {need}, confirmed {have}")
             }
             Refusal::TooSmall { need, have } => {
-                write!(f, "khong du cho: can {need} B, thiet bi co {have} B")
+                write!(f, "not enough space: need {need} B, device has {have} B")
             }
             Refusal::NoMountedVolume => write!(
                 f,
-                "che do Sidecar can mot phan vung DA GAN de ghi ke; khong tim thay"
+                "Sidecar mode needs a MOUNTED partition to write to; none found"
             ),
             Refusal::SystemDiskSidecarNotAllowed => write!(
                 f,
-                "TU CHOI: ghi ke len DIA HE THONG dang chay — chi cho phep khi                  nguoi van hanh bat --allow-system-disk-sidecar (chi dung trong                  may ao/lab). Khong ai duoc cham boot cua may Creator."
+                "REFUSED: sidecar write to the RUNNING SYSTEM DISK — allowed only when the operator passes --allow-system-disk-sidecar (VM/lab use only). No one may touch the Creator machine boot."
             ),
         }
     }
@@ -290,13 +290,13 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
             }
 
             warnings.push(format!(
-                "TAO PHAN VUNG MOI tren {} ({} B): bang phan vung cu se bi XOA va \
-                 moi du lieu tren thiet bi mat vinh vien.",
+                "CREATE A NEW PARTITION on {} ({} B): the old partition table will be DELETED and \
+                 all data on the device is lost forever.",
                 req.device.path, req.device.size_bytes
             ));
             warnings.push(format!(
-                "Da xac nhan {} canh bao (toi thieu {}). Kiem lai day dung la \
-                 thiet bi dich — dinh danh {}.",
+                "Confirmed {} warning(s) (minimum {}). Double-check this is the \
+                 target device — id {}.",
                 req.confirmations, MIN_CONFIRMATIONS_WHOLE_DEVICE, req.device.id
             ));
 
@@ -346,14 +346,14 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
             }
 
             warnings.push(format!(
-                "Ghi KE (khong format) len {} tai {}. Khong phan vung nao bi \
-                 ghi de.",
+                "SIDECAR write (no format) to {} at {}. No partition is \
+                 overwritten.",
                 req.device.path, vol.mount
             ));
             if req.device.system_disk {
                 warnings.push(
-                    "Dich la DIA HE THONG: chi them MOT entry boot va copy .iso. \
-                     Khong format, khong xoa phan vung — dung nhu thiet ke."
+                    "Target is the SYSTEM DISK: add ONE boot entry and copy the .iso only. \
+                     No format, no partition deletion — exactly as designed."
                         .to_string(),
                 );
             }
@@ -391,12 +391,12 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
 /// Trả `Err` kèm định danh thực để người dùng đối chiếu.
 pub fn verify_identity(expected_id: &str, now: &Device) -> Result<(), String> {
     if expected_id.is_empty() {
-        return Err("dinh danh thiet bi du kien rong — khong the xac nhan".into());
+        return Err("expected device identity is empty — cannot confirm".into());
     }
     if now.id != expected_id {
         return Err(format!(
-            "THIET BI DA DOI: du kien {expected_id}, hien tai {}. \
-             Dung lai — khong ghi gi.",
+            "DEVICE CHANGED: expected {expected_id}, now {}. \
+             Stopping — nothing written.",
             now.id
         ));
     }
@@ -534,7 +534,7 @@ mod tests {
             "owner doi >= 2 canh bao: {:?}",
             p.warnings
         );
-        assert!(p.warnings.iter().any(|w| w.contains("XOA")));
+        assert!(p.warnings.iter().any(|w| w.contains("DELETED")));
     }
 
     #[test]
@@ -614,7 +614,7 @@ mod tests {
         let p =
             plan_write(&req_sidecar_cho_phep(system_disk())).expect("phai cho qua khi da bat co");
         assert!(
-            p.warnings.iter().any(|w| w.contains("DIA HE THONG")),
+            p.warnings.iter().any(|w| w.contains("SYSTEM DISK")),
             "phai noi ro dich la dia he thong: {:?}",
             p.warnings
         );
@@ -632,7 +632,7 @@ mod tests {
         // Cùng đường dẫn `PhysicalDrive2` nhưng khác thiết bị.
         assert_eq!(now.path, chosen.path);
         let e = verify_identity(&chosen.id, &now).expect_err("phai phat hien");
-        assert!(e.contains("THIET BI DA DOI"), "{e}");
+        assert!(e.contains("DEVICE CHANGED"), "{e}");
     }
 
     #[test]
@@ -680,7 +680,7 @@ mod tests {
     #[test]
     fn system_disk_refusal_names_the_consequence() {
         let e = Refusal::SystemDisk.to_string();
-        assert!(e.contains("DIA HE THONG"), "{e}");
+        assert!(e.contains("SYSTEM DISK"), "{e}");
         assert!(e.contains("Sidecar"), "phai chi duong dung: {e}");
     }
 
@@ -689,7 +689,7 @@ mod tests {
         let mut r = req(usb(), Intent::WholeDevice);
         r.confirmations = 1;
         let e = plan_write(&r).unwrap_err().to_string();
-        assert!(e.contains("can 2"), "{e}");
-        assert!(e.contains("da xac nhan 1"), "{e}");
+        assert!(e.contains("need 2"), "{e}");
+        assert!(e.contains("confirmed 1"), "{e}");
     }
 }

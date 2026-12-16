@@ -154,7 +154,7 @@ impl core::fmt::Display for PlanError {
             ),
             PlanError::Arm64HasNoBios => write!(
                 f,
-                "aarch64 khong co duong legacy BIOS: firmware phai la UEFI."
+                "aarch64 has no legacy BIOS path: firmware must be UEFI."
             ),
         }
     }

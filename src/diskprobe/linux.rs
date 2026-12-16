@@ -70,7 +70,7 @@ pub fn file_clusters(_path: &std::path::Path) -> Option<Vec<u64>> {
 pub fn enumerate() -> Result<Vec<RawDisk>, String> {
     let system = system_disk_name();
     let mut out = Vec::new();
-    let dir = fs::read_dir("/sys/block").map_err(|e| format!("doc /sys/block loi: {e}"))?;
+    let dir = fs::read_dir("/sys/block").map_err(|e| format!("reading /sys/block failed: {e}"))?;
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_virtual(&name) {

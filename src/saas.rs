@@ -133,7 +133,7 @@ impl Secret {
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Không in giá trị, chỉ in độ dài — đủ để chẩn đoán "có token hay không".
-        write!(f, "Secret(<{} ky tu, da che>)", self.0.chars().count())
+        write!(f, "Secret(<{} chars, redacted>)", self.0.chars().count())
     }
 }
 
@@ -256,18 +256,18 @@ impl Transport for CurlTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| SaasError::Transport(format!("khong chay duoc curl: {e}")))?;
+            .map_err(|e| SaasError::Transport(format!("cannot run curl: {e}")))?;
 
         child
             .stdin
             .take()
-            .ok_or_else(|| SaasError::Transport("curl: khong mo duoc stdin".into()))?
+            .ok_or_else(|| SaasError::Transport("curl: cannot open stdin".into()))?
             .write_all(body.as_bytes())
-            .map_err(|e| SaasError::Transport(format!("curl: ghi stdin loi: {e}")))?;
+            .map_err(|e| SaasError::Transport(format!("curl: writing stdin failed: {e}")))?;
 
         let out = child
             .wait_with_output()
-            .map_err(|e| SaasError::Transport(format!("curl: cho ket qua loi: {e}")))?;
+            .map_err(|e| SaasError::Transport(format!("curl: waiting for output failed: {e}")))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let line = err.lines().next().unwrap_or("").trim();
@@ -279,7 +279,7 @@ impl Transport for CurlTransport {
 
         let text = String::from_utf8_lossy(&out.stdout);
         let (body, status) = split_trailing_status(&text)
-            .ok_or_else(|| SaasError::Transport("curl: thieu ma HTTP".into()))?;
+            .ok_or_else(|| SaasError::Transport("curl: missing HTTP code".into()))?;
         Ok(Response { status, body })
     }
 }
@@ -317,14 +317,14 @@ pub enum VerifyError {
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VerifyError::NotObject => write!(f, "response khong phai object"),
-            VerifyError::MissingSignature => write!(f, "thieu signature"),
-            VerifyError::MissingPayload => write!(f, "thieu payload"),
-            VerifyError::MissingKid => write!(f, "thieu kid"),
-            VerifyError::UnknownKid => write!(f, "kid la (khong thuoc keyring r1)"),
-            VerifyError::BadSignatureB64 => write!(f, "signature khong phai base64"),
-            VerifyError::BadSignature => write!(f, "chu ky sai"),
-            VerifyError::BadJson => write!(f, "body khong phai JSON"),
+            VerifyError::NotObject => write!(f, "response is not an object"),
+            VerifyError::MissingSignature => write!(f, "missing signature"),
+            VerifyError::MissingPayload => write!(f, "missing payload"),
+            VerifyError::MissingKid => write!(f, "missing kid"),
+            VerifyError::UnknownKid => write!(f, "kid is foreign (not in keyring r1)"),
+            VerifyError::BadSignatureB64 => write!(f, "signature is not base64"),
+            VerifyError::BadSignature => write!(f, "bad signature"),
+            VerifyError::BadJson => write!(f, "body is not JSON"),
         }
     }
 }
@@ -367,14 +367,14 @@ impl fmt::Display for SaasError {
                     if code.is_empty() { "-" } else { code }
                 )
             }
-            SaasError::Malformed(m) => write!(f, "response sai hinh dang: {m}"),
+            SaasError::Malformed(m) => write!(f, "malformed response: {m}"),
             SaasError::Verify(e) => write!(f, "verify envelope: {e}"),
-            SaasError::AccessDenied => write!(f, "nguoi dung da tu choi (access_denied)"),
-            SaasError::Expired => write!(f, "luot uy quyen het han (expired_token)"),
-            SaasError::InvalidGrant => write!(f, "ma thiet bi khong hop le (invalid_grant)"),
-            SaasError::InsecureUrl => write!(f, "base_url khong phai https (hoac loopback lab)"),
-            SaasError::WrongState(s) => write!(f, "sai thu tu trang thai xac thuc: {s}"),
-            SaasError::Config(e) => write!(f, "cau hinh client khong hop le: {}", e.code()),
+            SaasError::AccessDenied => write!(f, "the user denied (access_denied)"),
+            SaasError::Expired => write!(f, "the authorization grant expired (expired_token)"),
+            SaasError::InvalidGrant => write!(f, "invalid device code (invalid_grant)"),
+            SaasError::InsecureUrl => write!(f, "base_url is not https (or a loopback lab)"),
+            SaasError::WrongState(s) => write!(f, "wrong auth state order: {s}"),
+            SaasError::Config(e) => write!(f, "invalid client configuration: {}", e.code()),
         }
     }
 }
@@ -425,7 +425,7 @@ pub enum PollOutcome {
 /// `to_vec` sắp khoá **mọi cấp** đúng như `ksortRecursive`; và nó không escape
 /// Unicode/`/` — khớp `JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES`.
 pub fn canonical(payload: &Value) -> Vec<u8> {
-    serde_json::to_vec(payload).expect("serde_json::Value luôn serialize được")
+    serde_json::to_vec(payload).expect("serde_json::Value always serializes")
 }
 
 /// Verify envelope `{payload, signature}` bằng public key DER (PKCS#1).
@@ -1074,8 +1074,8 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WriteError::Invalid(e) => write!(f, "cau hinh khong hop le: {e}"),
-            WriteError::Io(e) => write!(f, "loi ghi file: {e}"),
+            WriteError::Invalid(e) => write!(f, "invalid configuration: {e}"),
+            WriteError::Io(e) => write!(f, "file write error: {e}"),
         }
     }
 }
@@ -1512,7 +1512,7 @@ mod tests {
             !dbg.contains("SUPER-SECRET-TOKEN"),
             "Debug ro ri token: {dbg}"
         );
-        assert!(dbg.contains("da che"));
+        assert!(dbg.contains("redacted"));
     }
 
     // ---------------- authorize ----------------

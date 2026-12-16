@@ -67,21 +67,21 @@ fn doc_all_at(path: &std::path::Path, khoa: &dyn KhoaMay) -> Result<Vec<StoredCh
         Err(e) => return Err(LoiPhien::GiaiMa(format!("doc kho token: {e}"))),
     };
     let env: Value = serde_json::from_str(&raw)
-        .map_err(|e| LoiPhien::GiaiMa(format!("kho token khong phai JSON: {e}")))?;
+        .map_err(|e| LoiPhien::GiaiMa(format!("token store is not JSON: {e}")))?;
     let machine = khoa.fingerprint()?;
     if env.get("machine").and_then(Value::as_str) != Some(machine.as_str()) {
-        return Err(LoiPhien::GiaiMa("kho token sai may".into()));
+        return Err(LoiPhien::GiaiMa("token store from a different machine".into()));
     }
     let blob = env
         .get("blob")
         .and_then(Value::as_str)
-        .ok_or_else(|| LoiPhien::GiaiMa("kho token thieu blob".into()))?;
+        .ok_or_else(|| LoiPhien::GiaiMa("token store is missing the blob".into()))?;
     let cipher = crate::logo::decode_base64(blob);
     let plain = khoa.giai_ma(&cipher, machine.as_bytes())?;
     let text = String::from_utf8(plain)
-        .map_err(|e| LoiPhien::GiaiMa(format!("kho token khong phai utf8: {e}")))?;
+        .map_err(|e| LoiPhien::GiaiMa(format!("token store is not utf8: {e}")))?;
     let arr: Value = serde_json::from_str(&text)
-        .map_err(|e| LoiPhien::GiaiMa(format!("kho token loi cau truc: {e}")))?;
+        .map_err(|e| LoiPhien::GiaiMa(format!("token store is structurally broken: {e}")))?;
     let mut out = Vec::new();
     if let Some(items) = arr.as_array() {
         for it in items {
@@ -116,7 +116,7 @@ fn ghi_all(khoa: &dyn KhoaMay, items: &[StoredChild]) -> Result<(), LoiPhien> {
 fn ghi_all_at(path: &std::path::Path, khoa: &dyn KhoaMay, items: &[StoredChild]) -> Result<(), LoiPhien> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| LoiPhien::GiaiMa(format!("tao thu muc kho token: {e}")))?;
+            .map_err(|e| LoiPhien::GiaiMa(format!("creating the token store directory: {e}")))?;
     }
     let machine = khoa.fingerprint()?;
     let plain = serde_json::to_vec(
@@ -125,24 +125,24 @@ fn ghi_all_at(path: &std::path::Path, khoa: &dyn KhoaMay, items: &[StoredChild])
             .map(|t| json!({"id": t.id, "label": t.label, "token": t.token}))
             .collect::<Vec<_>>(),
     )
-    .map_err(|e| LoiPhien::GiaiMa(format!("ghi kho token: {e}")))?;
+    .map_err(|e| LoiPhien::GiaiMa(format!("writing the token store: {e}")))?;
     let cipher = khoa.ma_hoa(&plain, machine.as_bytes())?;
     let text = serde_json::to_string(&json!({
         "v": 1,
         "machine": machine,
         "blob": b64_encode(&cipher),
     }))
-    .map_err(|e| LoiPhien::GiaiMa(format!("ghi kho token: {e}")))?;
+    .map_err(|e| LoiPhien::GiaiMa(format!("writing the token store: {e}")))?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, &text)
-        .map_err(|e| LoiPhien::GiaiMa(format!("ghi kho token: {e}")))?;
+        .map_err(|e| LoiPhien::GiaiMa(format!("writing the token store: {e}")))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
     std::fs::rename(&tmp, &path)
-        .map_err(|e| LoiPhien::GiaiMa(format!("ghi kho token: {e}")))?;
+        .map_err(|e| LoiPhien::GiaiMa(format!("writing the token store: {e}")))?;
     Ok(())
 }
 

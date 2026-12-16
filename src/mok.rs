@@ -80,20 +80,20 @@ impl MokKeypair {
     /// dùng, không phải server, và có thể sinh nhiều cert trong một phiên.
     pub fn generate(cn: &str) -> Result<Self, String> {
         if cn.trim().is_empty() {
-            return Err("CN rong: can ten de nguoi dung doi chieu fingerprint".into());
+            return Err("empty CN: a name is required so the user can match the fingerprint".into());
         }
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
-            .map_err(|e| format!("tao params that bai: {e}"))?;
+            .map_err(|e| format!("creating params failed: {e}"))?;
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.distinguished_name = {
             let mut dn = rcgen::DistinguishedName::new();
             dn.push(rcgen::DnType::CommonName, cn);
             dn
         };
-        let key = rcgen::KeyPair::generate().map_err(|e| format!("sinh khoa that bai: {e}"))?;
+        let key = rcgen::KeyPair::generate().map_err(|e| format!("key generation failed: {e}"))?;
         let cer_der = params
             .self_signed(&key)
-            .map_err(|e| format!("tu ky cert that bai: {e}"))?
+            .map_err(|e| format!("self-signing the cert failed: {e}"))?
             .der()
             .to_vec();
         let private_pem = key.serialize_pem();
@@ -164,11 +164,11 @@ pub fn wrap_efi_signature_list(cert_der: &[u8], owner_guid: &[u8; 16]) -> Vec<u8
 /// ngoài (file người dùng đưa).
 pub fn parse_efi_signature_list(buf: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if buf.len() < 28 {
-        return Err("ngan hon header 28 byte".into());
+        return Err("shorter than the 28-byte header".into());
     }
     let ty = &buf[0..16];
     if ty != EFI_CERT_X509_GUID {
-        return Err(format!("SignatureType khong phai X509: {}", hex16(ty)));
+        return Err(format!("SignatureType is not X509: {}", hex16(ty)));
     }
     let rd32 =
         |o: usize| -> u32 { u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) };
@@ -191,7 +191,7 @@ pub fn parse_efi_signature_list(buf: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         off += sig_size;
     }
     if out.is_empty() {
-        return Err("khong co SignatureData nao".into());
+        return Err("no SignatureData".into());
     }
     Ok(out)
 }

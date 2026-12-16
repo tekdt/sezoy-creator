@@ -50,13 +50,13 @@ impl core::fmt::Display for MkError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             MkError::MissingToolkit(p) => {
-                write!(f, "thieu bo cong cu grub-mkimage: {p}")
+                write!(f, "missing the grub-mkimage toolset: {p}")
             }
-            MkError::Unsupported(m) => write!(f, "chua ho tro: {m}"),
+            MkError::Unsupported(m) => write!(f, "unsupported: {m}"),
             MkError::Tool { code, stderr } => {
                 write!(f, "grub-mkimage exit {code}: {stderr}")
             }
-            MkError::Io(m) => write!(f, "loi doc/ghi: {m}"),
+            MkError::Io(m) => write!(f, "read/write error: {m}"),
         }
     }
 }
@@ -208,14 +208,14 @@ impl Toolkit {
         }
         if !tool_path(&self.dir, "grub-mkimage").exists() {
             return Err(MkError::MissingToolkit(format!(
-                "{} (thieu grub-mkimage)",
+                "{} (missing grub-mkimage)",
                 self.dir.display()
             )));
         }
         let md = self.dir.join(spec.module_dir);
         if !md.is_dir() {
             return Err(MkError::MissingToolkit(format!(
-                "{} (thieu cay module {})",
+                "{} (missing module tree {})",
                 md.display(),
                 spec.module_dir
             )));
@@ -246,7 +246,7 @@ impl Toolkit {
         config: Option<&str>,
     ) -> Result<Vec<u8>, MkError> {
         self.ready_for(flavor)?;
-        let spec = spec_for(flavor).expect("da kiem o ready_for");
+        let spec = spec_for(flavor).expect("already checked in ready_for");
 
         let tmp_dir = std::env::temp_dir().join(format!(
             "sezoy-mkimage-{}-{}",
@@ -294,7 +294,7 @@ impl Toolkit {
         if bytes.is_empty() {
             return Err(MkError::Tool {
                 code: 0,
-                stderr: "grub-mkimage thanh cong nhung file rong".to_string(),
+                stderr: "grub-mkimage succeeded but produced an empty file".to_string(),
             });
         }
         Ok(bytes)
@@ -327,7 +327,7 @@ impl Toolkit {
         let b = std::fs::read(&p).map_err(|e| MkError::Io(e.to_string()))?;
         if b.len() != 512 {
             return Err(MkError::Io(format!(
-                "boot.img phai 512 byte, duoc {}",
+                "boot.img must be 512 bytes, got {}",
                 b.len()
             )));
         }

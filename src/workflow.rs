@@ -154,9 +154,9 @@ pub enum WorkflowError {
 impl core::fmt::Display for WorkflowError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            WorkflowError::BiHuy(g) => write!(f, "da huy o buoc '{}'", g.label()),
+            WorkflowError::BiHuy(g) => write!(f, "cancelled at step '{}'", g.label()),
             WorkflowError::GiaiDoanThatBai { phase, reason_do } => {
-                write!(f, "buoc '{}' that bai: {reason_do}", phase.label())
+                write!(f, "step '{}' failed: {reason_do}", phase.label())
             }
             WorkflowError::Loi(m) => write!(f, "{m}"),
         }

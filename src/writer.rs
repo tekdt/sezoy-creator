@@ -165,9 +165,9 @@ impl core::fmt::Display for WriteError {
             WriteError::Refused(r) => write!(f, "{r}"),
             WriteError::IdentityChanged(m) => write!(f, "{m}"),
             WriteError::UnsupportedStep(s) => {
-                write!(f, "buoc chua duoc ho tro: {s:?} — dung lai, khong bo qua")
+                write!(f, "step not supported: {s:?} — stopping, not skipping")
             }
-            WriteError::Unsupported(m) => write!(f, "chua ho tro: {m}"),
+            WriteError::Unsupported(m) => write!(f, "unsupported: {m}"),
         }
     }
 }
@@ -195,7 +195,7 @@ pub fn build_script(
     files: &[(String, u64)],
 ) -> Result<WriteScript, WriteError> {
     if files.is_empty() {
-        return Err(WriteError::Unsupported("khong co file nao de ghi"));
+        return Err(WriteError::Unsupported("no file to write"));
     }
     let payload_bytes: u64 = files.iter().map(|(_, b)| *b).sum();
 
@@ -227,7 +227,7 @@ pub fn build_script(
     // đổi giữa hai lần (thiết bị khác) và ta dừng.
     if rep.steps != plan.steps {
         return Err(WriteError::IdentityChanged(
-            "ke hoach dung lai khac ke hoach ban dau — thiet bi da doi".into(),
+            "stop plan differs from the original plan — the device changed".into(),
         ));
     }
 
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn unsupported_step_message_says_stop_not_skip() {
         let e = WriteError::UnsupportedStep(Step::AddBootEntry).to_string();
-        assert!(e.contains("khong bo qua"), "{e}");
+        assert!(e.contains("not skipping"), "{e}");
     }
 
     // ---------------- Suy so dia vat ly (kenh Windows) ----------------

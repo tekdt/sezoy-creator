@@ -73,13 +73,13 @@ impl core::fmt::Display for LockError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             LockError::MoThatBai { path, ma_error } => {
-                write!(f, "mo {path} that bai (loi {ma_error})")
+                write!(f, "opening {path} failed (error {ma_error})")
             }
             LockError::IoctlThatBai {
                 path,
                 ioctl,
                 ma_error,
-            } => write!(f, "{ioctl} tren {path} that bai (loi {ma_error})"),
+            } => write!(f, "{ioctl} on {path} failed (error {ma_error})"),
         }
     }
 }

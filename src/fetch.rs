@@ -85,15 +85,15 @@ pub enum FetchError {
 impl core::fmt::Display for FetchError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            FetchError::NotPinned(k) => write!(f, "{k:?}: chua ghim nguon tai"),
+            FetchError::NotPinned(k) => write!(f, "{k:?}: no pinned download source"),
             FetchError::NotOfficial { url, host } => write!(
                 f,
-                "TU CHOI: host `{host}` khong nam trong danh sach CHINH THUC \
-                 ({url}). Chi tai tu nguon chinh thuc."
+                "REFUSED: host `{host}` is not in the OFFICIAL allowlist \
+                 ({url}). Only official sources are fetched."
             ),
-            FetchError::BadUrl(u) => write!(f, "URL sai dinh dang: {u}"),
-            FetchError::Download(m) => write!(f, "tai that bai: {m}"),
-            FetchError::HashMismatch(m) => write!(f, "hash KHONG khop: {m}"),
+            FetchError::BadUrl(u) => write!(f, "bad URL: {u}"),
+            FetchError::Download(m) => write!(f, "download failed: {m}"),
+            FetchError::HashMismatch(m) => write!(f, "hash MISMATCH: {m}"),
         }
     }
 }
@@ -233,12 +233,12 @@ pub fn ensure(
                 {
                     Ok(m) => m,
                     Err(e) => {
-                        last = format!("{host}: boc goi: {e}");
+                        last = format!("{host}: unpack: {e}");
                         continue;
                     }
                 };
                 if let Err(e) = assets::verify_download(kind, &member) {
-                    last = format!("{host}: member sau boc: {e}");
+                    last = format!("{host}: member after unpack: {e}");
                     continue;
                 }
                 // Gói không giữ lại — chỉ giữ file đích (owner chốt `OD-191`).
@@ -310,7 +310,7 @@ pub fn curl_download(curl: &str) -> impl Fn(&str) -> Result<Vec<u8>, String> + '
         let out = std::process::Command::new(curl)
             .args(["-sS", "-L", "--fail", "--max-time", "1800", url])
             .output()
-            .map_err(|e| format!("khong chay duoc `{curl}`: {e}"))?;
+            .map_err(|e| format!("cannot run `{curl}`: {e}"))?;
         if !out.status.success() {
             return Err(format!(
                 "curl exit {}: {}",
@@ -430,7 +430,7 @@ mod tests {
             url: "https://evil.example/x".into(),
             host: "evil.example".into(),
         };
-        assert!(e.to_string().contains("CHINH THUC"), "{e}");
+        assert!(e.to_string().contains("OFFICIAL"), "{e}");
     }
 
     /// `ensure_all` giữ **đúng thứ tự** đầu vào, và một loại lỗi **không** chặn

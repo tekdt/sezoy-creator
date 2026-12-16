@@ -124,7 +124,7 @@ impl KetQuaMedia {
             so_file,
             byte_boot: 0,
             determine_form_data: DataFs::Raw,
-            report_ky_tu: format!("ghi ké vào {mount}"),
+            report_ky_tu: format!("sidecar write to {mount}"),
         }
     }
 }
@@ -177,7 +177,7 @@ where
             .checked_sub(data_lba + 1)
             .ok_or_else(|| WorkflowError::GiaiDoanThatBai {
                 phase: GiaiDoan::KiemTraThietBi,
-                reason_do: format!("thiet bi {n_sector} sector, khong du cho ESP {esp_n} + DATA",),
+                reason_do: format!("device {n_sector} sectors, not enough for ESP {esp_n} + DATA",),
             })?;
     let data_bytes = data_n * ss;
     chay.finish_phase()?;
@@ -224,7 +224,7 @@ where
     let fat_img = crate::mkmedia::build_fat16(PHAN_VUNG_BOOT_BYTES, &mf).map_err(|e| {
         WorkflowError::GiaiDoanThatBai {
             phase: GiaiDoan::DinhDangESP,
-            reason_do: format!("dung FAT16 ESP: {e}"),
+            reason_do: format!("use FAT16 for the ESP: {e}"),
         }
     })?;
     let (so_file, byte_boot) = (yeu_require.file_boot.len(), fat_img.len() as u64);
@@ -328,9 +328,9 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
     let so = match device.rsplit("PhysicalDrive").next() {
         Some(s) => match s.parse::<u32>() {
             Ok(n) => n,
-            Err(_) => return format!("khong doc duoc so dia tu {device}"),
+            Err(_) => return format!("cannot read the disk number from {device}"),
         },
-        None => return format!("duong dan khong phai PhysicalDrive: {device}"),
+        None => return format!("path is not a PhysicalDrive: {device}"),
     };
 
     let vols = match volumelock::volumes_on_disk(so) {
@@ -338,7 +338,7 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
         Err(e) => return format!("liet ke volume: {e}"),
     };
     if vols.is_empty() {
-        return "kernel chua cap nhat bang phan vung (0 volume)".into();
+        return "kernel has not updated the partition table (0 volumes)".into();
     }
 
     let mut write_subject = Vec::new();
@@ -349,7 +349,7 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
             if let Some(kt) = drivemount::drive_letter_of(v) {
                 match drivemount::remove_drive_letter(v) {
                     Ok(n) => write_subject.push(format!("ESP: go {kt}: ({n} diem)")),
-                    Err(e) => write_subject.push(format!("ESP: go {kt}: that bai ({e})")),
+                    Err(e) => write_subject.push(format!("ESP: remove {kt}: failed ({e})")),
                 }
             }
             continue;
@@ -358,7 +358,7 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
         let kq = drivemount::ensure_drive_letter(v, drivemount::CHO_TOI_DA);
         write_subject.push(format!(
             "DATA{}: {kq}",
-            if data_raw { " (RAW, chua dinh dang)" } else { "" }
+            if data_raw { " (RAW, not formatted)" } else { "" }
         ));
     }
     write_subject.join("; ")
@@ -368,7 +368,7 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
 fn assign_ky_tu_for_data(_device_bi: &str, _data_raw: bool) -> String {
     // Linux/macOS: kernel tu gan theo `/etc/fstab`/`udisks`; khong co API
     // tuong duong va khong can.
-    "khong can tren nen nay".into()
+    "not needed on this platform".into()
 }
 
 /// Kiểm yêu cầu **trước khi chạm một byte nào**.
@@ -377,7 +377,7 @@ fn check_request(y: &YeuCauMedia<'_>, chay: &mut Chay<'_>) -> Result<(), Workflo
     if y.device.is_empty() {
         return Err(WorkflowError::GiaiDoanThatBai {
             phase: GiaiDoan::KiemTraThietBi,
-            reason_do: "duong dan thiet bi rong".into(),
+            reason_do: "empty device path".into(),
         });
     }
     // Phải đủ chỗ cho ESP + DATA + sector cuối. `PHAN_VUNG_BOOT_BYTES` tính
@@ -387,7 +387,7 @@ fn check_request(y: &YeuCauMedia<'_>, chay: &mut Chay<'_>) -> Result<(), Workflo
         return Err(WorkflowError::GiaiDoanThatBai {
             phase: GiaiDoan::KiemTraThietBi,
             reason_do: format!(
-                "thiet bi {} byte < toi thieu {} byte",
+                "device {} bytes < minimum {} bytes",
                 y.total_byte, toi_thieu
             ),
         });
@@ -550,7 +550,7 @@ fn write_table<D: Read + Write + Seek>(
             if data_lba + data_n > u32::MAX as u64 {
                 return Err(WorkflowError::GiaiDoanThatBai {
                     phase: g,
-                    reason_do: "MBR chi ho tro LBA 32-bit — thiet bi qua lon, chon GPT".into(),
+                    reason_do: "MBR supports only 32-bit LBA — device too large, choose GPT".into(),
                 });
             }
             let mut e1 = MbrEntry::inside();
@@ -774,14 +774,14 @@ fn write_esp_content<D: Read + Write + Seek>(
                     Ok(y) => y,
                     Err(_) => tm.open_dir(x).map_err(|e| WorkflowError::GiaiDoanThatBai {
                         phase: g,
-                        reason_do: format!("mo thu muc {x}: {e}"),
+                        reason_do: format!("open directory {x}: {e}"),
                     })?,
                 };
             }
             let mut fh = tm.create_file(part[part.len() - 1]).map_err(|e| {
                 WorkflowError::GiaiDoanThatBai {
                     phase: g,
-                    reason_do: format!("tao {duong}: {e}"),
+                    reason_do: format!("create {duong}: {e}"),
                 }
             })?;
             fh.write_all(content).map_err(|e| error_io(g, e))?;
@@ -799,11 +799,11 @@ fn write_esp_content<D: Read + Write + Seek>(
     let mut region2 = VungPhanVung::new(&mut *d, offset, bytes).map_err(|e| error_io(g, e))?;
     crate::fatfix::fix_dot_entries(&mut region2).map_err(|e| WorkflowError::GiaiDoanThatBai {
         phase: g,
-        reason_do: format!("sua muc '.'/'..': {e}"),
+        reason_do: format!("fix '.'/'..' entries: {e}"),
     })?;
     crate::fatfix::write_fsinfo(&mut region2).map_err(|e| WorkflowError::GiaiDoanThatBai {
         phase: g,
-        reason_do: format!("ghi FSInfo: {e}"),
+        reason_do: format!("write FSInfo: {e}"),
     })?;
     Ok((so, total))
 }

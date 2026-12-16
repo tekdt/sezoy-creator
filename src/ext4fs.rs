@@ -135,13 +135,13 @@ impl core::fmt::Display for Ext4Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Ext4Error::QuaNho { bytes, need } => {
-                write!(f, "phan vung {bytes} byte qua nho (can >= {need})")
+                write!(f, "partition {bytes} bytes is too small (need >= {need})")
             }
             Ext4Error::BlockKhongHopLe(b) => {
-                write!(f, "co block {b} khong hop le (chi 1024/2048/4096)")
+                write!(f, "invalid block size {b} (only 1024/2048/4096)")
             }
-            Ext4Error::HinhHoc(m) => write!(f, "hinh hoc khong chia het: {m}"),
-            Ext4Error::Io(m) => write!(f, "loi vao/ra: {m}"),
+            Ext4Error::HinhHoc(m) => write!(f, "geometry not divisible: {m}"),
+            Ext4Error::Io(m) => write!(f, "I/O error: {m}"),
         }
     }
 }
@@ -216,7 +216,7 @@ pub fn compute_layout(bytes: u64, block_size: u32) -> Result<BoCuc, Ext4Error> {
     // Moi nhom phai chua duoc: 2 bitmap + inode table + it nhat 1 block du lieu.
     if 2 + inode_table_blocks + 1 > blocks_per_group {
         return Err(Ext4Error::HinhHoc(format!(
-            "block {block_size} khong du cho {inode_table_blocks} block inode table"
+            "block {block_size} is too small for a {inode_table_blocks}-block inode table"
         )));
     }
 
@@ -706,7 +706,7 @@ pub fn build_inode_journal(
 ) -> Result<(Vec<u8>, Vec<u32>), Ext4Error> {
     if blocks.len() < 12 {
         return Err(Ext4Error::HinhHoc(format!(
-            "journal {} block — can >= 12 (12 con tro truc tiep)",
+            "journal {} blocks — need >= 12 (12 direct pointers)",
             blocks.len()
         )));
     }
@@ -717,7 +717,7 @@ pub fn build_inode_journal(
     let toi_da_gian_next = block_size as usize / 4;
     if con_lai.len() > toi_da_gian_next {
         return Err(Ext4Error::HinhHoc(format!(
-            "journal {} block vuot {} (12 truc tiep + {} gian tiep don)",
+            "journal {} blocks exceed {} (12 direct + {} single indirect)",
             blocks.len(),
             12 + toi_da_gian_next,
             toi_da_gian_next
@@ -959,7 +959,7 @@ pub fn format<D: Write + Seek>(
         ));
     }
     if gdt.len() as u32 > compute_gdt_blocks(&bc) * bc.block_size {
-        return Err(Ext4Error::HinhHoc("bang GDT vuot so block da tinh".into()));
+        return Err(Ext4Error::HinhHoc("GDT exceeds the computed block count".into()));
     }
 
     // Ghi superblock + GDT.

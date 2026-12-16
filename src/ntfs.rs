@@ -118,14 +118,14 @@ impl core::fmt::Display for NtfsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NtfsError::QuaNho { bytes, need } => {
-                write!(f, "phan vung {bytes} byte qua nho (can >= {need})")
+                write!(f, "partition {bytes} bytes is too small (need >= {need})")
             }
             NtfsError::CumKhongHopLe(c) => write!(
                 f,
-                "co cum {c} khong hop le (mkntfs: 512..=65536, luy thua 2)"
+                "invalid cluster size {c} (mkntfs: 512..=65536, power of 2)"
             ),
-            NtfsError::HinhHoc(m) => write!(f, "hinh hoc sai: {m}"),
-            NtfsError::Io(m) => write!(f, "loi vao/ra: {m}"),
+            NtfsError::HinhHoc(m) => write!(f, "invalid geometry: {m}"),
+            NtfsError::Io(m) => write!(f, "I/O error: {m}"),
         }
     }
 }
@@ -1007,7 +1007,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 0 ($MFT) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 0 ($MFT) is full".into()))?,
     );
 
     // (1) $MFTMirr
@@ -1045,7 +1045,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 1 ($MFTMirr) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 1 ($MFTMirr) is full".into()))?,
     );
 
     // (2) $LogFile
@@ -1076,7 +1076,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 2 ($LogFile) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 2 ($LogFile) is full".into()))?,
     );
 
     // (3) $Volume — VOLUME_NAME + VOLUME_INFORMATION
@@ -1126,7 +1126,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 3 ($Volume) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 3 ($Volume) is full".into()))?,
     );
 
     // (4) $AttrDef
@@ -1157,7 +1157,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 4 ($AttrDef) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 4 ($AttrDef) is full".into()))?,
     );
 
     // (5) . — thu muc goc
@@ -1192,7 +1192,7 @@ pub fn format<D: Write + Seek>(
     };
     let indx = build_indx_block(bc.cluster_bytes, &entry, 1);
     if indx.is_empty() {
-        return Err(NtfsError::HinhHoc("INDX khong du cho".into()));
+        return Err(NtfsError::HinhHoc("INDX too small".into()));
     }
     write(f, c_root_idx * cs, &indx)?;
 
@@ -1239,7 +1239,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 5 (root) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 5 (root) is full".into()))?,
     );
 
     // (6) $Bitmap
@@ -1277,7 +1277,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 6 ($Bitmap) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 6 ($Bitmap) is full".into()))?,
     );
 
     // (7) $Boot
@@ -1308,7 +1308,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 7 ($Boot) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 7 ($Boot) is full".into()))?,
     );
 
     // (8) $BadClus
@@ -1351,7 +1351,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 8 ($BadClus) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 8 ($BadClus) is full".into()))?,
     );
 
     // (9) $Secure — toi thieu: DATA rong + INDEX_ROOT $SDH/$SII rong
@@ -1395,7 +1395,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 9 ($Secure) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 9 ($Secure) is full".into()))?,
     );
 
     // (10) $UpCase
@@ -1447,7 +1447,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 10 ($UpCase) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 10 ($UpCase) is full".into()))?,
     );
 
     // (11) $Extend — thu muc, INDEX_ROOT $I30 rong
@@ -1477,7 +1477,7 @@ pub fn format<D: Write + Seek>(
                 },
             ],
         )
-        .ok_or_else(|| NtfsError::HinhHoc("entry 11 ($Extend) day".into()))?,
+        .ok_or_else(|| NtfsError::HinhHoc("entry 11 ($Extend) is full".into()))?,
     );
 
     let _ = name_up16; // (giu cho de doc)

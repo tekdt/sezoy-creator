@@ -50,9 +50,9 @@ pub struct JsonFileSource {
 impl DeviceSource for JsonFileSource {
     fn list(&self) -> Result<Vec<DeviceSnapshot>, String> {
         let raw = std::fs::read(&self.path)
-            .map_err(|e| format!("doc {} loi: {e}", self.path.display()))?;
+            .map_err(|e| format!("reading {} failed: {e}", self.path.display()))?;
         serde_json::from_slice::<Vec<DeviceSnapshot>>(&raw)
-            .map_err(|e| format!("JSON snapshot loi ({}): {e}", self.path.display()))
+            .map_err(|e| format!("JSON snapshot failed ({}): {e}", self.path.display()))
     }
 }
 
@@ -124,7 +124,7 @@ mod tests {
         let p = std::env::temp_dir().join("sezoy-devs-does-not-exist-xyz.json");
         let _ = std::fs::remove_file(&p);
         let err = JsonFileSource { path: p }.list().unwrap_err();
-        assert!(err.contains("doc "), "{err}");
+        assert!(err.contains("reading "), "{err}");
     }
 
     #[test]
@@ -136,7 +136,7 @@ mod tests {
         ));
         std::fs::write(&tmp, b"not json").unwrap();
         let err = JsonFileSource { path: tmp.clone() }.list().unwrap_err();
-        assert!(err.contains("JSON snapshot loi"), "{err}");
+        assert!(err.contains("JSON snapshot failed"), "{err}");
         let _ = std::fs::remove_file(&tmp);
     }
 }

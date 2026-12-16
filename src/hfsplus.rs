@@ -111,8 +111,8 @@ impl core::fmt::Display for HfsError {
             HfsError::QuaNho { bytes, need } => {
                 write!(f, "volume {bytes} byte qua nho (can >= {need})")
             }
-            HfsError::HinhHoc(s) => write!(f, "hinh hoc HFS+ khong hop le: {s}"),
-            HfsError::Io(s) => write!(f, "loi vao/ra: {s}"),
+            HfsError::HinhHoc(s) => write!(f, "invalid HFS+ geometry: {s}"),
+            HfsError::Io(s) => write!(f, "I/O error: {s}"),
         }
     }
 }
@@ -639,7 +639,7 @@ pub fn format<D: Write + Seek>(
         0,
         1,
     )
-    .ok_or_else(|| HfsError::HinhHoc("catalog leaf khong du cho".into()))?;
+    .ok_or_else(|| HfsError::HinhHoc("catalog leaf too small".into()))?;
     write(f, bc.lcn_catalog as u64 * bs + ns, &leaf)?;
 
     // ---------- 4. Allocation file (bitmap) ----------

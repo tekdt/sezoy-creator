@@ -150,7 +150,7 @@ impl<D: Read + Write + Seek> ThietBiDem<D> {
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "thiet bi ghi 0 byte",
+                    "device wrote 0 bytes",
                 ));
             }
             write += n;
@@ -188,7 +188,7 @@ impl<D: Read + Write + Seek> Write for ThietBiDem<D> {
         if self.pos >= self.len {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "ghi vuot cuoi thiet bi",
+                "write past the end of the device",
             ));
         }
         let ssb = self.ss_bytes();

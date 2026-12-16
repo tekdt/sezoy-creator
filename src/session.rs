@@ -64,7 +64,7 @@ impl core::fmt::Display for LoiPhien {
             LoiPhien::Fingerprint(m) => write!(f, "fingerprint: {m}"),
             LoiPhien::MaHoa(m) => write!(f, "ma hoa: {m}"),
             LoiPhien::GiaiMa(m) => write!(f, "giai ma: {m}"),
-            LoiPhien::KhongCoThuMuc => write!(f, "khong xac dinh duoc thu muc du lieu"),
+            LoiPhien::KhongCoThuMuc => write!(f, "cannot determine the data directory"),
             LoiPhien::Envelope(m) => write!(f, "envelope: {m}"),
             LoiPhien::Io(m) => write!(f, "io: {m}"),
         }
@@ -181,11 +181,11 @@ pub fn doc_phien(
     now: u64,
 ) -> Result<String, LoiPhien> {
     if !con_han(p, now) {
-        return Err(LoiPhien::GiaiMa("phien het han".into()));
+        return Err(LoiPhien::GiaiMa("session expired".into()));
     }
     let machine = khoa.fingerprint()?;
     if machine != p.machine {
-        return Err(LoiPhien::GiaiMa("sai may".into()));
+        return Err(LoiPhien::GiaiMa("wrong machine".into()));
     }
     let blob = b64_decode(&p.blob).map_err(LoiPhien::Envelope)?;
     let raw = khoa.giai_ma(&blob, machine.as_bytes())?;
@@ -315,7 +315,7 @@ fn win_fingerprint() -> Result<String, LoiPhien> {
     // SAFETY: buffer + len hợp lệ; API ghi tối đa `len` ký tự.
     let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
     if ok == 0 {
-        return Err(LoiPhien::Fingerprint("GetComputerNameExW that bai".into()));
+        return Err(LoiPhien::Fingerprint("GetComputerNameExW failed".into()));
     }
     Ok(format!("win:{}", String::from_utf16_lossy(&buf[..len as usize])))
 }
@@ -427,7 +427,7 @@ impl KhoaMay for AesMayLinux {
         use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 
         if blob.len() <= NONCE_LEN {
-            return Err(LoiPhien::GiaiMa("blob qua ngan".into()));
+            return Err(LoiPhien::GiaiMa("blob too short".into()));
         }
         let key_bytes = derive_key()?;
         let unbound =
