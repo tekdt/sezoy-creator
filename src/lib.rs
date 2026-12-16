@@ -43,6 +43,7 @@ pub mod i18n;
 pub mod ipxeauth;
 pub mod job;
 pub mod legacy;
+pub mod logo;
 pub mod media;
 pub mod mediabuild;
 pub mod mediapipe;

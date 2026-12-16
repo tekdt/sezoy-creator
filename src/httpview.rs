@@ -241,7 +241,7 @@ impl<B: AuthBackend> HttpView<B> {
 
         let known = matches!(
             path,
-            "/" | "/app.css"
+            "/" | "/app.css" | "/favicon.ico" | "/logo.png"
                 | "/app.js"
                 | "/api/status"
                 | "/api/i18n"
@@ -274,6 +274,12 @@ impl<B: AuthBackend> HttpView<B> {
                 status: 200,
                 content_type: "application/javascript; charset=utf-8",
                 body: app_js().into_bytes(),
+            },
+            // `CH-1237`: favicon + logo nhung (PNG giai ma tu base64 hardcode).
+            ("GET", "/favicon.ico" | "/logo.png") => HttpResponse {
+                status: 200,
+                content_type: "image/png",
+                body: crate::logo::png_bytes().to_vec(),
             },
             ("GET", "/api/status") => HttpResponse::json(200, &self.snapshot()),
             ("GET", "/api/i18n") => self.locale(&req.path),
@@ -1225,7 +1231,8 @@ fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
 /// Dựng HTML với bundle i18n nhúng sẵn tại [`I18N_PLACEHOLDER`].
 fn index_html() -> String {
     let _ = I18N_PLACEHOLDER;
-    INDEX_HTML.to_string()
+    // `CH-1237`: thay placeholder logo (favicon + brand-mark) bang base64.
+    INDEX_HTML.replace(crate::logo::LOGO_PLACEHOLDER, crate::logo::SEZOY_LOGO_PNG_B64)
 }
 
 /// Ghép bundle i18n vào `app.js` (placeholder nằm trong JS, không trong HTML).
@@ -1738,6 +1745,30 @@ mod tests {
             ));
             assert_eq!(r.status, 200, "host {host}");
         }
+    }
+
+    /// `CH-1237`: logo SEZOY nhung — HTML phai het placeholder, co favicon
+    /// data-URI + brand-mark la <img>, va route /favicon.ico tra PNG that.
+    #[test]
+    fn index_html_embeds_logo_and_favicon_route_serves_png() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req_h("GET", "/", "", &[("host", "localhost:18766")]));
+        assert_eq!(r.status, 200);
+        let h = String::from_utf8_lossy(&r.body);
+        assert!(!h.contains("__SEZOY_LOGO_B64__"), "con placeholder logo");
+        assert!(h.contains("rel=\"icon\" type=\"image/png\""), "thieu favicon link");
+        assert!(h.contains("<img class=\"brand-mark\""), "thieu brand logo img");
+        assert!(h.contains("data:image/png;base64,iVBORw0KGgo"), "data URI khong phai PNG");
+
+        let fav = v.handle(&req_h(
+            "GET",
+            "/favicon.ico",
+            "",
+            &[("host", "localhost:18766")],
+        ));
+        assert_eq!(fav.status, 200);
+        assert_eq!(fav.content_type, "image/png");
+        assert_eq!(&fav.body[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
