@@ -503,4 +503,4 @@ loadDevices();
 loadMediaTargets();
 renderSteps();
 renderJob();  // buoc 4 chua chay job
-refreshStatus();  // OD-190: quyet dinh hien login hay wizard => "no job yet" thay vi de trong
+refreshStatus();  // OD-190: quyet dinh hien login hay wizard => hien trang thai job thay vi de trong
