@@ -7,3 +7,5 @@ private_key*
 /target
 /dist
 /build
+# Asset tai ve (ghim hash) — khong commit (CH-1239)
+/assets/

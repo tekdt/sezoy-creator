@@ -82,6 +82,12 @@ REM assets mac dinh <repo>\assets: thieu thi buoc 2 cua wizard khong bao gio rea
 if "%SEZOY_ASSETS%"=="" set "SEZOY_ASSETS=%REPO%\assets"
 if not exist "%SEZOY_OUT%" mkdir "%SEZOY_OUT%"
 if not exist "%SEZOY_ASSETS%" mkdir "%SEZOY_ASSETS%"
+REM CH-1239: ipxe-shim.efi/ipxe.efi la asset MustBundle (SEZOY tu build, khong
+REM co nguon tai) - neu may co repo SEZOY anh em va assets con thieu thi chep
+REM vao (Check Asset van kiem hash ghim truoc khi dung).
+set "SEZOY_TOOLS=%REPO%\..\SEZOY\Tools\Bootloaders\ipxe_x86_64-sb"
+if exist "%SEZOY_TOOLS%\ipxe-shim.efi" if not exist "%SEZOY_ASSETS%\ipxe-shim.efi" copy /y "%SEZOY_TOOLS%\ipxe-shim.efi" "%SEZOY_ASSETS%\ipxe-shim.efi" >nul
+if exist "%SEZOY_TOOLS%\ipxe.efi" if not exist "%SEZOY_ASSETS%\ipxe.efi" copy /y "%SEZOY_TOOLS%\ipxe.efi" "%SEZOY_ASSETS%\ipxe.efi" >nul
 echo [run] GUI: http://%SEZOY_BIND%  - Ctrl+C to stop
 echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZOY_RES%
 echo [run]   assets=%SEZOY_ASSETS%

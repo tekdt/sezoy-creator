@@ -1462,6 +1462,12 @@ fn cmd_ghi_dia(
         );
         return ExitCode::from(2);
     }
+    if sidecar {
+        // `CH-1239`: nguoi van hanh da bat --allow-system-disk-sidecar tuong
+        // minh = xac nhan ghi ke ⇒ mo cong boot-entry cho executor (OD-174)
+        // cho tien trinh nay, thay vi bat dat bien moi truoc bang tay.
+        std::env::set_var("SEZOY_ALLOW_BOOT_ENTRY", "1");
+    }
     if !sidecar && !dev.removable {
         eprintln!(
             "[build-media] refused `{}` (system={} removable={})",

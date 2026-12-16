@@ -253,9 +253,10 @@ function goStep(n) {
 // `selectable` (dung duoc) KHAC `formattable` (format duoc): dia he thong dung
 // duoc o che do ghi ke (`Sidecar`, OD-171) nhung van khong format duoc.
 function verdictLabel(d) {
-  // OD-172: dia he thong KHONG BAO GIO chon duoc tu GUI — noi ro ly do.
-  if (d.system_disk) return t('verdict_system_disk');
+  // `CH-1239`: dia he thong co volume ghi ke thi chon duoc (sidecar); khong
+  // co volume du cho thi assess la Impossible ⇒ `selectable=false` truoc.
   if (d.selectable === false) return t('verdict_impossible');
+  if (d.system_disk) return t('verdict_system_disk');
   const v = d.verdict || '';
   if (v === 'impossible') return t('verdict_impossible');
   if (v === 'non_destructive') return t('verdict_safe');
@@ -280,7 +281,7 @@ async function loadDevices() {
   S.devices.forEach(d => {
     // `OD-171`: chi chan khi assess ket luan Impossible. Dia he thong co
     // volume de ghi ke la HOP LE (che do `sidecar`).
-    const blocked = d.selectable === false || d.system_disk;
+    const blocked = d.selectable === false;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'dev' + (blocked ? ' is-blocked' : '') + (d.id === S.selectedId ? ' is-active' : '');
@@ -337,7 +338,7 @@ function wireStep2() {
     // ghim (`assets.rs`), nen neu khong co co nay buoc 2 KHONG BAO GIO ready.
     // Cung nghia voi `--allow-unpinned` cua CLI; ket qua LUON duoc bao ra duoi
     // dang `unpinned_used` de khong ai tuong file do da duoc kiem hash.
-    const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1');
+    const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1&fetch=1');
     if (s >= 400) {
       S.mediaOk = false; renderSteps();
       $('mmsg').textContent = (v.error === 'assets_dir_not_set') ? t('media_no_dir') : errLine(s, v);
@@ -364,12 +365,16 @@ function wireStep2() {
 // Nhan thu 2 phu thuoc CHE DO GHI: format thi hoi "khong phai dia he thong",
 // ghi ke thi cau do vo nghia (dich CHINH LA dia he thong) — doi sang hoi dung
 // dieu quan trong: "toi chap nhan khong format, chi chep file".
-function confirm2Label() { return t('confirm2'); }
+function confirm2Label() {
+  return t(S.selected && S.selected.system_disk ? 'confirm2_sidecar' : 'confirm2');
+}
 function wireStep3() {
   const upd = () => {
+    const cf2t0 = $('cf2') && $('cf2').nextElementSibling;
+    if (cf2t0) cf2t0.textContent = confirm2Label();
     // Dia "Destructive" (phai xoa bang phan vung) => bat buoc ca 2 hop. Dung
     // `verdict` (ma on dinh), KHONG do chuoi `headline` tieng Viet.
-    const need = (S.selected && S.selected.verdict === 'destructive') ? 2 : 1;
+    const need = (S.selected && (S.selected.verdict === 'destructive' || S.selected.system_disk)) ? 2 : 1;
     S.confirmed = need === 2 ? ($('cf1').checked && $('cf2').checked) : $('cf1').checked;
     renderSteps();
   };
@@ -414,8 +419,14 @@ function wireStep4() {
   $('jstart') && ($('jstart').onclick = async () => {
     // Media da arch: target suy ra tu arch (UEFI+SB; grub.cfg re nhanh luc chay).
     const target = targetFor(S.arch) || '';
+    const isSys = !!(S.selected && S.selected.system_disk);
     const [s, v] = await j('POST', '/api/job/start', {
-    mode: 'cay-file', target: target,
+    // Dia he thong: ghi-dia che do Sidecar (ghi ke + boot entry) — cay-file
+    // chi dung cay thu muc trong out-dir, khong dung vao dia nao.
+    mode: isSys ? 'ghi-dia' : 'cay-file', target: target,
+    confirmations: (($('cf1') && $('cf1').checked) ? 1 : 0) + (($('cf2') && $('cf2').checked) ? 1 : 0),
+    allow_system_disk_sidecar: isSys,
+    table: S.table, datafs: S.datafs, label: S.label,
     boot_timeout: Number(($('btimeout') || {}).value) || 3,
   });
     if (s >= 400) { jtext().textContent = errLine(s, v); return; }
