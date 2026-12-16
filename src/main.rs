@@ -66,7 +66,45 @@ fn usage() {
     eprintln!("Project-wide for ISOs without Secure Boot support.");
 }
 
+/// Windows console events: `Ctrl+C`, `Ctrl+Break`, console close, logoff and
+/// shutdown. `serve` must stop the moment the operator asks, even while a job
+/// thread is writing media; the handler ends the process at once so the exe
+/// file is released (otherwise the next build fails with error 5).
+///
+/// `start /b` creates the process in a **new process group**, which disables
+/// `Ctrl+C` for it; `SetConsoleCtrlHandler(None, FALSE)` restores the normal
+/// handling before our own handler is added.
+#[cfg(windows)]
+fn install_console_handler() {
+    use windows_sys::Win32::System::Console::{
+        SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+        CTRL_SHUTDOWN_EVENT,
+    };
+    use windows_sys::Win32::System::Threading::ExitProcess;
+
+    unsafe extern "system" fn on_console_event(ctrl: u32) -> i32 {
+        match ctrl {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT => {
+                // Hard stop: no atexit/cleanup may keep the console or the exe
+                // file busy.
+                unsafe { ExitProcess(0) };
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe {
+        SetConsoleCtrlHandler(None, 0);
+        SetConsoleCtrlHandler(Some(on_console_event), 1);
+    }
+}
+
+#[cfg(not(windows))]
+fn install_console_handler() {}
+
 fn main() -> ExitCode {
+    install_console_handler();
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 {
         usage();

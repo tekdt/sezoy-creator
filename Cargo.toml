@@ -41,6 +41,11 @@ tar = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    # `Win32_System_Console`: `SetConsoleCtrlHandler` — Ctrl+C must stop `serve`
+    # at once (and re-enable Ctrl+C when `start /b` put us in a new group).
+    # `Win32_System_Threading`: `ExitProcess` for the hard stop in the handler.
+    "Win32_System_Console",
+    "Win32_System_Threading",
     # `OD-190`: DPAPI (`CryptProtectData`/`CryptUnprotectData`) cho phien dang
     # nhap luu tren may (`src/session.rs`) — khoa do HĐH giu, khong secret RAW.
     "Win32_Security_Cryptography",
