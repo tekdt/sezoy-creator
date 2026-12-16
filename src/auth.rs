@@ -484,6 +484,30 @@ impl<B: AuthBackend> AuthEngine<B> {
         Ok(())
     }
 
+    /// `serve` khởi động: chỉ nhận `sezoy-client.json` (`Configured`) khi
+    /// **đã có `parent_token`** (nạp từ phiên 30 ngày hợp lệ ở bước trước).
+    ///
+    /// File config đơn thuần **không** mang parent token. Trước đây `serve`
+    /// cứ nhận `Configured` sau khi `resume_config` ⇒ GUI tưởng đã đăng nhập
+    /// (`state:"configured"`, `authenticated:true`) nhưng bước 4 gọi
+    /// `/api/auth/child-tokens` / tạo child token thì engine trả
+    /// [`SaasError::WrongState`] `"chua co parent_token"` → HTTP `409
+    /// wrong_state` ("Unexpected state. Refresh and try again."). Không có
+    /// parent thì **không thể** liệt kê/tạo child token, nên trả `Ok(false)`
+    /// và **không đổi state** (giữ `Idle`) để GUI hiện màn hình đăng nhập.
+    /// Trả `Ok(true)` khi đã nạp config (giữ parent token để bước 4 chạy).
+    pub fn resume_config_if_parent(
+        &mut self,
+        path: PathBuf,
+        cfg: &ClientConfig,
+    ) -> Result<bool, SaasError> {
+        if self.parent_token().is_none() {
+            return Ok(false);
+        }
+        self.resume_config(path, cfg)?;
+        Ok(true)
+    }
+
     /// `OD-190`: nạp lại `parent_token` từ **phiên lưu** trên máy (đã giải mã)
     /// — `serve` gọi lúc khởi động để bỏ qua form đăng nhập khi phiên còn hạn.
     ///
@@ -934,6 +958,25 @@ mod tests {
         assert!(!format!("{:?}", e.state()).contains("csecret"));
         // Quota khong nam trong schema §6.1 ⇒ None, khong doan so luot.
         assert_eq!(e.quota(), None);
+    }
+
+    #[test]
+    fn resume_config_without_parent_is_skipped() {
+        // `CH-1256`: config don thuan khong mang parent token ⇒ KHONG nhan
+        // `Configured` (neu nhan, buoc 4 tra 409 wrong_state "chua co
+        // parent_token"). Phai giu `Idle` de GUI hien man hinh dang nhap.
+        let mut e = engine(Fake::new());
+        let path = PathBuf::from("lab/sezoy-client.json");
+        assert!(!e.resume_config_if_parent(path.clone(), &client_cfg()).unwrap());
+        assert_eq!(e.state(), &AuthState::Idle);
+        assert!(e.parent_token().is_none());
+
+        // Co parent (phien 30 ngay hop le) ⇒ nap config nhu cu VA giu parent
+        // ⇒ buoc 4 liet ke/tao child token lai chay duoc.
+        e.resume_parent_token(&Secret::new("ptid.ptsecret")).unwrap();
+        assert!(e.resume_config_if_parent(path.clone(), &client_cfg()).unwrap());
+        assert_eq!(e.state(), &AuthState::Configured(path));
+        assert!(e.parent_token().is_some());
     }
 
     #[test]

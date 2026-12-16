@@ -12,9 +12,14 @@ let authState = 'idle';
 // Hien man hinh login khi CHUA dang nhap; chi khi da co parent token
 // (have_parent_token tro di) moi hien wizard. Chua dang nhap thi khong lo
 // buoc nao cua wizard (steps/dia/Back/Next deu nam trong #main da bi an).
+// `CH-1256`: `signedIn` la HAM doc `authState` moi lan goi. Truoc day no chi la
+// bien `const` CUC BO trong `renderAuth`, nen `refreshStatus` goi `signedIn`
+// ngay sau dang nhap bi ReferenceError → khong tai duoc danh sach child token.
+function isSignedIn() {
+  return ['have_parent_token', 'have_child_token', 'configured'].includes(authState);
+}
 function renderAuth() {
-  const signedIn = ['have_parent_token', 'have_child_token', 'configured'].includes(authState);
-  const needLogin = !signedIn;
+  const needLogin = !isSignedIn();
   const a = $('auth'), m = $('main');
   if (a) a.hidden = !needLogin;
   if (m) m.hidden = needLogin;
@@ -91,7 +96,7 @@ async function refreshStatus() {
   // `CH-1245`: ngay khi đã đăng nhập, tải MỘT lần danh sách child token
   // (kèm trạng thái bind + quota) để đổ dropdown bước 4 và hiện số thiết
   // bị còn tạo được trong menu Account — không chờ tới lúc ghi đĩa.
-  if (signedIn) void loadChildTokens();
+  if (isSignedIn()) void loadChildTokens();
   return v;
 }
 
@@ -123,7 +128,15 @@ async function loadChildTokens() {
   const sel = $('childsel'); if (!sel) return;
   const prev = sel.value || 'new';
   const [s, v] = await j('GET', '/api/auth/child-tokens');
-  if (s >= 400) { fillChildOptions(childTokensLoaded, prev); return; }
+  if (s >= 400) {
+    // `CH-1256`: KHONG nuot loi. Truoc day cho nay `return` im lang nen dropdown
+    // rong ma khong ai biet vi sao; nguoi dung chi thay nut Tao bao
+    // "Unexpected state. Refresh and try again." (409 `wrong_state` khi engine
+    // thieu parent token). Hien dung ma loi de biet can dang nhap lai.
+    fillChildOptions(childTokensLoaded, prev);
+    show(s, v);
+    return;
+  }
   childTokensLoaded = v.child_tokens || [];
   if (v.quota) {
     $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?');

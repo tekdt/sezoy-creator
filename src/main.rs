@@ -621,11 +621,22 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     }
     match sezoy_creator::saas::read_client_config(&out_dir) {
         Ok((path, cfg)) => {
-            if let Err(e) = eng.resume_config(path.clone(), &cfg) {
-                eprintln!("[serve] {e}");
-                return ExitCode::from(1);
+            // `CH-1256`: config don thuan KHONG mang parent token. Chi nhan
+            // `Configured` khi da co parent (tu phien 30 ngay) — neu khong,
+            // buoc 4 (liet ke/tao child token) tra `409 wrong_state` trong khi
+            // GUI van hien "da dang nhap". Thieu parent ⇒ giu `Idle` de GUI
+            // hien man hinh dang nhap lai.
+            match eng.resume_config_if_parent(path.clone(), &cfg) {
+                Ok(true) => println!("[serve] resume {} (configured)", path.display()),
+                Ok(false) => println!(
+                    "[serve] found {} but no saved session/parent token; sign in to manage child tokens",
+                    path.display()
+                ),
+                Err(e) => {
+                    eprintln!("[serve] {e}");
+                    return ExitCode::from(1);
+                }
             }
-            println!("[serve] resume {} (configured)", path.display());
         }
         Err(WriteError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
