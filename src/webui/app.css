@@ -160,8 +160,15 @@ img.brand-mark { background: none; object-fit: contain; }
 #pbar::-webkit-progress-value { background: var(--done); }
 #pbar::-moz-progress-bar { background: var(--done); }
 .log { margin: 10px 0 0; padding: 12px; min-height: 80px; max-height: 30vh; overflow: auto; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
-.acct { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 8px; }
-.acct summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+/* Menu Account tren topbar (CH-1241): nut bam mo panel, khong chiem buoc 4. */
+.acct-menu { position: relative; }
+.acct-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); cursor: pointer; font: inherit; }
+.acct-btn:hover { background: var(--surface-2); }
+.burger { display: inline-flex; flex-direction: column; gap: 3px; }
+.burger i { display: block; width: 16px; height: 2px; background: currentColor; border-radius: 1px; }
+.acct-panel { position: absolute; right: 0; top: calc(100% + 8px); width: min(340px, 92vw); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 12px 32px rgba(0, 0, 0, .18); padding: 14px; z-index: 60; }
+.acct-panel .actions { margin-top: 10px; }
+.acct-panel .btn { min-height: 44px; }
 .quota { margin: 8px 0; }
 
 /* thong bao */

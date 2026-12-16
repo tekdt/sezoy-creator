@@ -2239,21 +2239,29 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// `CH-1241` (owner chot thay co che tu nhay buoc truoc day): wizard
+    /// KHONG tu chuyen buoc — nut Next sang khi buoc hien tai done la duong
+    /// tien duy nhat; buoc 2 tu kiem asset (khong nut Check Asset); buoc 3
+    /// can tick DU ca hai o; Account la menu tren topbar, khong nam o buoc 4.
     #[test]
-    fn wizard_auto_advances_when_a_step_becomes_valid() {
-        // Owner: "bước nào xong sẽ sáng bước tiếp theo". Buoc vua hop le phai
-        // tu sang buoc ke tiep, nhung KHONG duoc day lai khi nguoi dung Back ve
-        // mot buoc da xong tu truoc (nen phai co bang `prevDone` theo doi canh).
+    fn wizard_next_button_gates_forward_motion_only() {
         let js = app_js();
-        assert!(js.contains("const prevDone"), "thieu bang canh trang thai");
-        assert!(js.contains("prevDone[n]"), "khong cap nhat canh trang thai");
-        assert!(
-            js.contains("if (d && !prevDone[n] && n === S.step)"),
-            "thieu dieu kien chi nhay khi buoc VUA hop le"
-        );
-        assert!(js.contains("goStep(adv)"), "khong chuyen buoc");
-        // index_html phai con du 4 pane s1..s4 (dich cua viec tu chuyen buoc).
         let h = index_html();
+        assert!(!js.contains("prevDone"), "con co che tu nhay buoc");
+        assert!(!js.contains("goStep(adv)"), "con tu chuyen buoc");
+        assert!(
+            js.contains("nextBtn.disabled = !canNext"),
+            "thieu cong Next theo dieu kien buoc"
+        );
+        assert!(js.contains("async function checkAssets"), "thieu tu kiem asset");
+        assert!(js.contains("void checkAssets()"), "chua goi tu kiem khi vao buoc 2");
+        assert!(!h.contains("id=\"mcheck\""), "con nut Check Asset thu cong");
+        assert!(
+            js.contains("$('cf1').checked && $('cf2').checked"),
+            "buoc 3 phai can du ca hai o"
+        );
+        assert!(h.contains("id=\"acct-panel\""), "thieu menu Account tren topbar");
+        assert!(!h.contains("<details class=\"acct\""), "con khoi Account mo rong o buoc 4");
         assert!(
             (1..=4).all(|n| h.contains(&format!("id=\"s{n}\""))),
             "thieu pane s1..s4"
@@ -2268,7 +2276,7 @@ mod tests {
         let js = app_js();
         assert!(h.contains("id=\"march\""), "thieu chon kien truc media");
         assert!(!h.contains("id=\"mtarget\""), "khong duoc bat chon target");
-        assert!(h.contains("id=\"mcheck\""), "thieu nut kiem asset");
+        assert!(!h.contains("id=\"mcheck\""), "nut Check Asset da bo (CH-1241)");
         assert!(
             h.contains("data-i18n=\"step_media\""),
             "thieu ten buoc media"

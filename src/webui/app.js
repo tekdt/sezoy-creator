@@ -168,10 +168,8 @@ function stepUnlocked(n) {
   return true;
 }
 
-// Theo doi chuyen trang thai de chi tu nhay khi buoc VUA hop le (khong nhay
-// lai khi nguoi dung bam Back ve mot buoc da xong tu truoc).
-const prevDone = { 1: false, 2: false, 3: false, 4: false };
-
+// `CH-1241`: khong con tu nhay buoc — nut Next (chi sang khi buoc hien tai
+// done) la duong tien duy nhat; renderSteps chi ve lai trang thai.
 function renderSteps() {
   const items = [...document.querySelectorAll('.step')];
   items.forEach(li => {
@@ -209,15 +207,6 @@ function renderSteps() {
   // tong hop xac nhan
   if (S.step === 3) renderSummary();
   void done;
-
-  // buoc vua hop le => sang buoc ke tiep (giu 420ms de thay dau ✓ xanh)
-  let adv = 0;
-  for (let n = 1; n <= 3; n++) {
-    const d = stepDone(n);
-    if (d && !prevDone[n] && n === S.step) adv = n + 1;
-    prevDone[n] = d;
-  }
-  if (adv) setTimeout(() => { if (S.step === adv - 1 && stepDone(adv - 1)) goStep(adv); }, 420);
 }
 
 function renderSummary() {
@@ -245,6 +234,9 @@ function goStep(n) {
   if (n > S.step && !stepUnlocked(n)) return;
   S.step = n;
   renderSteps();
+  // `CH-1241`: vao buoc 2 thi tu kiem asset (ke ca tai asset ghim con thieu);
+  // Next chi sang khi kiem xong va dat — khong con nut Check Asset rieng.
+  if (n === 2) void checkAssets();
 }
 
 /* ---------- buoc 1: dia ---------- */
@@ -296,8 +288,7 @@ async function loadDevices() {
       S.selectedId = d.id;
       S.selected = sv.selected || d;
       S.confirmed = false;
-      const cf2t = $('cf2') && $('cf2').nextElementSibling;
-      if (cf2t) cf2t.textContent = confirm2Label();
+      refreshConfirmLabels();
       $('devdetail').textContent = deviceMeta(d);
       loadDevices(); renderSteps();
     });
@@ -321,19 +312,18 @@ async function loadMediaTargets() {
   if (!S.assetsDir) $('mmsg').textContent = t('media_no_dir');
   renderSteps();
 }
-function wireStep2() {
-  document.querySelectorAll('input[name=table]').forEach(r => r.addEventListener('change', () => {
-    S.table = (document.querySelector('input[name=table]:checked') || {}).value || 'mbr';
-    S.mediaOk = false; renderSteps();
-  }));
-  $('datafs').addEventListener('change', () => { S.datafs = $('datafs').value; });
-  $('label').addEventListener('input', () => { S.label = $('label').value || 'SEZOY_DATA'; });
-  const march = $('march');
-  if (march) march.addEventListener('change', () => { S.arch = march.value; S.mediaOk = false; renderSteps(); });
-  $('mcheck').addEventListener('click', async () => {
-    $('mdetail').innerHTML = '';
-    const target = targetFor(S.arch);
-    if (!target) { S.mediaOk = false; $('mmsg').textContent = t('media_no_target'); renderSteps(); return; }
+// `CH-1241`: kiem asset TU DONG moi khi vao buoc 2 / doi arch / doi bang phan
+// vung — nut Next chi sang khi kiem xong va dat. Khong con nut Check Asset.
+let assetsChecking = false;
+async function checkAssets() {
+  if (assetsChecking) return;
+  const target = targetFor(S.arch);
+  if (!target) { S.mediaOk = false; $('mmsg').textContent = t('media_no_target'); renderSteps(); return; }
+  if (!$('mmsg')) return;
+  assetsChecking = true;
+  $('mdetail').innerHTML = '';
+  $('mmsg').textContent = t('media_checking');
+  try {
     // `allow_unpinned=1`: GRUB2 shim/core do distro ky chua co hash trong bang
     // ghim (`assets.rs`), nen neu khong co co nay buoc 2 KHONG BAO GIO ready.
     // Cung nghia voi `--allow-unpinned` cua CLI; ket qua LUON duoc bao ra duoi
@@ -358,28 +348,47 @@ function wireStep2() {
       const li = document.createElement('li'); li.textContent = x.file + ': ' + t('asset_' + x.state, x.state); $('mdetail').appendChild(li);
     });
     renderSteps();
-  });
+  } finally {
+    assetsChecking = false;
+  }
+}
+function wireStep2() {
+  document.querySelectorAll('input[name=table]').forEach(r => r.addEventListener('change', () => {
+    S.table = (document.querySelector('input[name=table]:checked') || {}).value || 'mbr';
+    S.mediaOk = false; renderSteps(); void checkAssets();
+  }));
+  $('datafs').addEventListener('change', () => { S.datafs = $('datafs').value; });
+  $('label').addEventListener('input', () => { S.label = $('label').value || 'SEZOY_DATA'; });
+  const march = $('march');
+  if (march) march.addEventListener('change', () => { S.arch = march.value; S.mediaOk = false; renderSteps(); void checkAssets(); });
 }
 
 /* ---------- buoc 3: xac nhan ---------- */
 // Nhan thu 2 phu thuoc CHE DO GHI: format thi hoi "khong phai dia he thong",
 // ghi ke thi cau do vo nghia (dich CHINH LA dia he thong) — doi sang hoi dung
 // dieu quan trong: "toi chap nhan khong format, chi chep file".
+function confirm1Label() {
+  if (S.selected && S.selected.system_disk) return t('confirm1_sidecar');
+  if (S.selected && S.selected.verdict === 'destructive') return t('confirm1');
+  return t('confirm1_nondestructive');
+}
 function confirm2Label() {
   return t(S.selected && S.selected.system_disk ? 'confirm2_sidecar' : 'confirm2');
 }
+function refreshConfirmLabels() {
+  const l1 = $('cf1-label'); if (l1) l1.textContent = confirm1Label();
+  const cf2t = $('cf2') && $('cf2').nextElementSibling;
+  if (cf2t) cf2t.textContent = confirm2Label();
+}
 function wireStep3() {
   const upd = () => {
-    const cf2t0 = $('cf2') && $('cf2').nextElementSibling;
-    if (cf2t0) cf2t0.textContent = confirm2Label();
-    // Dia "Destructive" (phai xoa bang phan vung) => bat buoc ca 2 hop. Dung
-    // `verdict` (ma on dinh), KHONG do chuoi `headline` tieng Viet.
-    const need = (S.selected && (S.selected.verdict === 'destructive' || S.selected.system_disk)) ? 2 : 1;
-    S.confirmed = need === 2 ? ($('cf1').checked && $('cf2').checked) : $('cf1').checked;
+    refreshConfirmLabels();
+    // `CH-1241`: bat buoc tick DU CA HAI o moi enable Next (ke ca ghi ke
+    // khong format va sidecar dia he thong) — khong con tu nhay buoc 4.
+    S.confirmed = $('cf1').checked && $('cf2').checked;
     renderSteps();
   };
-  const cf2t = $('cf2').nextElementSibling;
-  if (cf2t) cf2t.textContent = confirm2Label();
+  refreshConfirmLabels();
   $('cf1').addEventListener('change', upd);
   $('cf2').addEventListener('change', upd);
 }
@@ -437,6 +446,21 @@ function wireStep4() {
 
 /* ---------- tai khoan (trong details) ---------- */
 function wireAccount() {
+  // `CH-1241`: Account la menu hamburger tren topbar (truoc day la khoi mo
+  // rong nam trong buoc 4). Bam nut de mo/dong; bam ra ngoai hoac Escape dong.
+  const tg = $('acct-toggle'), panel = $('acct-panel');
+  if (tg && panel) {
+    const close = () => { panel.hidden = true; tg.setAttribute('aria-expanded', 'false'); };
+    tg.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const open = panel.hidden;
+      panel.hidden = !open;
+      tg.setAttribute('aria-expanded', String(open));
+    });
+    panel.addEventListener('click', ev => ev.stopPropagation());
+    document.addEventListener('click', close);
+    document.addEventListener('keydown', ev => { if (ev.key === 'Escape') close(); });
+  }
   let pollTimer = null;
   const refresh = refreshStatus;
   S.refresh = refresh;
@@ -460,7 +484,7 @@ function fillLangs() {
   sel.innerHTML = '';
   codes.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = (I18N[c].metadata && I18N[c].metadata.name) || c; sel.appendChild(o); });
   sel.value = codes.includes(lang()) ? lang() : 'en';
-  sel.onchange = () => { try { localStorage.setItem('sezoy-lang', sel.value); } catch (e) { } applyI18n(); renderSteps(); if (S.refresh) S.refresh(); };
+  sel.onchange = () => { try { localStorage.setItem('sezoy-lang', sel.value); } catch (e) { } applyI18n(); refreshConfirmLabels(); renderSteps(); if (S.refresh) S.refresh(); };
 }
 
 /* ---------- dieu huong ---------- */

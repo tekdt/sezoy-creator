@@ -16,6 +16,24 @@
     <label class="sr-only" for="lang" data-i18n="lang_label">Language</label>
     <select id="lang" class="lang-select"></select>
     <span id="state" class="pill" title="status">…</span>
+    <div class="acct-menu">
+      <button type="button" id="acct-toggle" class="acct-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="acct-panel">
+        <span class="burger" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span data-i18n="account_title">Account</span>
+      </button>
+      <div id="acct-panel" class="acct-panel" role="menu" hidden>
+        <div class="quota"><p id="qtext" class="muted"></p><progress id="qbar" class="bar" max="1" value="0"></progress></div>
+        <div class="actions wrap">
+          <button id="dev" class="btn" data-i18n="btn_device">Sign in with device code</button>
+          <button id="child" class="btn" data-i18n="btn_child">Exchange child token</button>
+          <button id="cfg" class="btn" data-i18n="btn_config">Write sezoy-client.json</button>
+          <button id="signout" class="btn btn-quiet" data-i18n="btn_signout">Sign out</button>
+        </div>
+        <p id="link" class="msg"></p>
+        <p id="err" class="msg msg-err"></p>
+        <pre id="out" class="log"></pre>
+      </div>
+    </div>
   </div>
 </header>
 
@@ -122,9 +140,6 @@
         <label class="field"><span data-i18n="label_title">Data label</span>
           <input id="label" value="SEZOY_DATA" maxlength="11"></label>
       </div>
-      <div class="actions">
-        <button id="mcheck" class="btn btn-primary" data-i18n="btn_media_check">Check assets</button>
-      </div>
       <p id="mmsg" class="msg"></p>
       <ul id="mdetail" class="assets"></ul>
     </div>
@@ -133,7 +148,7 @@
     <div class="pane" id="s3" role="group" hidden>
       <div class="confirm-box">
         <p id="csum" class="summary"></p>
-        <label class="check"><input type="checkbox" id="cf1"> <span data-i18n="confirm1"></span></label>
+        <label class="check"><input type="checkbox" id="cf1"> <span id="cf1-label"></span></label>
         <label class="check"><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
         <label class="field"><span data-i18n="boot_timeout">Boot menu timeout (seconds)</span>
           <input id="btimeout" type="number" min="1" max="300" value="3"></label>
@@ -151,19 +166,6 @@
       <p id="jtext" class="muted"></p>
       <progress id="jbar" class="bar" max="100" value="0"></progress>
       <pre id="jlog" class="log"></pre>
-      <details class="acct">
-        <summary data-i18n="account_title">Account</summary>
-        <div class="quota"><p id="qtext" class="muted"></p><progress id="qbar" class="bar" max="1" value="0"></progress></div>
-        <div class="actions wrap">
-          <button id="dev" class="btn" data-i18n="btn_device">Sign in with device code</button>
-          <button id="child" class="btn" data-i18n="btn_child">Exchange child token</button>
-          <button id="cfg" class="btn" data-i18n="btn_config">Write sezoy-client.json</button>
-          <button id="signout" class="btn btn-quiet" data-i18n="btn_signout">Sign out</button>
-        </div>
-        <p id="link" class="msg"></p>
-        <p id="err" class="msg msg-err"></p>
-        <pre id="out" class="log"></pre>
-      </details>
     </div>
   </section>
 
