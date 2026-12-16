@@ -1,35 +1,37 @@
 # SEZOY Bootstrap Creator
 
-SEZOY Bootstrap Creator tạo USB hoặc ổ cứng có khả năng khởi động vào môi trường cài đặt SEZOY qua mạng. Chương trình đăng nhập SaaS bằng parent token hoặc tài khoản/mật khẩu, xin một child token cho thiết bị sắp tạo, rồi ghi cây file khởi động (iPXE + GRUB2, UEFI/Secure Boot và BIOS) lên đĩa đã chọn. File `sezoy-client.json` chứa bootstrap token được ghi ở thư mục đầu ra của mỗi lần tạo.
+[English](README.md) · [Tiếng Việt](README.vi.md)
 
-Công cụ có hai cách dùng: giao diện web chạy trên loopback (mặc định `http://127.0.0.1:8765`) và CLI với các lệnh `serve`, `auth-device`, `auth-login`, `build-media`, `fetch-assets`, `mok-gen`, `mok-check`.
+SEZOY Bootstrap Creator makes a USB stick or internal drive that boots into the SEZOY network install environment. The program signs in to SaaS with a parent token or with an account and password, requests a child token for the device you are about to create, then writes the boot file tree (iPXE + GRUB2, UEFI/Secure Boot and BIOS) to the disk you selected. The `sezoy-client.json` file that holds the bootstrap token lands in the output directory of each creation run.
 
-## Yêu cầu trước khi chạy
+The tool has two ways to use it: a web interface on loopback (default `http://127.0.0.1:8765`) and a CLI with the commands `serve`, `auth-device`, `auth-login`, `build-media`, `fetch-assets`, `mok-gen`, `mok-check`.
 
-- Rust qua `rustup` để chạy từ mã nguồn. Lệnh `cargo` phải có trong `PATH`.
-- `curl` trong `PATH`. Creator dùng curl để gọi API SaaS và tải asset. Windows 10 trở lên đã có sẵn `curl.exe`.
-- Quyền Administrator (Windows) hoặc `sudo` (Linux) khi ghi đĩa thật. Quyền này chỉ cần cho tiến trình mở thiết bị để ghi.
-- Kết nối tới máy chủ SaaS (`https://tekdt.org`) khi đăng nhập và khi tạo child token.
-- Thư mục asset chứa các file khởi động đã ghim hash: GRUB2 shim/core, module GRUB2 và iPXE. Chạy `fetch-assets` để tải những file có nguồn chính thức. Hai file `ipxe-shim.efi` và `ipxe.efi` của bản Secure Boot không có nguồn tải, phải có sẵn trong thư mục asset.
+## Requirements
 
-## Chạy từ mã nguồn
+- Rust through `rustup` to run from source. The `cargo` command must be on your `PATH`.
+- `curl` on your `PATH`. Creator uses curl to call the SaaS API and to download assets. Windows 10 and later ship with `curl.exe`.
+- Administrator rights (Windows) or `sudo` (Linux) when writing to a real disk. You only need them for the process that opens the device for writing.
+- A connection to the SaaS server (`https://tekdt.org`) when signing in and when creating a child token.
+- An asset directory that holds the hash-pinned boot files: GRUB2 shim/core, GRUB2 modules and iPXE. Run `fetch-assets` to download the files that have an official source. The Secure Boot copies of `ipxe-shim.efi` and `ipxe.efi` have no download source and must already sit in the asset directory.
+
+## Run from source
 
 Windows:
 
 ```bat
-run.bat                  REM mở giao diện web ở http://127.0.0.1:8765
-run.bat help             REM danh sách lệnh CLI
-run.bat test             REM cargo test toàn bộ
-run.bat check            REM fmt --check + clippy -D warnings + test
-run.bat examples         REM liệt kê example test
-run.bat ex <ten> [...]   REM chạy một example
+run.bat                  REM open the web UI at http://127.0.0.1:8765
+run.bat help             REM list the CLI commands
+run.bat test             REM run the whole cargo test suite
+run.bat check            REM fmt --check + clippy -D warnings + tests
+run.bat examples         REM list the test examples
+run.bat ex <name> [...]  REM run one example
 ```
 
-Linux hoặc WSL thay `run.bat` bằng `run.sh`, ví dụ `bash run.sh gui`.
+On Linux or WSL, replace `run.bat` with `run.sh`, for example `bash run.sh gui`.
 
-`run.bat` lấy các giá trị mặc định từ biến môi trường, ghi đè được khi cần:
+`run.bat` takes its defaults from environment variables. Override them when you need to:
 
-| Biến | Mặc định |
+| Variable | Default |
 |---|---|
 | `SEZOY_BASE_URL` | `https://tekdt.org` |
 | `SEZOY_LABEL` | `local` |
@@ -38,80 +40,80 @@ Linux hoặc WSL thay `run.bat` bằng `run.sh`, ví dụ `bash run.sh gui`.
 | `SEZOY_BIND` | `127.0.0.1:8765` |
 | `SEZOY_ASSETS` | `<repo>\assets` |
 
-Nếu máy có repo SEZOY đặt cạnh (`..\SEZOY`), `run.bat` tự chép `ipxe-shim.efi`/`ipxe.efi` vào thư mục asset khi còn thiếu. Mã hash ghim vẫn được kiểm trước khi dùng.
+If the SEZOY repo sits next to this one (`..\SEZOY`), `run.bat` copies `ipxe-shim.efi`/`ipxe.efi` into the asset directory when they are missing. Creator still checks the pinned hashes before it uses them.
 
-## Dùng giao diện web
+## Use the web UI
 
-Mở địa chỉ loopback mà `serve` in ra, ví dụ `http://127.0.0.1:8765`.
+Open the loopback address that `serve` prints, for example `http://127.0.0.1:8765`.
 
-1. **Đăng nhập.** Chưa đăng nhập thì trang chỉ hiện màn hình đăng nhập, không hiện wizard. Chọn một trong hai tab:
-   - Tab **Parent token**: dán parent token đầy đủ dạng `<id>.<secret>`. Chỉ dán phần `<id>` sẽ báo lỗi sai định dạng.
-   - Tab **Account**: nhập tài khoản và mật khẩu. Ô mã tenant chỉ cần khi tên tài khoản tồn tại ở nhiều tenant.
-   
-   Ô **Remember sign-in for 30 days** tick được trước khi đăng nhập. Sau khi xác thực thành công, creator mới ghi phiên đã mã hoá xuống đĩa máy này. Chỉ bật trên máy của kỹ thuật viên, không bật trên máy khách.
+1. **Sign in.** Until you sign in, the page shows only the sign-in screen, no wizard. Pick one of the two tabs:
+   - **Parent token** tab: paste the full parent token in `<id>.<secret>` form. Pasting only the `<id>` part returns a format error.
+   - **Account** tab: enter the account and password. The tenant code field is only needed when the same account name exists in several tenants.
 
-2. **Bước 1, chọn đĩa.** Danh sách đĩa kèm kết luận đánh giá của từng đĩa. Đĩa hệ thống có volume còn trống chọn được ở chế độ ghi ké (sidecar, chỉ chép file và thêm boot entry, không format). Đĩa không ghi được bị chặn ngay.
+   You can tick **Remember sign-in for 30 days** before you sign in. Creator writes the encrypted saved session to disk on this machine only after sign-in succeeds. Turn it on only on a technician machine, never on a customer machine.
 
-3. **Bước 2, cấu hình media.** Chọn bảng phân vùng (MBR hoặc GPT), filesystem cho phân vùng dữ liệu (exFAT, FAT32, NTFS, ext4), kiến trúc (x86_64 hoặc aarch64) và nhãn đĩa. Creator tự kiểm asset ngay khi vào bước này và tự tải asset còn thiếu có nguồn chính thức. Nút **Next** chỉ sáng khi mọi asset bắt buộc đã sẵn sàng.
+2. **Step 1, pick a disk.** The disk list shows a verdict for each disk. A system disk with free space on a volume stays selectable in sidecar mode: creator copies files and adds a boot entry, and never formats. Disks that cannot be written are blocked on the spot.
 
-4. **Bước 3, xác nhận.** Phải tick đủ hai ô xác nhận thì **Next** mới sáng. Chọn lại đĩa khác hoặc đổi bất kỳ tùy chọn nào ở bước 2 sẽ bỏ tick cả hai ô. Trường thời gian chờ menu boot chỉ hiện khi đĩa đích là ổ cứng; USB tự khởi động nên không có trường này.
+3. **Step 2, configure the media.** Pick the partition table (MBR or GPT), the data partition filesystem (exFAT, FAT32, NTFS, ext4), the architecture (x86_64 or aarch64) and the disk label. Creator checks the assets as soon as you enter this step and downloads any missing asset that has an official source. **Next** lights up only when every required asset is ready.
 
-5. **Bước 4, tạo đĩa.** Dropdown child token nằm ngay trên nút tạo. Mặc định là **Create a new child token**. Chọn một token cũ trong danh sách sẽ dùng lại token đó; token đã bind với máy khác hiện thêm chữ `(bound)`. Bấm **Create boot media** để bắt đầu. Job tự tạo child token (hoặc dùng token đã chọn), tự ghi `sezoy-client.json` vào thư mục đầu ra, rồi mới ghi đĩa. Nút **Cancel** chỉ sáng trong lúc job đang chạy.
+4. **Step 3, confirm.** Tick both confirmation boxes to light up **Next**. Picking a different disk or changing any option in step 2 clears both boxes. The boot menu timeout field shows only when the target is an internal drive. A USB stick boots on its own, so it has no such field.
 
-Menu **Account** (nút hamburger trên topbar) hiện số thiết bị còn tạo được theo quota tenant đã cấp, nút **Exchange child token** để cấp token con mới, và **Sign out**. Khi đăng xuất, nếu máy đang lưu phiên 30 ngày còn hạn, creator hỏi kỹ thuật viên có xoá luôn phiên đã lưu không. Đồng ý thì lần mở creator sau phải đăng nhập lại từ đầu. Không đồng ý thì chỉ thoát phiên hiện tại, phiên đã lưu giữ nguyên. Không có phiên đã lưu thì đăng xuất thẳng ra màn hình đăng nhập.
+5. **Step 4, create the boot media.** The child token dropdown sits right above the create button. The default entry is **Create a new child token**. Pick an existing token in the list to reuse it. A token already bound to another machine shows `(bound)` after its name. Click **Create boot media** to start. The job creates the child token (or reuses the one you picked), writes `sezoy-client.json` into the output directory, and only then writes the disk. **Cancel** lights up only while a job runs.
 
-Một child token chỉ dùng lại được trên chính máy đã tạo ra nó, vì secret của token được lưu mã hoá trên máy đó. Token thuộc cùng parent token nhưng tạo ở máy khác vẫn hiện trong danh sách, bị disable kèm ghi chú không có trên máy này.
+The **Account** menu (the hamburger button in the topbar) shows how many more devices your tenant quota allows, has **Exchange child token** for issuing a fresh child token, and **Sign out**. On sign-out, if this machine holds a saved 30-day session that is still valid, creator asks whether to delete it too. Agree and the next Creator start forces a fresh sign-in. Decline and only the current session ends; the saved session stays. With no saved session, sign-out goes straight to the sign-in screen.
 
-## Dùng CLI
+A child token can be reused only on the machine that created it, because that machine holds the token secret in its encrypted local store. Tokens that belong to the same parent token but were created on another machine still appear in the list, disabled, with a note that they are not on this machine.
 
-Đăng nhập bằng tài khoản để lấy parent token rồi đổi sang child token, ghi `sezoy-client.json` vào `--out-dir`:
+## Use the CLI
+
+Sign in with an account to get a parent token, exchange it for a child token, and write `sezoy-client.json` into `--out-dir`:
 
 ```bat
-auth-login --base-url https://tekdt.org --account <acc> --label <ten-may> ^
-           --out-dir <thu-muc-ra> --resource-id <id> --password-stdin
+auth-login --base-url https://tekdt.org --account <acc> --label <machine-name> ^
+           --out-dir <output-dir> --resource-id <id> --password-stdin
 ```
 
-Luồng duyệt thiết bị (RFC 8628) thay đăng nhập mật khẩu bằng lệnh `auth-device` cùng bộ tham số trừ `--account`/`--password-*`. Lệnh này xin mã thiết bị, chờ người dùng duyệt trên trình duyệt, rồi ghi cùng một file cấu hình.
+The device approval flow (RFC 8628) replaces the password sign-in with the `auth-device` command, using the same arguments minus `--account`/`--password-*`. It requests a device code, waits for the user to approve it in a browser, then writes the same config file.
 
-Chạy giao diện web trực tiếp, không qua `run.bat`:
+Run the web UI directly, without `run.bat`:
 
 ```bat
-serve --base-url https://tekdt.org --label <ten-may> --out-dir <thu-muc-ra> ^
-      --resource-id <id> --assets-dir <thu-muc-asset> [--bind 127.0.0.1:8765]
+serve --base-url https://tekdt.org --label <machine-name> --out-dir <output-dir> ^
+      --resource-id <id> --assets-dir <asset-dir> [--bind 127.0.0.1:8765]
 ```
 
-`serve` tự nạp lại `sezoy-client.json` đã có trong `--out-dir` nếu file thuộc đúng SaaS. Giao diện chỉ bind loopback. Tuỳ chọn `--devices-json <snapshots.json>` thay enumerator đĩa thật bằng file JSON, dùng cho lab.
+`serve` reloads an existing `sezoy-client.json` from `--out-dir` when the file belongs to the same SaaS. The UI binds loopback only. The `--devices-json <snapshots.json>` option swaps the real disk enumerator for a JSON file, for lab use.
 
-Dựng cây file khởi động vào thư mục đầu ra, không ghi đĩa:
+Build the boot file tree into an output directory without writing a disk:
 
 ```bat
-build-media --target x86_64-uefi-sb --assets-dir <thu-muc-asset> ^
-            --iso <file-ipxe.iso> --out-dir <thu-muc-ra> ^
+build-media --target x86_64-uefi-sb --assets-dir <asset-dir> ^
+            --iso <ipxe.iso-file> --out-dir <output-dir> ^
             --base-url https://tekdt.org --client-config <sezoy-client.json>
 ```
 
-Target nhận dạng `<arch>-<bios|uefi[-sb|-nosb]>`: `x86_64-bios`, `x86_64-uefi-sb`, `x86_64-uefi-nosb`, `i386-bios`, `i386-uefi-nosb`, `aarch64-uefi-sb`, `aarch64-uefi-nosb`. Giao diện web luôn dựng media đa năng theo kiến trúc đã chọn (UEFI kèm Secure Boot, GRUB tự rẽ nhánh BIOS/UEFI lúc chạy); target tường minh ở CLI dành cho trường hợp cần một firmware cố định. `--auth-base-url` đặt base nhúng vào `autoexec.ipxe`, mặc định `http://child.tekdt.org`. `--allow-unpinned` cho dùng các file GRUB2 do distro ký mà bảng ghim chưa có hash. `--fetch` tải asset thiếu từ nguồn chính thức trước khi dựng.
+A target takes the form `<arch>-<bios|uefi[-sb|-nosb]>`: `x86_64-bios`, `x86_64-uefi-sb`, `x86_64-uefi-nosb`, `i386-bios`, `i386-uefi-nosb`, `aarch64-uefi-sb`, `aarch64-uefi-nosb`. The web UI always builds universal media for the architecture you picked (UEFI with Secure Boot, with GRUB branching to BIOS or UEFI at runtime); an explicit CLI target is for the case where you need one fixed firmware. `--auth-base-url` sets the base embedded in `autoexec.ipxe`, default `http://child.tekdt.org`. `--allow-unpinned` accepts GRUB2 files signed by a distro that the pin table has no hash for. `--fetch` downloads missing assets from official sources before building.
 
-Tải asset đã ghim vào thư mục asset:
-
-```bat
-fetch-assets --assets-dir <thu-muc-asset> [--target x86_64-uefi-sb]
-```
-
-Không truyền `--target` thì tải mọi asset đã ghim. Chỉ host trong allowlist cứng mới được tải, file tải về được kiểm sha256, file đã có sẵn được bỏ qua.
-
-Sinh khoá MOK để ký ISO không hỗ trợ Secure Boot:
+Download the pinned assets into the asset directory:
 
 ```bat
-mok-gen --out-dir <thu-muc-ra>    REM tạo private.pem, mok.cer, mok.esl
-mok-check <file.cer>              REM in fingerprint của một chứng chỉ .cer
+fetch-assets --assets-dir <asset-dir> [--target x86_64-uefi-sb]
 ```
 
-Chạy `sezoy-creator help` để xem toàn bộ tham số của từng lệnh.
+Without `--target`, creator downloads every pinned asset. Only hosts on the hard-coded allowlist may be downloaded from, every download passes a sha256 check, and files already present are skipped.
 
-## Build bản phát hành
+Generate MOK keys to sign an ISO that has no Secure Boot support:
 
-Build 9 sản phẩm (Windows `.exe` CRT tĩnh và Linux musl tĩnh cho amd64/i386/arm64, kèm gói `.deb`) nằm trong `dist/`:
+```bat
+mok-gen --out-dir <output-dir>    REM creates private.pem, mok.cer, mok.esl
+mok-check <file.cer>              REM prints the fingerprint of a .cer file
+```
+
+Run `sezoy-creator help` to see every argument of every command.
+
+## Build the release
+
+One command builds all 9 products (static-CRT Windows `.exe` and static Linux musl builds for amd64/i386/arm64, plus `.deb` packages) into `dist/`:
 
 ```bat
 build.bat
@@ -121,16 +123,16 @@ build.bat
 bash build.sh
 ```
 
-Script tự kiểm và tự cài toolchain còn thiếu. Chi tiết các tuỳ chọn, lý do chọn zig và musl, cách đóng gói `.deb` nằm ở [BUILD.md](BUILD.md).
+The scripts check for the toolchains they need and install what is missing. [BUILD.md](BUILD.md) covers the options, why zig and musl, and how the `.deb` packages are assembled.
 
-## Giới hạn cần biết
+## Limits to know
 
-- Giao diện web chỉ nghe trên loopback. Muốn người khác truy cập phải đặt sau cơ chế khác, creator không tự mở ra mạng.
-- Ghi toàn bộ đĩa đích xoá mọi dữ liệu trên đĩa đó. Đĩa hệ thống chỉ ghi ké, không format trong bất kỳ trường hợp nào.
-- Phiên lưu 30 ngày mã hoá theo máy (DPAPI trên Windows). Copy thư mục cấu hình sang máy khác không giải mã được.
-- Đăng nhập là điều kiện của mọi lần tạo đĩa: media mang child token của tenant đã đăng nhập, thiếu token thì job dừng với lỗi thay vì ghi media không dùng được.
-- Một số asset, gồm `ipxe-shim.efi` và `ipxe.efi` bản Secure Boot, phải đóng gói sẵn trong thư mục asset. Creator báo rõ khi thiếu thay vì âm thầm bỏ qua.
+- The web UI listens on loopback only. Put something else in front of it before you expose it to anyone else; creator does not open itself to the network.
+- Writing a whole target disk wipes every byte on that disk. A system disk takes sidecar writes only and is never formatted, in any case.
+- The saved 30-day session is encrypted per machine (DPAPI on Windows). Copying the config directory to another machine does not decrypt it.
+- Sign-in is a condition of every media creation: the media carries the child token of the tenant you signed in with, and a missing token stops the job with an error instead of writing unusable media.
+- Some assets, including the Secure Boot `ipxe-shim.efi` and `ipxe.efi`, must ship inside the asset directory. Creator reports them missing in plain words instead of skipping them silently.
 
-## Giấy phép
+## License
 
-MIT, xem [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
