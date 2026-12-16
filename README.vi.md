@@ -60,9 +60,9 @@ Mở địa chỉ loopback mà `serve` in ra, ví dụ `http://127.0.0.1:8765`.
 
 5. **Bước 4, tạo đĩa.** Dropdown child token nằm ngay trên nút tạo. Mặc định là **Create a new child token**. Chọn một token cũ trong danh sách sẽ dùng lại token đó; token đã bind với máy khác hiện thêm chữ `(bound)`. Bấm **Create boot media** để bắt đầu. Job tự tạo child token (hoặc dùng token đã chọn), tự ghi `sezoy-client.json` vào thư mục đầu ra, rồi mới ghi đĩa. Nút **Cancel** chỉ sáng trong lúc job đang chạy.
 
-Menu **Account** (nút hamburger trên topbar) hiện số thiết bị còn tạo được theo quota tenant đã cấp, nút **Exchange child token** để cấp token con mới, và **Sign out**. Khi đăng xuất, nếu máy đang lưu phiên 30 ngày còn hạn, creator hỏi kỹ thuật viên có xoá luôn phiên đã lưu không. Đồng ý thì lần mở creator sau phải đăng nhập lại từ đầu. Không đồng ý thì chỉ thoát phiên hiện tại, phiên đã lưu giữ nguyên. Không có phiên đã lưu thì đăng xuất thẳng ra màn hình đăng nhập.
+Menu **Account** (nút hamburger trên topbar) hiện số thiết bị còn tạo được theo quota tenant đã cấp và nút **Sign out**. Khi đăng xuất, nếu máy đang lưu phiên 30 ngày còn hạn, creator hỏi kỹ thuật viên có xoá luôn phiên đã lưu không. Đồng ý thì lần mở creator sau phải đăng nhập lại từ đầu. Không đồng ý thì chỉ thoát phiên hiện tại, phiên đã lưu giữ nguyên. Không có phiên đã lưu thì đăng xuất thẳng ra màn hình đăng nhập.
 
-Một child token chỉ dùng lại được trên chính máy đã tạo ra nó, vì secret của token được lưu mã hoá trên máy đó. Token thuộc cùng parent token nhưng tạo ở máy khác vẫn hiện trong danh sách, bị disable kèm ghi chú không có trên máy này.
+Mọi child token của parent token đều hiện trong danh sách và chọn được. Muốn dùng lại một token thì máy này phải có secret của token trong kho mã hoá cục bộ: SaaS chỉ giữ hash của từng token nên secret cấp ở máy khác không khôi phục lại được ở đây. Chọn token như vậy sẽ dừng job ngay lúc bắt đầu với lỗi rõ ràng; hãy chọn **Tạo child token mới** để cấp token mới cho thiết bị boot.
 
 ## Dùng CLI
 
@@ -123,7 +123,7 @@ build.bat
 bash build.sh
 ```
 
-Script tự kiểm và tự cài toolchain còn thiếu. Chi tiết các tuỳ chọn, lý do chọn zig và musl, cách đóng gói `.deb` nằm ở [BUILD.md](BUILD.md).
+Script tự kiểm và tự cài toolchain còn thiếu. Binary Linux là bản musl tĩnh hoàn toàn (không interpreter, không thư viện động) nên gói `.deb` không khai báo `Depends` và chạy trên mọi bản phát hành họ Debian bất kể phiên bản glibc. Chi tiết các tuỳ chọn, lý do chọn zig và musl, cách đóng gói `.deb` nằm ở [BUILD.md](BUILD.md).
 
 ## Giới hạn cần biết
 

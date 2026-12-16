@@ -45,8 +45,10 @@ target, `zig` + `cargo-zigbuild` (tải từ ziglang.org, **không cần Python*
 toolset MSVC ARM64 (qua VS Installer) và LLVM/`clang` (qua `winget`).
 
 - `--backend zig` (mặc định): build 3 đích musl **ngay trên Windows** bằng zig.
-- `--backend wsl`: build 3 đích musl (và `.deb`) trong **WSL Ubuntu**; nếu chưa
-  có Ubuntu, script cài rồi dừng để hoàn tất khởi tạo, chạy lại sau.
+- `--backend wsl`: build 3 đích musl (và `.deb`) trong **WSL Debian**; nếu chưa
+  có Debian, script cài rồi dừng để hoàn tất khởi tạo, chạy lại sau. Host WSL
+  chỉ là vỏ chứa — binary đích là musl tĩnh nên sản phẩm không phụ thuộc
+  glibc của host nào.
 - `--windows-only` / `--linux-only`: chỉ build một nửa.
 - `--no-deb`: bỏ bước đóng gói `.deb`.
 
@@ -61,7 +63,7 @@ Cũng tự kiểm và tự cài (`rustup`, rust target musl, `zig` tải từ zi
 `cargo-zigbuild`), không cần `apt`/`sudo`/Python. `--cross native` dùng
 `cargo build` thường (khi máy đã có `musl-gcc` cho đích đó).
 
-Trong WSL Ubuntu:
+Trong WSL Debian:
 
 ```sh
 cd "/mnt/d/.../sezoy-creator" && bash build.sh
@@ -75,7 +77,11 @@ cd "/mnt/d/.../sezoy-creator" && bash build.sh
   `cargo zigbuild` dựng được cả 3 đích mà **không cần** cài cross-toolchain
   hay `apt`.
 - Binary musl **tĩnh** ⇒ gói `.deb` không có `Depends`, cài và chạy trên mọi
-  distro Debian bất kể phiên bản glibc.
+  distro Debian bất kể phiên bản glibc. Không có sàn glibc nào cả: binary
+  không có `PT_INTERP`/`PT_DYNAMIC` nên chạy cả trong initramfs không glibc.
+  `build.sh` chốt điều này bằng kiểm tra `verify_static` sau mỗi đích —
+  toolchain nào link nhầm glibc động sẽ làm build lỗi ngay tại đó, thay vì
+  âm thầm ra bản `.deb` chỉ chạy trên đúng distro của máy build.
 
 ## 4. Đóng gói `.deb` — crate Rust `pack-deb`
 

@@ -60,9 +60,9 @@ Open the loopback address that `serve` prints, for example `http://127.0.0.1:876
 
 5. **Step 4, create the boot media.** The child token dropdown sits right above the create button. The default entry is **Create a new child token**. Pick an existing token in the list to reuse it. A token already bound to another machine shows `(bound)` after its name. Click **Create boot media** to start. The job creates the child token (or reuses the one you picked), writes `sezoy-client.json` into the output directory, and only then writes the disk. **Cancel** lights up only while a job runs.
 
-The **Account** menu (the hamburger button in the topbar) shows how many more devices your tenant quota allows, has **Exchange child token** for issuing a fresh child token, and **Sign out**. On sign-out, if this machine holds a saved 30-day session that is still valid, creator asks whether to delete it too. Agree and the next Creator start forces a fresh sign-in. Decline and only the current session ends; the saved session stays. With no saved session, sign-out goes straight to the sign-in screen.
+The **Account** menu (the hamburger button in the topbar) shows how many more devices your tenant quota allows, and has **Sign out**. On sign-out, if this machine holds a saved 30-day session that is still valid, creator asks whether to delete it too. Agree and the next Creator start forces a fresh sign-in. Decline and only the current session ends; the saved session stays. With no saved session, sign-out goes straight to the sign-in screen.
 
-A child token can be reused only on the machine that created it, because that machine holds the token secret in its encrypted local store. Tokens that belong to the same parent token but were created on another machine still appear in the list, disabled, with a note that they are not on this machine.
+Every child token of your parent token appears in the list and stays selectable. Reusing one needs its secret in this machine's encrypted local store: SaaS keeps only a hash of each token, so a secret issued on another machine cannot be recovered here. Picking such a token stops the job at start with a clear error; pick **Create a new child token** instead to issue a fresh token for the boot device.
 
 ## Use the CLI
 
@@ -123,7 +123,7 @@ build.bat
 bash build.sh
 ```
 
-The scripts check for the toolchains they need and install what is missing. [BUILD.md](BUILD.md) covers the options, why zig and musl, and how the `.deb` packages are assembled.
+The scripts check for the toolchains they need and install what is missing. The Linux binaries are fully static musl builds with no interpreter and no dynamic libraries, so the `.deb` packages declare no `Depends` and run on any Debian-family release whatever its glibc version. [BUILD.md](BUILD.md) covers the options, why zig and musl, and how the `.deb` packages are assembled.
 
 ## Limits to know
 

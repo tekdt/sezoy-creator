@@ -24,12 +24,10 @@
       <div id="acct-panel" class="acct-panel" role="menu" hidden>
         <div class="quota"><p id="qtext" class="muted"></p><progress id="qbar" class="bar" max="1" value="0"></progress></div>
         <div class="actions wrap">
-          <button id="child" class="btn" data-i18n="btn_child">Exchange child token</button>
           <button id="signout" class="btn btn-quiet" data-i18n="btn_signout">Sign out</button>
         </div>
         <p id="link" class="msg"></p>
         <p id="err" class="msg msg-err"></p>
-        <pre id="out" class="log"></pre>
       </div>
     </div>
   </div>
@@ -147,7 +145,7 @@
       <div class="confirm-box">
         <p id="csum" class="summary"></p>
         <label class="check"><input type="checkbox" id="cf1"> <span id="cf1-label"></span></label>
-        <label class="check"><input type="checkbox" id="cf2"> <span data-i18n="confirm2"></span></label>
+        <label class="check"><input type="checkbox" id="cf2"> <span id="cf2-label"></span></label>
         <!-- `CH-1245`: timeout menu boot chỉ có nghĩa khi ghi vào Ổ CỨNG
              (boot entry firmware trên đĩa nội bộ). USB tự boot, không có
              menu firmware để chờ ⇒ ẩn cả trường lẫn chú thích với USB. -->

@@ -100,23 +100,23 @@ let childTokensLoaded = [];
 function fillChildOptions(list, prev) {
   const sel = $('childsel'); if (!sel) return;
   sel.innerHTML = '';
-  const mk = (val, text, disabled) => {
+  const mk = (val, text) => {
     const o = document.createElement('option');
-    o.value = val; o.textContent = text; o.disabled = !!disabled;
+    o.value = val; o.textContent = text;
     sel.appendChild(o);
   };
   // Mac dinh: tao child token MOI cho lan ghi nay.
-  mk('new', t('child_token_new'), false);
+  mk('new', t('child_token_new'));
   list.forEach(tok => {
     if (tok.status === 'revoked') return;
-    let text = tok.id + (tok.label ? ' · ' + tok.label : '') + (tok.bound ? ' (' + t('child_bound') + ')' : '');
-    // Secret chi co o may da tao ra token (SaaS chi giu hash) — token tao
-    // o may khac khong dung lai duoc tai day nen disable kem chu thich.
-    const usable = tok.has_local_secret === true;
-    if (!usable) text += ' (' + t('child_local_unavailable') + ')';
-    mk(tok.id, text, !usable);
+    // `CH-1248`: hien thi DAY DU moi child token cua parent token, khong
+    // vo hieu hoa token nao. Token tao o may khac van chon duoc; neu secret
+    // khong co o kho may nay thi job/start moi bao loi ro rang (SaaS chi
+    // giu hash, khong khoi phuc duoc secret da cap) — quyet dinh chon van
+    // thuoc ky thuat vien.
+    mk(tok.id, tok.id + (tok.label ? ' · ' + tok.label : '') + (tok.bound ? ' (' + t('child_bound') + ')' : ''));
   });
-  const keep = [...sel.options].some(o => o.value === prev && !o.disabled);
+  const keep = [...sel.options].some(o => o.value === prev);
   sel.value = keep ? prev : 'new';
 }
 async function loadChildTokens() {
@@ -167,7 +167,8 @@ function errLine(s, v) {
   return t('err_prefix') + ' ' + s + (m ? ' ' + m : '');
 }
 function show(s, v) {
-  if ($('out')) $('out').textContent = JSON.stringify(v, null, 2);
+  // `CH-1248`: khong con khoi JSON tho (#out da bo khoi HTML cung nut doi
+  // child token) — chi hien cau loi dich theo ma loi khi co loi.
   if ($('err')) $('err').textContent = s >= 400 ? errLine(s, v) : '';
 }
 
@@ -363,8 +364,36 @@ async function loadMediaTargets() {
   S.assetsDir = v.assets_dir || null;
   // Khong co assets-dir => bao DUNG mot dong (owner: thong bao ra roi "serve was
   // started without --assets-dir" nam lan giua cac cau khac).
-  if (!S.assetsDir) $('mmsg').textContent = t('media_no_dir');
+  if (!S.assetsDir) { assetState = { kind: 'no_dir' }; paintAssetMsg(); }
   renderSteps();
+}
+// `CH-1248`: ket luan kiem asset la STATE de ve lai theo ngon ngu hien tai.
+// Truoc day cau ket luan (media_ready...) bi ghi thang textContent mot lan
+// luc kiem xong nen doi ngon ngu khong dich lai duoc — nhin nhu chuoi
+// tieng Viet hardcode khi nguoi dung doi sang tieng Anh. Fallback cua
+// t() luon la ban tieng Anh (I18N.en) nen ve lai luc nao cung dung.
+let assetState = { kind: 'idle' };
+let assetMissing = [];
+function paintAssetMsg() {
+  const el = $('mmsg'); if (!el) return;
+  const st = assetState;
+  if (st.kind === 'ready') el.textContent = t('media_ready');
+  else if (st.kind === 'ready_unpinned') el.textContent = t('media_ready_unpinned').replace('{n}', st.n);
+  else if (st.kind === 'not_ready') el.textContent = t('media_not_ready').replace('{n}', st.n);
+  else if (st.kind === 'checking') el.textContent = t('media_checking');
+  else if (st.kind === 'no_dir') el.textContent = t('media_no_dir');
+  else if (st.kind === 'no_target') el.textContent = t('media_no_target');
+  else if (st.kind === 'error') el.textContent = st.text || '';
+  else el.textContent = '';
+  const det = $('mdetail');
+  if (det) {
+    det.innerHTML = '';
+    assetMissing.forEach(x => {
+      const li = document.createElement('li');
+      li.textContent = x.file + ': ' + t('asset_' + x.state, x.state);
+      det.appendChild(li);
+    });
+  }
 }
 // `CH-1241`: kiem asset TU DONG moi khi vao buoc 2 / doi arch / doi bang phan
 // vung — nut Next chi sang khi kiem xong va dat. Khong con nut Check Asset.
@@ -372,11 +401,12 @@ let assetsChecking = false;
 async function checkAssets() {
   if (assetsChecking) return;
   const target = targetFor(S.arch);
-  if (!target) { S.mediaOk = false; $('mmsg').textContent = t('media_no_target'); renderSteps(); return; }
+  if (!target) { S.mediaOk = false; assetState = { kind: 'no_target' }; assetMissing = []; paintAssetMsg(); renderSteps(); return; }
   if (!$('mmsg')) return;
   assetsChecking = true;
-  $('mdetail').innerHTML = '';
-  $('mmsg').textContent = t('media_checking');
+  assetMissing = [];
+  assetState = { kind: 'checking' };
+  paintAssetMsg();
   try {
     // `allow_unpinned=1`: GRUB2 shim/core do distro ky chua co hash trong bang
     // ghim (`assets.rs`), nen neu khong co co nay buoc 2 KHONG BAO GIO ready.
@@ -385,22 +415,20 @@ async function checkAssets() {
     const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1&fetch=1');
     if (s >= 400) {
       S.mediaOk = false; renderSteps();
-      $('mmsg').textContent = (v.error === 'assets_dir_not_set') ? t('media_no_dir') : errLine(s, v);
+      assetState = (v.error === 'assets_dir_not_set') ? { kind: 'no_dir' } : { kind: 'error', text: errLine(s, v) };
+      paintAssetMsg();
       return;
     }
     // MOT dong ket luan; danh sach asset chi hien khi THIEU (owner: "can gon gang").
     if (v.ready) {
       S.mediaOk = true;
-      $('mmsg').textContent = v.unpinned_used
-        ? t('media_ready_unpinned').replace('{n}', v.unpinned_used)
-        : t('media_ready');
+      assetState = v.unpinned_used ? { kind: 'ready_unpinned', n: v.unpinned_used } : { kind: 'ready' };
     } else {
       S.mediaOk = false;
-      $('mmsg').textContent = t('media_not_ready').replace('{n}', v.missing || 0);
+      assetState = { kind: 'not_ready', n: v.missing || 0 };
     }
-    (v.assets || []).filter(x => x.state === 'missing' || x.state === 'corrupt').forEach(x => {
-      const li = document.createElement('li'); li.textContent = x.file + ': ' + t('asset_' + x.state, x.state); $('mdetail').appendChild(li);
-    });
+    assetMissing = (v.assets || []).filter(x => x.state === 'missing' || x.state === 'corrupt').map(x => ({ file: x.file, state: x.state }));
+    paintAssetMsg();
     renderSteps();
   } finally {
     assetsChecking = false;
@@ -422,17 +450,27 @@ function wireStep2() {
 // ghi ke thi cau do vo nghia (dich CHINH LA dia he thong) — doi sang hoi dung
 // dieu quan trong: "toi chap nhan khong format, chi chep file".
 function confirm1Label() {
+  // `CH-1248`: nhan xac nhan phai dung ngu nghia theo loai thiet bi. USB bi
+  // dinh dang lai TOAN BO nen cau "tao phan vung moi o vung trong" la sai
+  // voi USB; dia he thong ghi ke thi dung cau sidecar; o dia noi bo con lai
+  // dung theo verdict (xoa bang phan vung hay them phan vung).
+  if (S.selected && S.selected.removable) return t('confirm1_usb');
   if (S.selected && S.selected.system_disk) return t('confirm1_sidecar');
   if (S.selected && S.selected.verdict === 'destructive') return t('confirm1');
   return t('confirm1_nondestructive');
 }
 function confirm2Label() {
-  return t(S.selected && S.selected.system_disk ? 'confirm2_sidecar' : 'confirm2');
+  if (S.selected && S.selected.removable) return t('confirm2_usb');
+  if (S.selected && S.selected.system_disk) return t('confirm2_sidecar');
+  // O dia noi bo: xac nhan khong chua du lieu can giu. Khong con cau
+  // "khong phai o he thong" — dia he thong da dung cap cau sidecar rieng,
+  // con o dia destructive noi bo thi viec "khong phai dia he thong" do
+  // tang device chan o writer, khong phai noi dung de ky thuat vien tick.
+  return t('confirm2_hdd');
 }
 function refreshConfirmLabels() {
   const l1 = $('cf1-label'); if (l1) l1.textContent = confirm1Label();
-  const cf2t = $('cf2') && $('cf2').nextElementSibling;
-  if (cf2t) cf2t.textContent = confirm2Label();
+  const l2 = $('cf2-label'); if (l2) l2.textContent = confirm2Label();
 }
 // `CH-1244`: xac nhan o buoc 3 chi dung cho dung dia + dung tuy chon luc
 // tick. Doi dia (buoc 1) hay doi tuy chon (buoc 2/3) la bo tick ca hai o va
@@ -549,10 +587,11 @@ function wireAccount() {
   }
   const refresh = refreshStatus;
   S.refresh = refresh;
-  // `CH-1245`: bo nut "Dang nhap bang ma thiet bi" va "Ghi sezoy-client.json"
-  // khoi menu Account — ky thuat vien da dang nhap bang parent token/mat
-  // khau, con file config tu dong ghi kem khi bat dau ghi dia (job/start).
-  $('child') && ($('child').onclick = async () => { const [s, v] = await j('POST', '/api/auth/child', {}); show(s, v); refresh(); });
+  // `CH-1245`+`CH-1248`: menu Account khong con nut "Dang nhap bang ma thiet
+  // bi", "Ghi sezoy-client.json" hay "Doi child token". Dang nhap bang parent
+  // token/mat khau; child token + file config tu tao kem khi bat dau ghi dia
+  // (job/start), con token cu thi chon o dropdown buoc 4. Nut doi token tay
+  // truoc day bam nhieu lan la tao lien tuc token moi vo ich.
   // `CH-1245`: Dang xuat THAT. Neu may dang luu phien 30 ngay con han thi
   // hoi ky thuat vien co xoa luon phien da luu khong; dong y ⇒ xoa file
   // phien (lan mo sau bat dang nhap lai), khong dong y ⇒ chi dang xuat khoi
@@ -578,7 +617,21 @@ function fillLangs() {
   sel.innerHTML = '';
   codes.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = (I18N[c].metadata && I18N[c].metadata.name) || c; sel.appendChild(o); });
   sel.value = codes.includes(lang()) ? lang() : 'en';
-  sel.onchange = () => { try { localStorage.setItem('sezoy-lang', sel.value); } catch (e) { } applyI18n(); refreshConfirmLabels(); renderSteps(); if (S.refresh) S.refresh(); };
+  sel.onchange = () => {
+    try { localStorage.setItem('sezoy-lang', sel.value); } catch (e) { }
+    applyI18n();
+    // `CH-1248`: ve lai moi chuoi DONG theo ngon ngu moi (ket luan asset,
+    // dong tien trinh buoc 4 — ke ca "Chua co tien trinh nao.", dropdown
+    // child token, danh sach dia). Truoc day cac cau nay giu nguyen ngon
+    // ngu luc render nen doi ngon ngu khong dich duoc.
+    refreshConfirmLabels();
+    paintAssetMsg();
+    renderJob();
+    fillChildOptions(childTokensLoaded, ($('childsel') || {}).value || 'new');
+    void loadDevices();
+    renderSteps();
+    if (S.refresh) S.refresh();
+  };
 }
 
 /* ---------- dieu huong ---------- */

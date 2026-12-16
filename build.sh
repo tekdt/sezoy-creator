@@ -2,7 +2,7 @@
 # build.sh — build 3 dich Linux musl (amd64/i386/arm64) + 3 goi .deb cho
 #            SEZOY Bootstrap Creator.
 #
-# Chay duoc tren Linux that hoac trong WSL Ubuntu. Script TU KIEM va TU CAI moi
+# Chay duoc tren Linux that hoac trong WSL Debian. Script TU KIEM va TU CAI moi
 # thu con thieu (rustup, rust target musl, zig tai tu ziglang.org +
 # cargo-zigbuild) de may moi chi can ma nguon la build duoc — khong can
 # apt/sudo/python.
@@ -124,6 +124,30 @@ fi
 
 mkdir -p "$DIST"
 
+# ── 5a. Chot kiem tra binary TINH ────────────────────────────────────────────
+# San pham phai chay tren MOI distro (ke ca initramfs, khong glibc): binary
+# musl khong duoc co PT_INTERP/PT_DYNAMIC. Neu toolchain nao do link nham
+# glibc dong (vd cc cua host) thi build FAIL o day thay vi am tham ra san
+# pham chi chay tren dung ban distro cua may build.
+verify_static() {
+  local f="$1"
+  if command -v readelf >/dev/null 2>&1; then
+    if readelf -l "$f" 2>/dev/null | grep -q "INTERP"; then
+      err "  LOI: $f la binary dong (co PT_INTERP), phai la musl tinh"
+      return 1
+    fi
+    log "  static OK: $f (khong INTERP)"
+  elif command -v file >/dev/null 2>&1; then
+    if ! file "$f" | grep -q "statically linked"; then
+      err "  LOI: $f khong phai binary tinh (file khong bao statically linked)"
+      return 1
+    fi
+    log "  static OK: $f"
+  else
+    log "  bo qua kiem tra tinh (thieu readelf/file): $f"
+  fi
+}
+
 # ── 5. Build + thu gom binary musl ───────────────────────────────────────────
 declare -A DEBARCH=( [i686]=i386 [x86_64]=amd64 [aarch64]=arm64 )
 rc=0
@@ -140,6 +164,7 @@ for a in "${ARCHS[@]}"; do
   if [ -f "$src" ]; then
     cp -f "$src" "$DIST/${BIN_NAME}-linux-${da}"
     log "  -> $DIST/${BIN_NAME}-linux-${da}"
+    verify_static "$DIST/${BIN_NAME}-linux-${da}" || rc=1
   else
     err "  thieu binary $src"; rc=1
   fi

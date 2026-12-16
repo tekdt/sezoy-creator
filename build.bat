@@ -5,7 +5,7 @@ REM              (Windows .exe + Linux musl + goi .deb) x amd64/i386/arm64.
 REM
 REM  Chay tren Windows. Script TU KIEM va TU CAI moi thu con thieu:
 REM    - rustup/cargo, cac rust target (i686/x86_64/aarch64 x msvc/musl)
-REM    - Linux musl: qua zig + cargo-zigbuild (mac dinh) hoac qua WSL Ubuntu
+REM    - Linux musl: qua zig + cargo-zigbuild (mac dinh) hoac qua WSL Debian
 REM    - toolset MSVC ARM64 + LLVM/clang (ring can clang cho aarch64)
 REM    - dong goi .deb bang crate Rust `pack-deb` (khong can Python)
 REM
@@ -322,21 +322,25 @@ for %%A in (amd64 i386 arm64) do (
 exit /b !DEB_RC!
 
 REM ===========================================================================
-REM  :build_linux_wsl  (build trong WSL Ubuntu, gom ca .deb)
+REM  :build_linux_wsl  (build trong WSL Debian, gom ca .deb)
+REM  Host WSL la Debian nhu build_deb.bat cua SEZOY. Binary dich van la
+REM  musl TINH (build.sh tu kiem khong co PT_INTERP) nen san pham khong
+REM  phu thuoc glibc cua bat ky distro nao — manh hon ca san glibc 2.31.
 REM ===========================================================================
 :build_linux_wsl
 echo.
-echo [build] === Linux musl targets (WSL Ubuntu) ===
-wsl -l -q 2>nul | findstr /I "ubuntu" >nul
+echo [build] === Linux musl targets (WSL Debian) ===
+echo [build] binary dich: musl tinh, khong phu thuoc glibc host
+wsl -l -q 2>nul | findstr /I "debian" >nul
 if errorlevel 1 (
-  echo [build] chua co Ubuntu trong WSL -^> dang cai dat: wsl --install -d Ubuntu
-  wsl --install -d Ubuntu
-  echo [build] Ubuntu dang duoc cai. Hoan tat khoi tao (dat user/password) roi chay lai build.bat.
+  echo [build] chua co Debian trong WSL -^> dang cai dat: wsl --install -d Debian
+  wsl --install -d Debian
+  echo [build] Debian dang duoc cai. Hoan tat khoi tao (dat user/password) roi chay lai build.bat.
   exit /b 1
 )
-echo [build] Ubuntu co san -^> cai/kiem toolchain trong WSL va build.
-for /f "usebackq delims=" %%p in (`wsl -d Ubuntu -u root -- wslpath -a "%REPO%"`) do set "REPO_WSL=%%p"
+echo [build] Debian co san -^> cai/kiem toolchain trong WSL va build.
+for /f "usebackq delims=" %%p in (`wsl -d Debian -u root -- wslpath -a "%REPO%"`) do set "REPO_WSL=%%p"
 if not defined REPO_WSL ( echo [build:loi] khong doi duoc thanh duong dan WSL & exit /b 1 )
 echo [build] repo trong WSL: !REPO_WSL!
-wsl -d Ubuntu -u root -- env RP="!REPO_WSL!" bash -lc "cd \"$RP\" && bash build.sh --dist %DIST%"
+wsl -d Debian -u root -- env RP="!REPO_WSL!" bash -lc "cd \"$RP\" && bash build.sh --dist %DIST%"
 exit /b %errorlevel%

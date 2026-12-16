@@ -488,17 +488,17 @@ impl<B: AuthBackend> HttpView<B> {
     }
 
     /// `GET /api/auth/child-tokens` — danh sách child token của parent token
-    /// hiện tại (`CH-1245`, **không có secret**) kèm cờ `has_local_secret`
-    /// (token có được tạo trên máy này và secret còn trong kho mã hoá hay
-    /// không) + quota. GUI gọi **một lần ngay sau đăng nhập** và mỗi khi vào
-    /// bước 4 để đổ dropdown chọn token.
+    /// hiện tại (`CH-1245`, **không có secret**) + quota. GUI gọi **một lần
+    /// ngay sau đăng nhập** và mỗi khi vào bước 4 để đổ dropdown chọn token.
+    /// `CH-1248`: không còn cờ `has_local_secret` — owner chốt hiển thị đầy
+    /// đủ mọi token, không vô hiệu hoá token nào; việc secret có nằm trong
+    /// kho máy này hay không chỉ được phát hiện lúc `job/start` dùng token
+    /// đó (SaaS chỉ giữ hash nên không khôi phục được secret đã cấp).
     fn child_tokens(&mut self) -> HttpResponse {
         let list = match self.engine.list_child_tokens() {
             Ok(l) => l,
             Err(e) => return err_json_saas(&e),
         };
-        let k = crate::session::khoa_may();
-        let local: Vec<String> = crate::childtokens::danh_sach_id(k.as_ref());
         let arr: Vec<Value> = list
             .tokens
             .iter()
@@ -511,7 +511,6 @@ impl<B: AuthBackend> HttpView<B> {
                     "bound_at": t.bound_at,
                     "created_at": t.created_at,
                     "last_seen_at": t.last_seen_at,
-                    "has_local_secret": local.iter().any(|x| x == &t.id),
                 })
             })
             .collect();
@@ -2064,6 +2063,23 @@ mod tests {
             js.contains("child_choice:"),
             "lua chon child token phai di len job/start"
         );
+        // `CH-1248`: nut doi child token + khoi JSON #out da bo khoi menu
+        // Account; dropdown khong vo hieu hoa token nao (khong con
+        // has_local_secret); nhan xac nhan buoc 3 doi theo loai thiet bi.
+        assert!(!h.contains("id=\"child\""), "nut doi child token phai da bo");
+        assert!(!h.contains("id=\"out\""), "khoi #out phai da bo");
+        assert!(
+            !js.contains("has_local_secret"),
+            "dropdown khong duoc vo hieu hoa token theo secret cuc bo"
+        );
+        assert!(
+            js.contains("confirm1_usb") && js.contains("confirm2_hdd"),
+            "nhan xac nhan buoc 3 phai doi theo loai thiet bi (USB/HDD)"
+        );
+        assert!(
+            js.contains("paintAssetMsg") && js.contains("renderJob()"),
+            "doi ngon ngu phai ve lai chuoi dong (asset/job)"
+        );
     }
 
     #[test]
@@ -2073,10 +2089,10 @@ mod tests {
         assert_eq!(r.status, 200);
         let j = body_json(&r);
         assert_eq!(j["metadata"]["code"], "vi");
-        assert!(j["translations"]["btn_child"]
+        assert!(j["translations"]["btn_signout"]
             .as_str()
             .unwrap()
-            .contains("child token"));
+            .contains("Đăng xuất"));
     }
 
     #[test]
@@ -2856,7 +2872,11 @@ mod tests {
             "child_token_label",
             "child_token_new",
             "child_bound",
-            "child_local_unavailable",
+            // `CH-1248`: nhan xac nhan theo loai thiet bi (USB toan bo bi
+            // dinh dang lai; o dia noi bo khong chua du lieu can).
+            "confirm1_usb",
+            "confirm2_usb",
+            "confirm2_hdd",
             "signout_forget_confirm",
             "err_child_token_unavailable",
         ] {
@@ -2943,7 +2963,8 @@ mod tests {
         assert_eq!(j["child_tokens"][0]["id"], "cid1");
         assert_eq!(j["child_tokens"][0]["bound"], true);
         assert_eq!(j["child_tokens"][1]["bound"], false);
-        assert!(j["child_tokens"][0].get("has_local_secret").is_some());
+        // `CH-1248`: khong con co has_local_secret de vo hieu hoa token.
+        assert!(j["child_tokens"][0].get("has_local_secret").is_none());
         assert_eq!(j["quota"]["remaining"], 18);
         // Khong lo secret nao trong response.
         assert!(!String::from_utf8_lossy(&r.body).contains("ptsecret"));
