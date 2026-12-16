@@ -217,24 +217,24 @@ impl<B: AuthBackend> HttpView<B> {
     /// Xử lý một request — thuần với socket để test không cần mạng.
     pub fn handle(&mut self, req: &HttpRequest) -> HttpResponse {
         if req.body_too_large {
-            return err_json(413, "body_too_large", "request body qua lon");
+            return err_json(413, "body_too_large", "Request body too large");
         }
         // Chống DNS-rebinding: Host phải là loopback.
         match req.header("host") {
             Some(h) if host_is_loopback(h) => {}
-            Some(_) => return err_json(403, "bad_host", "host khong phai loopback"),
-            None => return err_json(400, "no_host", "thieu header Host"),
+            Some(_) => return err_json(403, "bad_host", "Host header is not loopback"),
+            None => return err_json(400, "no_host", "Missing Host header"),
         }
         let path = req.path.split('?').next().unwrap_or("/");
 
         // Mọi `/api/*` phải có header tuỳ biến (chống CSRF) và Origin hợp lệ.
         if path.starts_with("/api/") {
             if req.header(REQ_HEADER) != Some("1") {
-                return err_json(403, "csrf", "thieu header chong CSRF");
+                return err_json(403, "csrf", "Missing CSRF header");
             }
             if let Some(o) = req.header("origin") {
                 if !origin_is_loopback(o) {
-                    return err_json(403, "bad_origin", "origin khong phai loopback");
+                    return err_json(403, "bad_origin", "Origin is not loopback");
                 }
             }
         }
@@ -298,8 +298,8 @@ impl<B: AuthBackend> HttpView<B> {
                 self.flow.huy();
                 HttpResponse::json(200, &self.flow.json())
             }
-            _ if known => err_json(405, "method_not_allowed", "sai method"),
-            _ => err_json(404, "not_found", "khong co route"),
+            _ if known => err_json(405, "method_not_allowed", "Wrong method for this route"),
+            _ => err_json(404, "not_found", "No such route"),
         }
     }
 
@@ -351,7 +351,7 @@ impl<B: AuthBackend> HttpView<B> {
         let lang = query_param(path, "lang").unwrap_or(i18n::DEFAULT_LANG);
         match i18n::locale_json(lang) {
             Some(j) => HttpResponse::raw_json(200, j),
-            None => err_json(404, "unknown_lang", "ngon ngu khong ho tro"),
+            None => err_json(404, "unknown_lang", "Unsupported language"),
         }
     }
 
@@ -406,7 +406,7 @@ impl<B: AuthBackend> HttpView<B> {
         });
         let token = match parsed {
             Some(t) => t,
-            None => return err_json(400, "malformed", "thieu token"),
+            None => return err_json(400, "malformed", "Missing token"),
         };
         let save = serde_json::from_slice::<Value>(body)
             .ok()
@@ -468,7 +468,7 @@ impl<B: AuthBackend> HttpView<B> {
             // KHÔNG phải lỗi mạng: asset phải có sẵn trong --assets-dir (ship
             // kèm binary). Caller log; `lap` sẽ báo thiếu nếu thật sự thiếu.
             eprintln!(
-                "[serve] asset phai dong goi san (khong co nguon tai): {}",
+                "[serve] bundled assets with no download source: {}",
                 bundled.join(", ")
             );
         }
@@ -526,7 +526,7 @@ impl<B: AuthBackend> HttpView<B> {
         }
         let Some(secret) = self.engine.parent_token().map(|s| s.expose().to_string()) else {
             self.session_save = false;
-            return err_json(409, "not_authenticated", "chua dang nhap — khong luu duoc");
+            return err_json(409, "not_authenticated", "Not signed in. Sign in first, then saving can be enabled.");
         };
         let k = crate::session::khoa_may();
         let now = crate::session::now_unix();
@@ -555,8 +555,8 @@ impl<B: AuthBackend> HttpView<B> {
                 HttpResponse::json(200, &v)
             }
             Err(e) => match e {
-                WriteError::Invalid(ce) => err_json(400, ce.code(), "cau hinh khong hop le"),
-                WriteError::Io(_) => err_json(500, "io", "ghi file loi"),
+                WriteError::Invalid(ce) => err_json(400, ce.code(), "Invalid configuration"),
+                WriteError::Io(_) => err_json(500, "io", "Failed to write file"),
             },
         }
     }
@@ -605,10 +605,10 @@ impl<B: AuthBackend> HttpView<B> {
     /// không `Good` (kể cả `not_pinned` — CLI mới là nơi được phép opt-in).
     fn media_assets(&self, path: &str) -> HttpResponse {
         let Some(dir) = &self.assets_dir else {
-            return err_json(400, "assets_dir_not_set", "serve chua co --assets-dir");
+            return err_json(400, "assets_dir_not_set", "The server was not started with --assets-dir");
         };
         let Some(id) = query_param(path, "target") else {
-            return err_json(400, "missing_target", "thieu ?target=");
+            return err_json(400, "missing_target", "Missing ?target=");
         };
         // GUI gan co nay co y: no tuong duong `--allow-unpinned` cua CLI
         // (`main.rs:902`). Chi ap cho asset o trang thai `NotPinned` — loai
@@ -666,14 +666,14 @@ impl<B: AuthBackend> HttpView<B> {
     /// người dùng "chọn" thứ không ghi được.
     fn select_device(&mut self, body: &[u8]) -> HttpResponse {
         let Some(id) = parse_id(body) else {
-            return err_json(400, "malformed", "thieu id thiet bi");
+            return err_json(400, "malformed", "Missing device id");
         };
         let devs = match self.devices.list() {
             Ok(d) => d,
             Err(e) => return err_json(500, "devices", &e),
         };
         let Some(dev) = devs.iter().find(|d| d.id == id) else {
-            return err_json(404, "unknown_device", "khong co thiet bi voi id nay");
+            return err_json(404, "unknown_device", "No device with this id");
         };
         let a = assess::assess(dev);
         if matches!(&a.verdict, Verdict::Impossible(_)) {
@@ -698,14 +698,14 @@ impl<B: AuthBackend> HttpView<B> {
     /// (`NonDestructive`) không cần. Thiết bị `Impossible` ⇒ từ chối.
     fn confirm_device(&mut self, body: &[u8]) -> HttpResponse {
         let Some(id) = self.selected.clone() else {
-            return err_json(409, "wrong_state", "chua chon thiet bi");
+            return err_json(409, "wrong_state", "No device selected yet");
         };
         let devs = match self.devices.list() {
             Ok(d) => d,
             Err(e) => return err_json(500, "devices", &e),
         };
         let Some(dev) = devs.iter().find(|d| d.id == id) else {
-            return err_json(409, "device_gone", "thiet bi da chon khong con");
+            return err_json(409, "device_gone", "The selected device is no longer available");
         };
         let a = assess::assess(dev);
         let required: u8 = match &a.verdict {
@@ -762,16 +762,16 @@ impl<B: AuthBackend> HttpView<B> {
     fn start_job(&mut self, body: &[u8]) -> HttpResponse {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
-            Err(_) => return err_json(400, "malformed", "body khong phai JSON"),
+            Err(_) => return err_json(400, "malformed", "Body is not JSON"),
         };
         if self.flow.dang_chay() {
-            return err_json(409, "job_running", "dang co job chay");
+            return err_json(409, "job_running", "A job is already running");
         }
         let mode = v.get("mode").and_then(Value::as_str).unwrap_or("cay-file");
         match mode {
             "cay-file" => self.start_cay(&v),
             "ghi-dia" => self.start_ghi_dia(&v),
-            other => err_json(400, "bad_mode", &format!("mode la: {other}")),
+            other => err_json(400, "bad_mode", &format!("Unknown mode: {other}")),
         }
     }
 
@@ -782,7 +782,7 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(
                 400,
                 "assets_dir_not_set",
-                "serve chua co --assets-dir (khong doan thu muc)",
+                "The server was not started with --assets-dir (no directory is guessed)",
             );
         };
         let Some(id_t) = v
@@ -791,7 +791,7 @@ impl<B: AuthBackend> HttpView<B> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return err_json(400, "missing_target", "thieu target media");
+            return err_json(400, "missing_target", "Missing media target");
         };
         let target = match assetsdir::parse_target(id_t) {
             Ok(t) => t,
@@ -820,10 +820,10 @@ impl<B: AuthBackend> HttpView<B> {
                 let name = p
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .ok_or_else(|| format!("iso khong hop le: {}", p.display()))?;
-                let data = std::fs::read(p).map_err(|e| format!("doc iso {}: {e}", p.display()))?;
+                    .ok_or_else(|| format!("Invalid iso: {}", p.display()))?;
+                let data = std::fs::read(p).map_err(|e| format!("Cannot read iso {}: {e}", p.display()))?;
                 if data.is_empty() {
-                    return Err(format!("iso rong: {}", p.display()));
+                    return Err(format!("Empty iso: {}", p.display()));
                 }
                 list.push((format!("/{name}"), data));
             }
@@ -857,14 +857,14 @@ impl<B: AuthBackend> HttpView<B> {
     /// **không** spawn.
     fn start_ghi_dia(&mut self, v: &Value) -> HttpResponse {
         let Some(id) = self.selected.clone() else {
-            return err_json(409, "wrong_state", "chua chon thiet bi");
+            return err_json(409, "wrong_state", "No device selected yet");
         };
         let devs = match self.devices.list() {
             Ok(d) => d,
             Err(e) => return err_json(500, "devices", &e),
         };
         let Some(dev) = devs.iter().find(|d| d.id == id) else {
-            return err_json(409, "device_gone", "thiet bi da chon khong con");
+            return err_json(409, "device_gone", "The selected device is no longer available");
         };
         let a = assess::assess(dev);
         let required: u8 = match &a.verdict {
@@ -878,7 +878,7 @@ impl<B: AuthBackend> HttpView<B> {
             .map(|n| n.min(u8::MAX as u64) as u8)
             .unwrap_or(0);
         if have < required {
-            return err_json(409, "insufficient_confirmations", "chua xac nhan du");
+            return err_json(409, "insufficient_confirmations", "Confirmations incomplete");
         }
         // `OD-174`: so giay menu boot. Mac dinh 3; chan tren de khong bat
         // nguoi dung cho vo han (toi da 300 s).
@@ -911,7 +911,7 @@ impl<B: AuthBackend> HttpView<B> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return err_json(400, "missing_target", "thieu target media");
+            return err_json(400, "missing_target", "Missing media target");
         };
         let target = match assetsdir::parse_target(id_t) {
             Ok(t) => t,
@@ -921,7 +921,7 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(
                 400,
                 "assets_dir_not_set",
-                "serve chua co --assets-dir (khong doan thu muc)",
+                "The server was not started with --assets-dir (no directory is guessed)",
             );
         };
         // `OD-190`: asset iPXE (ipxe.lkrn/shim/grub) da GHIM HASH trong
@@ -938,18 +938,18 @@ impl<B: AuthBackend> HttpView<B> {
                     return err_json(
                         400,
                         "bad_iso",
-                        &format!("iso khong hop le: {}", p.display()),
+                        &format!("Invalid iso: {}", p.display()),
                     )
                 }
             };
             let data = match std::fs::read(p) {
                 Ok(d) => d,
                 Err(e) => {
-                    return err_json(400, "iso_read", &format!("doc iso {}: {e}", p.display()))
+                    return err_json(400, "iso_read", &format!("Cannot read iso {}: {e}", p.display()))
                 }
             };
             if data.is_empty() {
-                return err_json(400, "empty_iso", &format!("iso rong: {}", p.display()));
+                return err_json(400, "empty_iso", &format!("Empty iso: {}", p.display()));
             }
             list.push((format!("/{name}"), data));
         }
@@ -999,7 +999,7 @@ impl<B: AuthBackend> HttpView<B> {
         {
             "gpt" => TableKind::Gpt,
             "mbr" => TableKind::Mbr,
-            other => return err_json(400, "bad_table", &format!("table la: {other}")),
+            other => return err_json(400, "bad_table", &format!("Unknown table: {other}")),
         };
         let label = v
             .get("label")
@@ -1164,18 +1164,18 @@ fn parse_confirmations(body: &[u8]) -> u8 {
 }
 
 fn parse_login(body: &[u8]) -> Result<(String, String), &'static str> {
-    let v: Value = serde_json::from_slice(body).map_err(|_| "body khong phai JSON")?;
+    let v: Value = serde_json::from_slice(body).map_err(|_| "Body is not JSON")?;
     let account = v
         .get("account")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("thieu account")?;
+        .ok_or("Missing account")?;
     let password = v
         .get("password")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or("thieu password")?;
+        .ok_or("Missing password")?;
     Ok((account.to_string(), password.to_string()))
 }
 
@@ -1249,11 +1249,11 @@ fn err_json_saas(e: &SaasError) -> HttpResponse {
 pub fn serve<B: AuthBackend>(bind: &str, view: &mut HttpView<B>) -> io::Result<()> {
     let addr: SocketAddr = bind
         .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bind khong hop le"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid bind address"))?;
     if !addr.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "chi bind 127.0.0.1",
+            "bind must be 127.0.0.1 only",
         ));
     }
     let listener = TcpListener::bind(addr)?;

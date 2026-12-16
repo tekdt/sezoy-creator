@@ -9,11 +9,12 @@ const $ = id => document.getElementById(id);
 /* ---------- OD-190: man hinh dang nhap (chan dau) ---------- */
 let authState = 'idle';
 
-// Hien man hinh login khi CHUA xac thuc; hien wizard khi da configured.
-// `have_parent_token`/`have_child_token` van can them buoc (child/config) nen
-// coi la "chua xong" => giu man login, nhung cho phep vao wizard khi configured.
+// Hien man hinh login khi CHUA dang nhap; chi khi da co parent token
+// (have_parent_token tro di) moi hien wizard. Chua dang nhap thi khong lo
+// buoc nao cua wizard (steps/dia/Back/Next deu nam trong #main da bi an).
 function renderAuth() {
-  const needLogin = authState !== 'configured';
+  const signedIn = ['have_parent_token', 'have_child_token', 'configured'].includes(authState);
+  const needLogin = !signedIn;
   const a = $('auth'), m = $('main');
   if (a) a.hidden = !needLogin;
   if (m) m.hidden = needLogin;
@@ -42,17 +43,24 @@ function wireAuth() {
   };
   tab();
   const sv = $('auth-save');
-  if (sv) sv.addEventListener('change', async () => {
+  if (sv) {
+    // Lua chon luu phien la PREFERENCE cua nguoi dung: tick TRUOC khi dang
+    // nhap la binh thuong, khong goi API o day (chua co phien de luu nen
+    // server dung la phai tu choi). Co luu hay khong quyet dinh luc dang
+    // nhap thanh cong: flag duoc gui kem request /api/auth/login|parent va
+    // server moi ghi phien da ma hoa sau khi xac thuc xong.
+    try { sv.checked = localStorage.getItem('sezoy-remember') === '1'; } catch (e) { }
     syncSaveToggle();
-    // Bat/tat luu: dong bo voi backend (can da dang nhap thi moi luu duoc).
-    const [s, v] = await j('POST', '/api/session/save', { save: sv.checked });
-    if (s >= 400) { $('auth-msg').textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); sv.checked = false; syncSaveToggle(); }
-  });
+    sv.addEventListener('change', () => {
+      syncSaveToggle();
+      try { localStorage.setItem('sezoy-remember', sv.checked ? '1' : '0'); } catch (e) { }
+    });
+  }
   const submit = async (path, payload, clearId) => {
     $('auth-msg').textContent = '';
     const [s, v] = await j('POST', path, payload);
     if (clearId && $(clearId)) $(clearId).value = '';
-    if (s >= 400) { $('auth-msg').textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); return; }
+    if (s >= 400) { $('auth-msg').textContent = errLine(s, v); return; }
     await refreshStatus();
   };
   $('facc') && ($('facc').onsubmit = ev => {
@@ -101,9 +109,25 @@ async function j(method, path, body) {
   let v = null; try { v = await r.json(); } catch (e) { }
   return [r.status, v || {}];
 }
+// Loi API hien thi theo MA on dinh (`error`), dich bang khoa `err_<code>`
+// o tung LOCALES. Khong dich duoc thi dung `message` tieng Anh cua server.
+function errText(v) {
+  const code = v && v.error;
+  if (code) {
+    const k = 'err_' + code;
+    const f = (I18N[lang()] && I18N[lang()].translations) || {};
+    const b = (I18N.en && I18N.en.translations) || {};
+    if (f[k] || b[k]) return t(k);
+  }
+  return (v && (v.message || v.error)) || '';
+}
+function errLine(s, v) {
+  const m = errText(v);
+  return t('err_prefix') + ' ' + s + (m ? ' ' + m : '');
+}
 function show(s, v) {
   if ($('out')) $('out').textContent = JSON.stringify(v, null, 2);
-  if ($('err')) $('err').textContent = s >= 400 ? (t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || '')) : '';
+  if ($('err')) $('err').textContent = s >= 400 ? errLine(s, v) : '';
 }
 
 /* ---------- state wizard ---------- */
@@ -202,7 +226,7 @@ function renderSummary() {
   // Ten dia lay tu `model`/`path` (ngon ngu trung tinh), KHONG dung `headline`
   // cua assess (chuoi tieng Viet) => giu giao dien mot ngon ngu.
   el.innerHTML =
-    '<b>' + t('summary_drive') + ':</b> ' + esc(d.model || d.path || S.selectedId || '—') + '<br>' +
+    '<b>' + t('summary_drive') + ':</b> ' + esc(d.model || d.path || S.selectedId || '-') + '<br>' +
     '<b>' + t('summary_table') + ':</b> ' + S.table.toUpperCase() + ' · ' +
     '<b>' + t('summary_arch') + ':</b> ' + esc(S.arch) + ' · ' +
     '<b>' + t('summary_fs') + ':</b> ' + esc(S.datafs) + ' · ' +
@@ -267,7 +291,7 @@ async function loadDevices() {
     btn.addEventListener('click', async () => {
       if (blocked) { $('devdetail').textContent = t('verdict_impossible'); return; }
       const [st, sv] = await j('POST', '/api/device/select', { id: d.id });
-      if (st >= 400) { $('devdetail').textContent = t('err_prefix') + ' ' + st + ' ' + (sv.message || sv.error || ''); return; }
+      if (st >= 400) { $('devdetail').textContent = errLine(st, sv); return; }
       S.selectedId = d.id;
       S.selected = sv.selected || d;
       S.confirmed = false;
@@ -316,7 +340,7 @@ function wireStep2() {
     const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1');
     if (s >= 400) {
       S.mediaOk = false; renderSteps();
-      $('mmsg').textContent = (v.error === 'assets_dir_not_set') ? t('media_no_dir') : t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || '');
+      $('mmsg').textContent = (v.error === 'assets_dir_not_set') ? t('media_no_dir') : errLine(s, v);
       return;
     }
     // MOT dong ket luan; danh sach asset chi hien khi THIEU (owner: "can gon gang").
@@ -330,7 +354,7 @@ function wireStep2() {
       $('mmsg').textContent = t('media_not_ready').replace('{n}', v.missing || 0);
     }
     (v.assets || []).filter(x => x.state === 'missing' || x.state === 'corrupt').forEach(x => {
-      const li = document.createElement('li'); li.textContent = x.file + ' — ' + t('asset_' + x.state, x.state); $('mdetail').appendChild(li);
+      const li = document.createElement('li'); li.textContent = x.file + ': ' + t('asset_' + x.state, x.state); $('mdetail').appendChild(li);
     });
     renderSteps();
   });
@@ -364,7 +388,7 @@ function renderJob() {
   const job = lastJob;
   if (!job) { jtext().textContent = t('job_no_job'); jbar().value = 0; jlog().textContent = ''; return; }
   const st = t('job_stage_' + job.stage), rs = t('job_state_' + job.state);
-  jtext().textContent = st + ' — ' + rs + ' ' + jobPct(job.progress).toFixed(1) + '%' + (job.detail ? (' — ' + job.detail) : '');
+  jtext().textContent = st + ': ' + rs + ' ' + jobPct(job.progress).toFixed(1) + '%' + (job.detail ? (', ' + job.detail) : '');
   jbar().value = jobPct(job.progress);
   jlog().textContent = (job.log || []).slice(-40).join('\n') + (job.error ? ('\n' + t('err_prefix') + ': ' + job.error) : '');
   // buoc 4 "done" khi job xong => 4 xanh
@@ -394,7 +418,7 @@ function wireStep4() {
     mode: 'cay-file', target: target,
     boot_timeout: Number(($('btimeout') || {}).value) || 3,
   });
-    if (s >= 400) { jtext().textContent = t('err_prefix') + ' ' + s + ' ' + (v.message || v.error || ''); return; }
+    if (s >= 400) { jtext().textContent = errLine(s, v); return; }
     lastJob = v.job || null; renderJob(); startJobPoll();
   });
   $('jcancel') && ($('jcancel').onclick = async () => { const [s, v] = await j('POST', '/api/job/cancel'); if (s < 400) { lastJob = v.job || null; renderJob(); } });
