@@ -2260,6 +2260,9 @@ mod tests {
             js.contains("$('cf1').checked && $('cf2').checked"),
             "buoc 3 phai can du ca hai o"
         );
+        // `CH-1244`: doi dia/tuy chon phai bo tick + xoa xac nhan cu.
+        assert!(js.contains("function invalidateConfirm"), "thieu vo hieu xac nhan");
+        assert!(js.contains("confirmKey !== currentConfirmKey()"), "thieu khoa xac nhan theo dia+tuy chon");
         assert!(h.contains("id=\"acct-panel\""), "thieu menu Account tren topbar");
         assert!(!h.contains("<details class=\"acct\""), "con khoi Account mo rong o buoc 4");
         assert!(
@@ -2564,6 +2567,9 @@ mod tests {
         let js = app_js();
         assert!(h.contains("id=\"jstart\""), "thieu nut bat dau job");
         assert!(h.contains("id=\"jcancel\""), "thieu nut huy job");
+        // `CH-1244`: chua chay job thi nut Huy phai disabled san trong HTML.
+        assert!(h.contains("data-i18n=\"btn_job_cancel\" disabled"), "nut Huy chua disabled mac dinh");
+        assert!(js.contains("jc.disabled = !(job && job.state === 'running')"), "Huy chi sang khi job dang chay");
         assert!(h.contains("id=\"jbar\""), "thieu thanh tien trinh");
         assert!(h.contains("id=\"jtext\""), "thieu text tien trinh");
         assert!(js.contains("/api/job/start"), "thieu loi goi start");

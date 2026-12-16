@@ -46,7 +46,7 @@
     "media_not_ready": "Asset chưa sẵn sàng: {n} file thiếu hoặc hỏng.",
     "media_no_dir": "Serve chưa được khởi động với --assets-dir.",
     "job_title": "Tiến trình",
-    "btn_job_start": "Dựng cây media",
+    "btn_job_start": "Tạo đĩa khởi động",
     "btn_job_cancel": "Huỷ",
     "job_no_job": "Chưa có tiến trình nào.",
     "job_stage_SaasAuth": "Đăng nhập SaaS",

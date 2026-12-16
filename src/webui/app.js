@@ -233,6 +233,12 @@ function goStep(n) {
   if (n < 1 || n > 4) return;
   if (n > S.step && !stepUnlocked(n)) return;
   S.step = n;
+  // `CH-1244`: vao buoc 3, xac nhan cu chi con hieu luc neu dia + tuy chon
+  // khong doi ke tu luc tick; doi roi thi bo tick, bat tick lai tu dau.
+  if (n === 3) {
+    if (confirmKey !== currentConfirmKey()) invalidateConfirm();
+    else refreshConfirmed();
+  }
   renderSteps();
   // `CH-1241`: vao buoc 2 thi tu kiem asset (ke ca tai asset ghim con thieu);
   // Next chi sang khi kiem xong va dat — khong con nut Check Asset rieng.
@@ -287,7 +293,7 @@ async function loadDevices() {
       if (st >= 400) { $('devdetail').textContent = errLine(st, sv); return; }
       S.selectedId = d.id;
       S.selected = sv.selected || d;
-      S.confirmed = false;
+      invalidateConfirm();
       refreshConfirmLabels();
       $('devdetail').textContent = deviceMeta(d);
       loadDevices(); renderSteps();
@@ -355,12 +361,12 @@ async function checkAssets() {
 function wireStep2() {
   document.querySelectorAll('input[name=table]').forEach(r => r.addEventListener('change', () => {
     S.table = (document.querySelector('input[name=table]:checked') || {}).value || 'mbr';
-    S.mediaOk = false; renderSteps(); void checkAssets();
+    S.mediaOk = false; invalidateConfirm(); renderSteps(); void checkAssets();
   }));
-  $('datafs').addEventListener('change', () => { S.datafs = $('datafs').value; });
-  $('label').addEventListener('input', () => { S.label = $('label').value || 'SEZOY_DATA'; });
+  $('datafs').addEventListener('change', () => { S.datafs = $('datafs').value; invalidateConfirm(); });
+  $('label').addEventListener('input', () => { S.label = $('label').value || 'SEZOY_DATA'; invalidateConfirm(); });
   const march = $('march');
-  if (march) march.addEventListener('change', () => { S.arch = march.value; S.mediaOk = false; renderSteps(); void checkAssets(); });
+  if (march) march.addEventListener('change', () => { S.arch = march.value; S.mediaOk = false; invalidateConfirm(); renderSteps(); void checkAssets(); });
 }
 
 /* ---------- buoc 3: xac nhan ---------- */
@@ -380,17 +386,44 @@ function refreshConfirmLabels() {
   const cf2t = $('cf2') && $('cf2').nextElementSibling;
   if (cf2t) cf2t.textContent = confirm2Label();
 }
+// `CH-1244`: xac nhan o buoc 3 chi dung cho dung dia + dung tuy chon luc
+// tick. Doi dia (buoc 1) hay doi tuy chon (buoc 2/3) la bo tick ca hai o va
+// xoa xac nhan — truoc day checkbox con tick cu nhung `S.confirmed` da bi
+// xoa khi chon lai dia, nen Next khong bao gio sang du nhin thay da tick.
+let confirmKey = null;
+function currentConfirmKey() {
+  const bt = $('btimeout');
+  return [S.selectedId || '', S.arch, S.table, S.datafs, S.label, bt ? bt.value : ''].join('|');
+}
+function invalidateConfirm() {
+  confirmKey = null;
+  if ($('cf1')) $('cf1').checked = false;
+  if ($('cf2')) $('cf2').checked = false;
+  S.confirmed = false;
+  renderSteps();
+}
+function refreshConfirmed() {
+  const both = $('cf1') && $('cf1').checked && $('cf2') && $('cf2').checked;
+  S.confirmed = !!both && confirmKey === currentConfirmKey();
+}
 function wireStep3() {
   const upd = () => {
     refreshConfirmLabels();
-    // `CH-1241`: bat buoc tick DU CA HAI o moi enable Next (ke ca ghi ke
-    // khong format va sidecar dia he thong) — khong con tu nhay buoc 4.
-    S.confirmed = $('cf1').checked && $('cf2').checked;
+    // `CH-1241` + `CH-1244`: tick DU CA HAI o moi enable Next, va chi khi
+    // khoa hien tai khop khoa da xac nhan (dia/tuy chon khong doi ke tu luc tick).
+    if ($('cf1').checked && $('cf2').checked) {
+      confirmKey = currentConfirmKey();
+    } else {
+      confirmKey = null;
+    }
+    refreshConfirmed();
     renderSteps();
   };
   refreshConfirmLabels();
   $('cf1').addEventListener('change', upd);
   $('cf2').addEventListener('change', upd);
+  const bt = $('btimeout');
+  if (bt) bt.addEventListener('input', invalidateConfirm);
 }
 
 /* ---------- buoc 4: tao ---------- */
@@ -400,6 +433,9 @@ function jobPct(p) { p = Number(p); return isFinite(p) ? Math.max(0, Math.min(10
 function renderJob() {
   if (!jtext()) return;
   const job = lastJob;
+  // `CH-1244`: chua chay job (hoac da xong/loi) thi khong co gi de huy.
+  const jc = $('jcancel');
+  if (jc) jc.disabled = !(job && job.state === 'running');
   if (!job) { jtext().textContent = t('job_no_job'); jbar().value = 0; jlog().textContent = ''; return; }
   const st = t('job_stage_' + job.stage), rs = t('job_state_' + job.state);
   jtext().textContent = st + ': ' + rs + ' ' + jobPct(job.progress).toFixed(1) + '%' + (job.detail ? (', ' + job.detail) : '');

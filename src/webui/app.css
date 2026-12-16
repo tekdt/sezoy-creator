@@ -137,6 +137,7 @@ img.brand-mark { background: none; object-fit: contain; }
 
 /* nut */
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+.actions--center { justify-content: center; }
 .btn { font: inherit; font-weight: 600; padding: 8px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; transition: background var(--ease), border-color var(--ease), box-shadow var(--ease); }
 .btn:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
 .btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }

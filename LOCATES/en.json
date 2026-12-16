@@ -46,7 +46,7 @@
     "media_not_ready": "Assets not ready: {n} missing or corrupt.",
     "media_no_dir": "The server was started without --assets-dir.",
     "job_title": "Progress",
-    "btn_job_start": "Build media tree",
+    "btn_job_start": "Create boot media",
     "btn_job_cancel": "Cancel",
     "job_no_job": "No job yet.",
     "job_stage_SaasAuth": "SaaS sign-in",

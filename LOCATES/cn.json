@@ -46,7 +46,7 @@
     "media_not_ready": "资产未就绪：{n} 个缺失或损坏。",
     "media_no_dir": "serve 未提供 --assets-dir",
     "job_title": "进度",
-    "btn_job_start": "构建启动介质",
+    "btn_job_start": "创建启动盘",
     "btn_job_cancel": "取消",
     "job_no_job": "尚无任务",
     "job_stage_SaasAuth": "SaaS 登录",
