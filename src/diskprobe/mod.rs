@@ -107,6 +107,11 @@ pub struct RawDisk {
     pub table_id: Option<String>,
     /// Serial ổ (fallback khi đĩa trắng, chưa có bảng phân vùng).
     pub serial: Option<String>,
+    /// Hãng sản xuất (`StorageDeviceDescriptor.VendorId` trên Windows,
+    /// `/sys/block/<d>/device/vendor` trên Linux). Chỉ để hiển thị.
+    pub vendor: Option<String>,
+    /// Model/sản phẩm (`ProductId` / `/sys/block/<d>/device/model`). Chỉ để hiển thị.
+    pub model: Option<String>,
     /// Volume **đã gắn** của đĩa này (`OD-171`). Rỗng hợp lệ (Linux chưa
     /// gắn gì). `assess` dùng nó để biết ghi ké được vào đâu.
     pub volumes: Vec<RawVolume>,
@@ -156,6 +161,9 @@ pub fn snapshot_from_raw(raw: &RawDisk) -> DeviceSnapshot {
         id: stable_id(raw.table_id.as_deref(), raw.serial.as_deref(), &raw.name),
         path: raw.path.clone(),
         size: raw.size,
+        vendor: raw.vendor.clone().unwrap_or_default(),
+        model: raw.model.clone().unwrap_or_default(),
+        serial: raw.serial.clone().unwrap_or_default(),
         removable: raw.removable,
         system_disk: raw.system,
         table,
@@ -305,6 +313,8 @@ mod tests {
             free_in_largest: 0,
             table_id: Some("3547b724-89e6-407e-a537-b02ac9f20a3e".into()),
             serial: Some("IGNORED-WHEN-TABLE-ID".into()),
+            vendor: Some("Kingston".into()),
+            model: Some("DataTraveler 2.0".into()),
             volumes: Vec::new(),
         }
     }
@@ -369,6 +379,18 @@ mod tests {
         });
         assert!(snap.system_disk);
         assert!(!snap.removable);
+    }
+
+    #[test]
+    fn snapshot_carries_display_fields() {
+        // `CH-1255`: GUI can vendor/model/serial de hien ten chinh (hang + dung
+        // luong) va thong tin phu (serial) — tach khoi `id`.
+        let snap = snapshot_from_raw(&usb());
+        assert_eq!(snap.vendor, "Kingston");
+        assert_eq!(snap.model, "DataTraveler 2.0");
+        assert_eq!(snap.serial, "IGNORED-WHEN-TABLE-ID");
+        // `id` van la khoa on dinh (table_id thang serial), khong bi doi.
+        assert_eq!(snap.id, "DISK:3547B724-89E6-407E-A537-B02AC9F20A3E");
     }
 
     // ---------- nối với tầng quyết định (bất biến an toàn) ----------

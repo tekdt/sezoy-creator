@@ -1393,6 +1393,11 @@ fn device_view(d: &DeviceSnapshot) -> Value {
         "id": d.id.as_str(),
         "path": d.path.as_str(),
         "size": d.size,
+        // `CH-1255`: thong tin hien thi — GUI lay hang + dung luong lam ten
+        // chinh, con serial la thong tin phu (khac `id` la khoa chong ghi nham).
+        "vendor": d.vendor.as_str(),
+        "model": d.model.as_str(),
+        "serial": d.serial.as_str(),
         "removable": d.removable,
         "system_disk": d.system_disk,
         "verdict": a.verdict.kind(),
@@ -2215,6 +2220,9 @@ mod tests {
                 .display()
                 .to_string(),
             size: 32 * 1024 * 1024 * 1024,
+            vendor: String::new(),
+            model: String::new(),
+            serial: String::new(),
             removable: !system,
             system_disk: system,
             table,
@@ -2293,6 +2301,24 @@ mod tests {
         assert_eq!(j["selected"], Value::Null);
         // Không lộ token.
         assert!(!r.body.windows(4).any(|w| w == b"ptid"));
+    }
+
+    #[test]
+    fn devices_expose_display_fields_vendor_model_serial() {
+        // `CH-1255`: GUI hien ten chinh = hang + dung luong, thong tin phu =
+        // serial. JSON phai co du ba truong nay, tach khoi `id`.
+        let mut d = snap("sdb", false, TableKind::None, vec![]);
+        d.vendor = "Kingston".into();
+        d.model = "DataTraveler 2.0".into();
+        d.serial = "8F3E285".into();
+        let mut v = view_with(StaticSource(vec![d]));
+        let r = v.handle(&req("GET", "/api/devices", ""));
+        assert_eq!(r.status, 200);
+        let j = body_json(&r);
+        assert_eq!(j["devices"][0]["vendor"], "Kingston");
+        assert_eq!(j["devices"][0]["model"], "DataTraveler 2.0");
+        assert_eq!(j["devices"][0]["serial"], "8F3E285");
+        assert_eq!(j["devices"][0]["size"], 32u64 * 1024 * 1024 * 1024);
     }
 
     #[test]

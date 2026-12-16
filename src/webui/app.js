@@ -258,10 +258,10 @@ function renderSteps() {
 function renderSummary() {
   const el = $('csum'); if (!el) return;
   const d = S.selected || {};
-  // Ten dia lay tu `model`/`path` (ngon ngu trung tinh), KHONG dung `headline`
-  // cua assess (chuoi tieng Viet) => giu giao dien mot ngon ngu.
+  // `CH-1255`: ten dia theo cung quy tac voi buoc 1 (hang + dung luong), KHONG
+  // dung `headline` cua assess (chuoi tieng Viet) => giu giao dien mot ngon ngu.
   el.innerHTML =
-    '<b>' + t('summary_drive') + ':</b> ' + esc(d.model || d.path || S.selectedId || '-') + '<br>' +
+    '<b>' + t('summary_drive') + ':</b> ' + esc(S.selected ? driveTitle(d) : '-') + '<br>' +
     '<b>' + t('summary_table') + ':</b> ' + S.table.toUpperCase() + ' · ' +
     '<b>' + t('summary_arch') + ':</b> ' + esc(S.arch) + ' · ' +
     '<b>' + t('summary_fs') + ':</b> ' + esc(S.datafs) + ' · ' +
@@ -310,12 +310,38 @@ function verdictLabel(d) {
   if (v === 'destructive') return t('verdict_destructive');
   return t('verdict_unknown');
 }
-// Trang thai assess cua mot dia: nhan i18n + so lieu (MB / slot), bo cau van
-// tieng Viet cua Rust. Cac cau nay do backend sinh; o day chi lay con so.
+// Dung luong dang chuoi — "32 GB" (khong hien ".0"); duoi 1 GB thi hien MB.
+function sizeText(bytes) {
+  const gb = Number(bytes || 0) / 1073741824;
+  if (gb >= 1) {
+    const r = Math.round(gb);
+    return (Math.abs(gb - r) < 0.05 ? r : Number(gb.toFixed(1))) + ' GB';
+  }
+  return (gb * 1024).toFixed(0) + ' MB';
+}
+// `CH-1255`: TEN CHINH cua dia = hang san xuat + dung luong (vd "Kingston 32 GB").
+// Uu tien `vendor`, roi `model`, roi `id` — serial KHONG bao gio lam ten chinh
+// (serial la thong tin phu, xem `deviceMeta`). Truoc day ten chinh la `id`, ma
+// `id` la GUID/serial nen nguoi dung chi thay so serial.
+function driveTitle(d) {
+  const brand = (d.vendor || d.model || '').replace(/\s+/g, ' ').trim();
+  const size = sizeText(d.size);
+  if (brand) return brand + ' ' + size;
+  return (d.id || d.path || '-').replace(/\s+/g, ' ').trim() + ' · ' + size;
+}
+// Thong tin PHU cua mot dia: dinh danh + ket luan assess (nhan i18n).
+// Nguoi dung nhan dien dia bang so trong `id` (GUID GPT / chu ky MBR / serial —
+// chinh la so truoc day lam TEN CHINH), nen uu tien no; them serial PHAN CUNG khi
+// khac. Bo tien to `DISK:`/`SN:`/`DEV:` de dong gon, tranh lap khi `id` da lay
+// tu serial (`SN:`).
 function deviceMeta(d) {
-  const size = Number(d.size || 0) / 1073741824;
-  const sizeTxt = (size >= 1 ? size.toFixed(1) + ' GB' : (size * 1024).toFixed(0) + ' MB');
-  return sizeTxt + ' · ' + verdictLabel(d);
+  const idNum = String(d.id || '').replace(/^(DISK|SN|DEV):/i, '').replace(/\s+/g, ' ').trim();
+  const sn = (d.serial || '').replace(/\s+/g, ' ').trim();
+  const parts = [];
+  if (idNum) parts.push(idNum);
+  if (sn && sn.toLowerCase() !== idNum.toLowerCase()) parts.push(sn);
+  parts.push(verdictLabel(d));
+  return parts.join(' · ');
 }
 
 async function loadDevices() {
@@ -334,7 +360,7 @@ async function loadDevices() {
     btn.className = 'dev' + (blocked ? ' is-blocked' : '') + (d.id === S.selectedId ? ' is-active' : '');
     btn.setAttribute('aria-pressed', String(d.id === S.selectedId));
     btn.innerHTML = '<span class="dev-dot" aria-hidden="true"></span><span class="dev-txt"><span class="dev-name"></span><span class="dev-meta"></span></span>';
-    btn.querySelector('.dev-name').textContent = (d.model || d.id || '').replace(/\s+/g, ' ').trim();
+    btn.querySelector('.dev-name').textContent = driveTitle(d);
     btn.querySelector('.dev-meta').textContent = deviceMeta(d);
     btn.addEventListener('click', async () => {
       if (blocked) { $('devdetail').textContent = t('verdict_impossible'); return; }

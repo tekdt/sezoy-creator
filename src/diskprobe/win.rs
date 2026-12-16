@@ -72,6 +72,10 @@ struct Desc {
     removable: bool,
     bus_type: i32,
     serial: Option<String>,
+    /// Hãng sản xuất (`VendorIdOffset`) — hiển thị trên GUI.
+    vendor: Option<String>,
+    /// Model/sản phẩm (`ProductIdOffset`) — hiển thị trên GUI.
+    model: Option<String>,
 }
 
 /// Bảng phân vùng đọc được từ một lần `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`.
@@ -106,6 +110,8 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             .map(|d| d.removable || d.bus_type == BusTypeUsb || d.bus_type == BusType1394)
             .unwrap_or(false);
         let serial = desc.as_ref().and_then(|d| d.serial.clone());
+        let vendor = desc.as_ref().and_then(|d| d.vendor.clone());
+        let model = desc.as_ref().and_then(|d| d.model.clone());
         let free = free_in_largest(n, &partitions, &extents);
         // `OD-171`: ghép volume đã gắn vào phân vùng theo (disk, offset) —
         // cùng khoá `free_in_largest` dùng, nên hai bên không thể lệch.
@@ -122,6 +128,8 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             free_in_largest: free,
             table_id,
             serial,
+            vendor,
+            model,
             volumes,
         });
     }
@@ -668,6 +676,8 @@ fn query_storage_descriptor(handle: HANDLE) -> Option<Desc> {
     }
     const OFF_REMOVABLE: usize = offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia);
     const OFF_SERIAL: usize = offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset);
+    const OFF_VENDOR: usize = offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset);
+    const OFF_PRODUCT: usize = offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset);
     const OFF_BUS: usize = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
     if (returned as usize) < OFF_BUS + size_of::<i32>() {
         return None;
@@ -676,10 +686,23 @@ fn query_storage_descriptor(handle: HANDLE) -> Option<Desc> {
     let bus_type = read_i32_at(&buffer, OFF_BUS)?;
     let serial_offset = read_u32_at(&buffer, OFF_SERIAL)? as usize;
     let serial = read_ascii_at(&buffer, serial_offset);
+    // `CH-1255`: VendorIdOffset/ProductIdOffset = 0 nghia la KHONG co (MSDN),
+    // nen tra None thay vi doc byte nhi phan o offset 0 thanh chuoi rac.
+    let read_opt = |off: u32| -> Option<String> {
+        if off == 0 {
+            return None;
+        }
+        let s = read_ascii_at(&buffer, off as usize);
+        (!s.trim().is_empty()).then(|| s.trim().to_string())
+    };
+    let vendor = read_opt(read_u32_at(&buffer, OFF_VENDOR)?);
+    let product = read_opt(read_u32_at(&buffer, OFF_PRODUCT)?);
     Some(Desc {
         removable,
         bus_type,
         serial: (!serial.trim().is_empty()).then(|| serial.trim().to_string()),
+        vendor,
+        model: product,
     })
 }
 

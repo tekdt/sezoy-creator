@@ -58,6 +58,22 @@ pub struct DeviceSnapshot {
     pub id: String,
     pub path: String,
     pub size: u64,
+    /// Hãng sản xuất (nhãn thô đọc từ HĐH); rỗng ⇒ không đọc được.
+    ///
+    /// `CH-1255`: GUI lấy **hãng + dung lượng** làm tên chính của đĩa (thay cho
+    /// `id` trước đây) nên nhãn này là dữ liệu hiển thị, không tham gia quyết định.
+    #[serde(default)]
+    pub vendor: String,
+    /// Model/sản phẩm; rỗng ⇒ không đọc được. Dùng làm phương án dự phòng cho
+    /// tên chính khi không có `vendor`.
+    #[serde(default)]
+    pub model: String,
+    /// Serial ổ — **thông tin phụ** để người dùng nhận diện đúng đĩa.
+    ///
+    /// Khác `id`: `id` là khoá ổn định chống ghi nhầm; serial chỉ để hiển thị,
+    /// nên GUI **không** dùng nó làm tên chính (`CH-1255`).
+    #[serde(default)]
+    pub serial: String,
     pub removable: bool,
     pub system_disk: bool,
     pub table: TableKind,
@@ -391,6 +407,9 @@ mod tests {
             id: "BLANK".into(),
             path: r"\\.\PhysicalDrive5".into(),
             size: 32 * 1024 * 1024 * 1024,
+            vendor: String::new(),
+            model: String::new(),
+            serial: String::new(),
             removable: true,
             system_disk: false,
             table: TableKind::None,
@@ -490,6 +509,9 @@ mod tests {
             id: "3547b724-89e6-407e-a537-b02ac9f20a3e".into(),
             path: r"\\.\PhysicalDrive1".into(),
             size: 30_765_219_840,
+            vendor: String::new(),
+            model: String::new(),
+            serial: String::new(),
             removable: true,
             system_disk: false,
             table: TableKind::Gpt { entries: 128 },

@@ -88,6 +88,10 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             format!("{base}/device/serial"),
             format!("{base}/serial"),
         ]);
+        // `CH-1255`: hang san xuat + model de GUI hien ten chinh (hang + dung
+        // luong). File rong ⇒ None, khong dua chuoi rong vao ten.
+        let vendor = read_trim(&format!("{base}/device/vendor")).filter(|s| !s.is_empty());
+        let model = read_trim(&format!("{base}/device/model")).filter(|s| !s.is_empty());
         out.push(RawDisk {
             path: format!("/dev/{name}"),
             system: system.as_deref() == Some(name.as_str()),
@@ -98,6 +102,8 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             free_in_largest: 0,
             table_id,
             serial,
+            vendor,
+            model,
             // `OD-171`: volume đã gắn — đường dữ liệu cho `Sidecar`.
             volumes: mounted_volumes(&name, &partitions),
             name,

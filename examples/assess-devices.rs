@@ -105,6 +105,12 @@ fn main() {
             id,
             path,
             size,
+            // Cong cu do nay chi doc bang phan vung qua PowerShell, KHONG doc
+            // `STORAGE_DEVICE_DESCRIPTOR`; vendor/model/serial do enumerator
+            // that (`diskprobe::win`) dien nen o day de rong.
+            vendor: String::new(),
+            model: String::new(),
+            serial: String::new(),
             removable: bus.eq_ignore_ascii_case("USB"),
             system_disk: sys.eq_ignore_ascii_case("true"),
             table,
