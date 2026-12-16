@@ -689,13 +689,22 @@ pub fn issue_child_token<T: Transport>(
 pub fn login_parent_token<T: Transport>(
     transport: &mut T,
     base_url: &str,
+    saas_url: &str,
     account: &str,
     password: &Secret,
 ) -> Result<Secret, SaasError> {
     ensure_secure_base(base_url)?;
+    // `CH-1236`: SaaS định danh tenant bằng SLUG trong `saas_url`. GUI có thể
+    // gửi slug tường minh (ô Mã nhà cung cấp); để trống thì gửi base URL như
+    // trước — SaaS chuẩn hoá và chỉ tra theo account khi account duy nhất.
+    let presented = if saas_url.trim().is_empty() {
+        base_url
+    } else {
+        saas_url
+    };
     let body = serde_json::json!({
         // Tenant suy từ `saas_url` phía SaaS; KHÔNG nhận `tenant_id` từ body.
-        "saas_url": base_url.trim_end_matches('/'),
+        "saas_url": presented.trim().trim_end_matches('/'),
         "client_account": account,
         "client_password": password.expose(),
     })
@@ -1174,6 +1183,7 @@ mod tests {
         let token = login_parent_token(
             &mut t,
             "https://tekdt.org",
+            "acme-corp",
             "creator-lab",
             &Secret::new("lab-password"),
         )
@@ -1183,6 +1193,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert!(calls[0].starts_with("https://tekdt.org/api/v1/parent-token :: "));
         assert!(calls[0].contains("\"client_account\":\"creator-lab\""));
+        assert!(calls[0].contains("\"saas_url\":\"acme-corp\""));
     }
 
     #[test]
@@ -1242,6 +1253,7 @@ mod tests {
             login_parent_token(
                 &mut t,
                 "http://example.com",
+                "acme-corp",
                 "creator-lab",
                 &Secret::new("pw")
             ),

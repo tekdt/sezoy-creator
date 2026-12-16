@@ -46,9 +46,11 @@ pub trait AuthBackend {
     /// `POST /api/v1/device/token` — một lần poll.
     fn poll(&mut self, base_url: &str, device_code: &Secret) -> Result<PollOutcome, SaasError>;
     /// `POST /api/v1/parent-token` — đăng nhập account/password (`OD-135`).
+    /// `saas_url` là slug tenant tường minh hoặc base URL khi không có slug.
     fn login(
         &mut self,
         base_url: &str,
+        saas_url: &str,
         account: &str,
         password: &Secret,
     ) -> Result<Secret, SaasError>;
@@ -89,10 +91,11 @@ impl<T: Transport> AuthBackend for SaasBackend<T> {
     fn login(
         &mut self,
         base_url: &str,
+        saas_url: &str,
         account: &str,
         password: &Secret,
     ) -> Result<Secret, SaasError> {
-        saas::login_parent_token(&mut self.transport, base_url, account, password)
+        saas::login_parent_token(&mut self.transport, base_url, saas_url, account, password)
     }
 
     fn child_token(
@@ -154,6 +157,10 @@ pub struct AuthEngine<B: AuthBackend> {
     /// toggle, (b) đổi child token mới. Trước đây chỉ nằm trong `HaveParentToken`
     /// nên mất khi `write_config` — không lưu phiên được.
     parent_token_giu: Option<Secret>,
+    /// Slug tenant tường minh cho đăng nhập mật khẩu (`CH-1236`) — rỗng =
+    /// gửi base URL và để SaaS tra theo account duy nhất. Tab parent token
+    /// KHÔNG dùng trường này (SaaS tự tra tenant từ chính token).
+    tenant_slug: Option<String>,
 }
 
 impl<B: AuthBackend> AuthEngine<B> {
@@ -179,7 +186,16 @@ impl<B: AuthBackend> AuthEngine<B> {
             child_token_id: None,
             quota: None,
             parent_token_giu: None,
+            tenant_slug: None,
         })
+    }
+
+    /// Đặt slug tenant cho lượt đăng nhập mật khẩu tiếp theo (`CH-1236`).
+    /// GUI gọi trước `login_with_password` với giá trị ô Mã tenant (nếu có).
+    pub fn set_tenant_slug(&mut self, slug: Option<String>) {
+        self.tenant_slug = slug
+            .map(|s| s.trim().trim_matches('/').to_string())
+            .filter(|s| !s.is_empty());
     }
 
     pub fn state(&self) -> &AuthState {
@@ -349,7 +365,13 @@ impl<B: AuthBackend> AuthEngine<B> {
         if password.is_empty() {
             return Err(SaasError::Malformed("client_password"));
         }
-        let token = self.backend.login(&self.base_url, account, password)?;
+        let presented = self
+            .tenant_slug
+            .clone()
+            .unwrap_or_else(|| self.base_url.clone());
+        let token = self
+            .backend
+            .login(&self.base_url, &presented, account, password)?;
         self.parent_token_giu = Some(token.clone());
         self.state = AuthState::HaveParentToken(token.clone());
         Ok(token)
@@ -546,6 +568,7 @@ mod tests {
         fn login(
             &mut self,
             _base_url: &str,
+            _saas_url: &str,
             account: &str,
             password: &Secret,
         ) -> Result<Secret, SaasError> {

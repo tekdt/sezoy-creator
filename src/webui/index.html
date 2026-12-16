@@ -24,23 +24,26 @@
     <h2 id="auth-title" class="auth-title" data-i18n="auth_title">Sign in to SEZOY</h2>
     <p class="muted small" data-i18n="auth_intro">Sign in to create boot partitions/drives. Credentials are only used to issue a boot token.</p>
 
-    <!-- 2 tab: tai khoan | parent token -->
+    <!-- 2 tab: parent token (uu tien, mac dinh) | tai khoan (CH-1236) -->
     <div class="tabs" role="tablist" aria-label="Sign-in method">
-      <button id="tab-acc" class="tab is-active" role="tab" aria-selected="true" aria-controls="pane-acc" data-i18n="auth_tab_account">Account</button>
-      <button id="tab-tok" class="tab" role="tab" aria-selected="false" aria-controls="pane-tok" data-i18n="auth_tab_token">Parent token</button>
+      <button id="tab-tok" class="tab is-active" role="tab" aria-selected="true" aria-controls="pane-tok" data-i18n="auth_tab_token">Parent token</button>
+      <button id="tab-acc" class="tab" role="tab" aria-selected="false" aria-controls="pane-acc" data-i18n="auth_tab_account">Account</button>
     </div>
 
-    <div id="pane-acc" class="tabpane" role="tabpanel" aria-labelledby="tab-acc">
+    <div id="pane-acc" class="tabpane" role="tabpanel" aria-labelledby="tab-acc" hidden>
       <form id="facc" class="grid-form">
         <label class="field"><span data-i18n="account">Account</span>
           <input id="auth-acc" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
         <label class="field"><span data-i18n="password">Password</span>
           <input id="auth-pw" type="password" autocomplete="current-password"></label>
+        <label class="field"><span data-i18n="auth_tenant_slug">Tenant code (optional)</span>
+          <input id="auth-slug" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <p class="hint small muted" data-i18n="auth_tenant_slug_hint">Only needed if your account name also exists at another tenant. It is the code in your tenant registration link (/saas/&lt;code&gt;/register).</p>
         <div class="actions"><button type="submit" class="btn btn-primary" data-i18n="btn_login">Sign in</button></div>
       </form>
     </div>
 
-    <div id="pane-tok" class="tabpane" role="tabpanel" aria-labelledby="tab-tok" hidden>
+    <div id="pane-tok" class="tabpane" role="tabpanel" aria-labelledby="tab-tok">
       <form id="ftok" class="grid-form">
         <label class="field"><span data-i18n="auth_parent_token">Parent token</span>
           <input id="auth-tok" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>

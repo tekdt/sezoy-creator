@@ -65,7 +65,7 @@ function wireAuth() {
   };
   $('facc') && ($('facc').onsubmit = ev => {
     ev.preventDefault();
-    submit('/api/auth/login', { account: $('auth-acc').value, password: $('auth-pw').value, save: $('auth-save').checked }, 'auth-pw');
+    submit('/api/auth/login', { account: $('auth-acc').value, password: $('auth-pw').value, slug: $('auth-slug') ? $('auth-slug').value.trim() : '', save: $('auth-save').checked }, 'auth-pw');
   });
   // Tab parent token: doi truc tiep parent_token -> child -> (config o buoc sau).
   // Dung /api/auth/login voi token? Khong: token la parent san. Ta goi y qua

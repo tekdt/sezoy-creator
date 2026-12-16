@@ -363,7 +363,7 @@ impl<B: AuthBackend> HttpView<B> {
     }
 
     fn login(&mut self, body: &[u8]) -> HttpResponse {
-        let (account, password) = match parse_login(body) {
+        let (account, password, slug) = match parse_login(body) {
             Ok(x) => x,
             Err(m) => return err_json(400, "malformed", m),
         };
@@ -373,6 +373,7 @@ impl<B: AuthBackend> HttpView<B> {
             .and_then(|v| v.get("save").and_then(Value::as_bool))
             .unwrap_or(false);
         let pw = Secret::new(password);
+        self.engine.set_tenant_slug(slug);
         match self.engine.login_with_password(&account, &pw) {
             Ok(_) => {
                 // Lưu phiên nếu người dùng đã bật toggle (lỗi lưu không chặn
@@ -408,6 +409,18 @@ impl<B: AuthBackend> HttpView<B> {
             Some(t) => t,
             None => return err_json(400, "malformed", "Missing token"),
         };
+        // `CH-1236`: token chỉ có phần ID công khai (không có `.`) là lỗi
+        // phổ biến nhất khi copy từ trang quản lý — báo rõ thay cho 400 chung.
+        match token.split_once('.') {
+            Some((id, secret)) if !id.is_empty() && !secret.is_empty() => {}
+            _ => {
+                return err_json(
+                    400,
+                    "bad_token_format",
+                    "Incomplete parent token: paste the full token in <id>.<secret> form, not only the token ID.",
+                )
+            }
+        }
         let save = serde_json::from_slice::<Value>(body)
             .ok()
             .and_then(|v| v.get("save").and_then(Value::as_bool))
@@ -1163,7 +1176,7 @@ fn parse_confirmations(body: &[u8]) -> u8 {
         .unwrap_or(0)
 }
 
-fn parse_login(body: &[u8]) -> Result<(String, String), &'static str> {
+fn parse_login(body: &[u8]) -> Result<(String, String, Option<String>), &'static str> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "Body is not JSON")?;
     let account = v
         .get("account")
@@ -1176,7 +1189,15 @@ fn parse_login(body: &[u8]) -> Result<(String, String), &'static str> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or("Missing password")?;
-    Ok((account.to_string(), password.to_string()))
+    // `CH-1236`: mã tenant tuỳ chọn (ô Mã tenant) — trống thì SaaS tra theo
+    // account duy nhất; chỉ cần khi account trùng tên ở tenant khác.
+    let slug = v
+        .get("slug")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((account.to_string(), password.to_string(), slug))
 }
 
 fn parse_label(body: &[u8]) -> Option<String> {
@@ -1388,7 +1409,7 @@ mod tests {
         fn poll(&mut self, _b: &str, _d: &Secret) -> Result<PollOutcome, SaasError> {
             self.polls.pop_front().ok_or(SaasError::Malformed("fake"))
         }
-        fn login(&mut self, _b: &str, _a: &str, p: &Secret) -> Result<Secret, SaasError> {
+        fn login(&mut self, _b: &str, _s: &str, _a: &str, p: &Secret) -> Result<Secret, SaasError> {
             self.seen_password = Some(p.expose().to_string());
             self.login
                 .clone()
@@ -1559,6 +1580,20 @@ mod tests {
                 .status,
             400
         );
+    }
+
+    /// `CH-1236`: dán token chỉ có phần ID công khai Sở hữu (không có `.`)
+    /// phải được mã lỗi riêng, không phải 400 chung chung.
+    #[test]
+    fn parent_token_id_only_is_bad_token_format() {
+        let mut v = view(Fake::default());
+        let r = v.handle(&req(
+            "POST",
+            "/api/auth/parent",
+            r#"{"token":"onlythepublicid1"}"#,
+        ));
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "bad_token_format");
     }
 
     #[test]

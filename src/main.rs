@@ -286,6 +286,9 @@ struct AuthArgs {
     label: String,
     out_dir: String,
     account: Option<String>,
+    /// Slug tenant cho đăng nhập mật khẩu (`CH-1236`, `--saas-slug`); trống =
+    /// SaaS tra theo account duy nhất.
+    saas_slug: Option<String>,
     password_file: Option<String>,
     password_stdin: bool,
     /// Địa chỉ bind cho `serve` (mặc định `127.0.0.1:8765`).
@@ -315,6 +318,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
     let mut label = None;
     let mut out_dir = None;
     let mut account = None;
+    let mut saas_slug = None;
     let mut password_file = None;
     let mut password_stdin = false;
     let mut bind = None;
@@ -341,6 +345,10 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
             }
             "--account" => {
                 account = Some(next_val(args, i, key)?.to_string());
+                i += 2;
+            }
+            "--saas-slug" => {
+                saas_slug = Some(next_val(args, i, key)?.to_string());
                 i += 2;
             }
             "--password-file" => {
@@ -413,6 +421,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
         label: label.ok_or("thieu --label")?,
         out_dir: out_dir.ok_or("thieu --out-dir")?,
         account,
+        saas_slug,
         password_file,
         password_stdin,
         bind,
@@ -513,6 +522,7 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
             // `parse_auth_args` đã kiểm `account`; đây là nhánh đã chắc có.
             let acc = a.account.as_deref().unwrap_or_default();
             let pw = Secret::new(password.unwrap_or_default());
+            eng.set_tenant_slug(a.saas_slug.clone());
             if let Err(e) = eng.login_with_password(acc, &pw) {
                 eprintln!("[auth-login] {e}");
                 return ExitCode::from(1);
