@@ -630,7 +630,18 @@ impl<B: AuthBackend> HttpView<B> {
             return Ok(()); // không có assets-dir ⇒ `lap` báo `assets_dir_not_set`
         };
         let plan = crate::bootplan::plan(&target).map_err(|e| e.to_string())?;
-        let kinds = crate::assets::required_for(&plan, target.arch);
+        let mut kinds = crate::assets::required_for(&plan, target.arch);
+        // `CH-1253`: media GUI la da nang (grub.cfg co ca nhanh BIOS) nen can
+        // `ipxe.lkrn` (BIOS) + bo cong cu GRUB (sinh core.img/boot.img) du
+        // target nguoi dung chon la UEFI.
+        for k in [
+            crate::assets::AssetKind::IpxeLkrn,
+            crate::assets::AssetKind::GrubWindowsZip,
+        ] {
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
         let curl = crate::fetch::default_curl();
         let dl = crate::fetch::curl_download(&curl);
         let mut bundled = Vec::new();
@@ -1299,14 +1310,29 @@ impl<B: AuthBackend> HttpView<B> {
             return err_json(409, "final_gate", &e.to_string());
         }
 
-        let (legacy_core, legacy_boot) = match (table, self.grub_toolkit.as_deref()) {
-            (crate::table::TableKind::Mbr, Some(dir)) => {
-                match crate::mediabuild::sinh_legacy(dir, table) {
-                    Some((c, b)) => (Some(c), Some(b)),
-                    None => (None, None),
+        // `CH-1253`: GUI truoc day khong co `--grub-toolkit` ⇒ MBR thieu 440
+        // byte boot code + core.img ⇒ BIOS khong boot duoc. Tu tim bo cong cu:
+        // duong `--grub-toolkit` (neu run.bat truyen) HOAC tu giai nen
+        // `grub-2.16-for-windows.zip` trong assets.
+        let toolkit = match self.grub_toolkit.clone() {
+            Some(p) if crate::assetsdir::toolkit_ready(&p) => Some(p),
+            _ => match crate::assetsdir::ensure_grub_toolkit(&dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("[serve] grub-toolkit: {e}");
+                    None
                 }
-            }
-            _ => (None, None),
+            },
+        };
+        if toolkit.is_some() {
+            self.grub_toolkit = toolkit.clone();
+        }
+        let (legacy_core, legacy_boot) = match toolkit.as_deref() {
+            Some(tk) => match crate::mediabuild::sinh_legacy(tk, table) {
+                Some((c, b)) => (Some(c), Some(b)),
+                None => (None, None),
+            },
+            None => (None, None),
         };
         let yc = YeuCauOwned {
             device: dev.path.clone(),

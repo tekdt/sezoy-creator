@@ -29,6 +29,7 @@
 //! 3. **Không path traversal:** đích trong ảnh FAT luôn bắt đầu `/` và không
 //!    chứa `..`/`\`; tên thư mục module nằm trong allowlist của GRUB2.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::assets::{self, AssetKind, Presence};
@@ -215,6 +216,84 @@ pub fn read_grub_modules(subdir: &str, dir: &Path) -> Result<Vec<(String, Vec<u8
         out.push((format!("/boot/grub/{subdir}/{name}"), data));
     }
     Ok(out)
+}
+
+/// `CH-1253`: bộ công cụ GRUB2 (`grub-mkimage` + cây module) đã sẵn sàng chưa.
+///
+/// Bộ công cụ phải có `grub-mkimage(.exe)` **và** `i386-pc/boot.img` — đúng hai
+/// thứ đường Legacy cần để sinh `core.img` và ghi 440 byte mã boot vào MBR.
+pub fn toolkit_ready(dir: &Path) -> bool {
+    (dir.join("grub-mkimage.exe").is_file() || dir.join("grub-mkimage").is_file())
+        && dir.join("i386-pc").join("boot.img").is_file()
+}
+
+/// `CH-1253`: giải nén `grub-2.16-for-windows.zip` trong `assets` thành
+/// `<assets>/grub-toolkit/` để `grub-mkimage` dùng được.
+///
+/// Vì sao cần: media GUI trước đây không truyền `--grub-toolkit` ⇒ không có
+/// `core.img`/`boot.img` ⇒ MBR trống 440 byte ⇒ firmware BIOS không thấy mã
+/// boot. Hàm này tự bóc gói đã ghim hash (`AssetKind::GrubWindowsZip`) nên
+/// người dùng không phải cài 7-Zip hay giải nén tay.
+///
+/// Trả `Some(dir)` khi sẵn sàng; `None` khi chưa có zip (chưa tải) — không lỗi,
+/// media vẫn dựng được nhưng chỉ có nhánh UEFI.
+pub fn ensure_grub_toolkit(assets: &Path) -> Result<Option<PathBuf>, String> {
+    let dir = assets.join("grub-toolkit");
+    if toolkit_ready(&dir) {
+        return Ok(Some(dir));
+    }
+    let zip_path = assets.join("grub-2.16-for-windows.zip");
+    if !zip_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&zip_path).map_err(|e| format!("doc {}: {e}", zip_path.display()))?;
+    extract_zip_to(&bytes, &dir)?;
+    if toolkit_ready(&dir) {
+        Ok(Some(dir))
+    } else {
+        Err(format!(
+            "{} thieu grub-mkimage/i386-pc sau khi giai nen",
+            dir.display()
+        ))
+    }
+}
+
+/// Giải nén toàn bộ `.zip` vào `dest`, bỏ **một** thành phần gốc chung
+/// (`grub-2.16-for-windows/`). Từ chối đường dẫn tuyệt đối/`..` (chống thoát
+/// thư mục).
+fn extract_zip_to(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("zip hong: {e}"))?;
+    std::fs::create_dir_all(dest).map_err(|e| format!("tao {}: {e}", dest.display()))?;
+    for i in 0..zip.len() {
+        let mut f = zip
+            .by_index(i)
+            .map_err(|e| format!("zip entry {i}: {e}"))?;
+        let raw = f.name().replace('\\', "/");
+        // Zip ghim co thu muc goc `grub-2.16-for-windows/` => bo thanh phan dau.
+        let rel = raw.split_once('/').map(|(_, r)| r).unwrap_or("").to_string();
+        if rel.is_empty() {
+            continue;
+        }
+        if rel.starts_with('/') || rel.split('/').any(|p| p.is_empty() || p == "..") {
+            return Err(format!("zip entry khong an toan: {raw}"));
+        }
+        // Windows nhan `/` lam dau phan cach nen `join` la du.
+        let out = dest.join(&rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| format!("tao {}: {e}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("tao {}: {e}", parent.display()))?;
+        }
+        let mut data = Vec::with_capacity(f.size() as usize);
+        f.read_to_end(&mut data)
+            .map_err(|e| format!("doc entry {raw}: {e}"))?;
+        std::fs::write(&out, data).map_err(|e| format!("ghi {}: {e}", out.display()))?;
+    }
+    Ok(())
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -556,5 +635,53 @@ mod tests {
             MediaFile::new("/b", vec![4, 5]),
         ];
         assert_eq!(total_bytes(&files), 5);
+    }
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                if let Some(d) = name.strip_suffix('/') {
+                    w.add_directory(d, opts).unwrap();
+                } else {
+                    w.start_file(*name, opts).unwrap();
+                    w.write_all(data).unwrap();
+                }
+            }
+            w.finish().unwrap();
+        }
+        buf
+    }
+
+    /// `CH-1253`: bóc `grub-2.16-for-windows.zip` bỏ thư mục gốc, để
+    /// `grub-mkimage` + `i386-pc/boot.img` nằm đúng chỗ.
+    #[test]
+    fn ensure_grub_toolkit_extracts_and_strips_root() {
+        let dir = std::env::temp_dir().join(format!("tk1253-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = make_zip(&[
+            ("grub-2.16-for-windows/grub-mkimage.exe", b"MK"),
+            ("grub-2.16-for-windows/i386-pc/boot.img", b"BOOTIMG"),
+        ]);
+        std::fs::write(dir.join("grub-2.16-for-windows.zip"), &zip).unwrap();
+        let got = ensure_grub_toolkit(&dir).unwrap().expect("co toolkit");
+        assert!(got.join("grub-mkimage.exe").is_file());
+        assert!(got.join("i386-pc").join("boot.img").is_file());
+        // Lần 2 dùng lại thư mục đã bóc, không lỗi.
+        assert_eq!(ensure_grub_toolkit(&dir).unwrap(), Some(got.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_grub_toolkit_none_without_zip() {
+        let dir = std::env::temp_dir().join(format!("tk1253-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(ensure_grub_toolkit(&dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

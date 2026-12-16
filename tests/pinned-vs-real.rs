@@ -45,7 +45,10 @@ fn real_path(kind: AssetKind) -> Option<PathBuf> {
         | AssetKind::GrubArm64SignedEfi
         | AssetKind::GrubArm64Modules
         | AssetKind::IpxeIsoX64Sb
-        | AssetKind::IpxeIsoAa64Sb => return None,
+        | AssetKind::IpxeIsoAa64Sb
+        // `CH-1253`: `ipxe.lkrn` lay tu `boot.ipxe.org` (khong co trong
+        // Tools/Bootloaders) — bo qua doi chieu file that.
+        | AssetKind::IpxeLkrn => return None,
     };
     Some(base.join(rel))
 }

@@ -159,6 +159,13 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
     }
 
     // --- 6. boot.img cho MBR gap ---
+    // `CH-1253`: nhánh BIOS của `grub.cfg` (`linux16 <lkrn>`) cần `ipxe.lkrn`
+    // **trên media**. Trước đây `lap` bỏ sót: CLI tự thêm tay còn GUI thì
+    // không ⇒ BIOS dừng ở `linux16` dù có core.img. Đặt ở đây để cả CLI lẫn
+    // GUI cùng có (một đường duy nhất).
+    if let Some(lkrn) = (yc.assets.reader())(crate::assets::AssetKind::IpxeLkrn) {
+        push(yc.lkrn_path.clone(), lkrn);
+    }
     // `boot.img` KHÔNG phải asset media (nó nằm trong gói công cụ GRUB). Tầng
     // ghi (legacy) lấy nó khi có `grub-mkimage`/`boot.img`. Ở tầng lắp nội dung
     // này để `None`; nếu người gọi đã có sẵn thì truyền qua tham số riêng.
@@ -343,6 +350,63 @@ mod tests {
     fn sidecar_legacy_without_toolkit_returns_none_not_panic() {
         let missing = std::path::Path::new("/khong/co/grubkit-od176");
         assert!(sinh_legacy_sidecar(missing).is_none());
+    }
+
+    /// `CH-1253`: `lap` phải đặt `/boot/ipxe.lkrn` lên media khi asset có mặt —
+    /// nhánh BIOS của `grub.cfg` (`linux16 <lkrn>`) cần file này. Trước đây chỉ
+    /// CLI tự thêm tay, GUI thì không ⇒ BIOS dừng ở `linux16`.
+    #[test]
+    fn lap_places_ipxe_lkrn_for_the_bios_branch() {
+        let dir = std::env::temp_dir().join(format!("mb1253-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("grubx64.efi"), b"CORE").unwrap();
+        std::fs::write(dir.join("ipxe.efi"), b"IPXE").unwrap();
+        std::fs::write(dir.join("ipxe.lkrn"), b"LKRNDATA").unwrap();
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-nosb").unwrap();
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: Vec::new(),
+            extra: Vec::new(),
+            auth: None,
+            lkrn_path: "/boot/ipxe.lkrn".into(),
+            esp_img_path: None,
+        };
+        let nd = lap(&yc).unwrap();
+        let lkrn = nd.files.iter().find(|(k, _)| k == "/boot/ipxe.lkrn");
+        assert_eq!(
+            lkrn.map(|(_, d)| d.as_slice()),
+            Some(b"LKRNDATA".as_slice()),
+            "lap phai dat ipxe.lkrn cho nhanh BIOS"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thiếu `ipxe.lkrn` (target UEFI) ⇒ `lap` không panic, chỉ không đặt file
+    /// (media vẫn UEFI-boot được). Lỗi rõ ràng cho nhánh BIOS nằm ở CLI.
+    #[test]
+    fn lap_without_lkrn_asset_omits_it_not_panics() {
+        let dir = std::env::temp_dir().join(format!("mb1253b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("grubx64.efi"), b"CORE").unwrap();
+        std::fs::write(dir.join("ipxe.efi"), b"IPXE").unwrap();
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-nosb").unwrap();
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: Vec::new(),
+            extra: Vec::new(),
+            auth: None,
+            lkrn_path: "/boot/ipxe.lkrn".into(),
+            esp_img_path: None,
+        };
+        let nd = lap(&yc).unwrap();
+        assert!(nd.files.iter().all(|(k, _)| k != "/boot/ipxe.lkrn"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `OD-189`: GUI (`serve`) phải tạo media **y hệt** CLI. Ba điều kiện tối

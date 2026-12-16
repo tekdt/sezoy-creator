@@ -49,6 +49,10 @@ pub enum AssetKind {
     /// Shim + binary cho **aarch64** (bộ riêng, không dùng chung với x86_64).
     IpxeShimAa64,
     IpxeBinaryAa64,
+    /// `ipxe.lkrn` — iPXE dạng **Linux kernel** cho nhánh **Legacy BIOS** (GRUB
+    /// `linux16`). Cùng chức năng với `ipxe.efi` nhưng định dạng mà BIOS nạp
+    /// được; `ipxe.efi` (PE) chỉ dùng cho UEFI.
+    IpxeLkrn,
     /// **Bộ GRUB2 chính thức cho Windows** (`grub-2.16-for-windows.zip`).
     ///
     /// Đây là **bộ công cụ**, không phải một binary: trong zip có
@@ -192,6 +196,20 @@ pub const PINNED: &[PinnedAsset] = &[
         sha256: "01b2438e6dc354c343590c308f1d4f000bc098be4d2237540432023abdbddcb8",
         size: 438_120,
         sources: &[],
+        extract: None,
+        pkg_sha256: "",
+        pkg_size: 0,
+    },
+    // `ipxe.lkrn` — iPXE dang Linux kernel cho nhanh Legacy BIOS. Nguon CHINH
+    // THUC `boot.ipxe.org` (dung nguon ma CLI `build-media` da huong dan:
+    // "official build from ipxe.org"). Ghim ca hash + size; lech ⇒ fail-closed
+    // (khong dung file sai). Day la ban nightly cua du an iPXE.
+    PinnedAsset {
+        kind: AssetKind::IpxeLkrn,
+        file_name: "ipxe.lkrn",
+        sha256: "b52a9ab43790fd41d25450ccc344054662c37bbc9d5c1bc35a4455a8eafaecc0",
+        size: 427_558,
+        sources: &["https://boot.ipxe.org/ipxe.lkrn"],
         extract: None,
         pkg_sha256: "",
         pkg_size: 0,

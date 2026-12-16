@@ -332,6 +332,8 @@ where
             }
             AssetKind::IpxeShim | AssetKind::IpxeShimAa64 => ipxe_shim_dest(spec.target.arch),
             AssetKind::IpxeBinary | AssetKind::IpxeBinaryAa64 => "/EFI/BOOT/IPXE.EFI".to_string(),
+            // `CH-1253`: nhanh BIOS nap `ipxe.lkrn` (`linux16`).
+            AssetKind::IpxeLkrn => "/boot/ipxe.lkrn".to_string(),
             // Bo CONG CU GRUB2 (OD-132): day la nguon de SINH `core.img`/
             // `grubx64.efi`, KHONG phai file dat len media. Noi nao sinh thi
             // goi truc tiep `fetch::ensure` + `grub-mkimage`, khong qua

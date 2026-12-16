@@ -100,12 +100,17 @@ REM vao (Check Asset van kiem hash ghim truoc khi dung).
 set "SEZOY_TOOLS=%REPO%\..\SEZOY\Tools\Bootloaders\ipxe_x86_64-sb"
 if exist "%SEZOY_TOOLS%\ipxe-shim.efi" if not exist "%SEZOY_ASSETS%\ipxe-shim.efi" copy /y "%SEZOY_TOOLS%\ipxe-shim.efi" "%SEZOY_ASSETS%\ipxe-shim.efi" >nul
 if exist "%SEZOY_TOOLS%\ipxe.efi" if not exist "%SEZOY_ASSETS%\ipxe.efi" copy /y "%SEZOY_TOOLS%\ipxe.efi" "%SEZOY_ASSETS%\ipxe.efi" >nul
+REM CH-1253: bo cong cu GRUB2 (grub-mkimage + i386-pc) de media boot duoc
+REM Legacy BIOS (MBR 440 byte + core.img). `serve` tu giai nen
+REM grub-2.16-for-windows.zip trong assets neu thu muc con thieu; van truyen
+REM duong dan de tai su dung va de nhin thay trong log.
+set "SEZOY_GRUB=%SEZOY_ASSETS%\grub-toolkit"
 echo [run] GUI: http://%SEZOY_BIND%
 echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZOY_RES%
 echo [run]   assets=%SEZOY_ASSETS%
 dir /b "%SEZOY_ASSETS%" >nul 2>&1
 if errorlevel 1 echo [run]   WARNING: %SEZOY_ASSETS% is empty - wizard step 2 will report missing assets.
-set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%"
+set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS% --grub-toolkit %SEZOY_GRUB%"
 REM CH-1249 + CH-1251: build truoc roi chay GUI trong CHINH cua so console nay
 REM (`start /b`), khong mo cua so cmd rieng. `start /b` tra ve ngay nen batch ket
 REM thuc truoc khi server nhan Ctrl+C => khong con loi cargo 0xc000013a va khong

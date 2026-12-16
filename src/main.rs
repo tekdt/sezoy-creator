@@ -1214,27 +1214,19 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     let auth_for_media = auth
         .as_ref()
         .and_then(|e| e.saas_auth_with_base(&auth_base));
-    // `OD-177`: nhánh BIOS của `grub.cfg` gọi `linux16 /boot/ipxe.lkrn`, nhưng
-    // `mediabuild::lap` KHÔNG tự đặt file đó lên ESP (`examples/dual-boot-img.rs`
-    // thêm tay). Thiếu ⇒ GRUB nạp core xong nhưng `linux16` không có gì ⇒ dừng ở
-    // `grub>` (đo trong QEMU: `od177-mbr-bios-2-40s.png`). Đặt `ipxe.lkrn` từ
-    // assets dir khi kế hoạch dùng `IpxeFlavor::Lkrn` (BIOS).
-    let mut extra = extra;
+    // `CH-1253`: `mediabuild::lap` tu dat `/boot/ipxe.lkrn` tu assets (ca CLI
+    // lan GUI) — mot duong duy nhat. CLI chi bao loi RO rang khi thieu; khong
+    // tu push nua (se trung lap file tren media).
+    let extra = extra;
     if plan.ipxe == sezoy_creator::bootplan::IpxeFlavor::Lkrn {
         let lkrn_src = adir.dir().join("ipxe.lkrn");
-        match std::fs::read(&lkrn_src) {
-            Ok(d) => {
-                println!("lkrn       {} B -> /boot/ipxe.lkrn", d.len());
-                extra.push(("/boot/ipxe.lkrn".to_string(), d));
-            }
-            Err(e) => {
-                eprintln!(
-                    "[build-media] missing {} for the BIOS branch: {e}\n\
-                     [build-media] -> put `ipxe.lkrn` into --assets-dir (official build from ipxe.org)",
-                    lkrn_src.display()
-                );
-                return ExitCode::from(1);
-            }
+        if !lkrn_src.exists() {
+            eprintln!(
+                "[build-media] missing {} for the BIOS branch\n\
+                 [build-media] -> put `ipxe.lkrn` into --assets-dir (official build from ipxe.org)",
+                lkrn_src.display()
+            );
+            return ExitCode::from(1);
         }
     }
     let yc = sezoy_creator::mediabuild::YeuCauNoiDung {
