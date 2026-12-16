@@ -43,7 +43,7 @@ fn target_disk() -> Option<u32> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }
@@ -67,8 +67,8 @@ fn run() -> Result<(), String> {
 
     let Some(disk) = target_disk() else {
         println!();
-        println!("(khong co --disk => chi kiem, KHONG ghi thiet bi)");
-        println!("dung: cargo run --example write-usb-bios -- --disk 1");
+        println!("(no --disk => check only, NEVER writes to a device)");
+        println!("usage: cargo run --example write-usb-bios -- --disk 1");
         return Ok(());
     };
 

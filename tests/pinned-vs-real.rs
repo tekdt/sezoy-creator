@@ -54,7 +54,7 @@ fn real_path(kind: AssetKind) -> Option<PathBuf> {
 fn every_pinned_hash_matches_the_real_file() {
     let repo = sezoy_repo();
     if !repo.exists() {
-        eprintln!("BO QUA: khong thay repo SEZOY tai {repo:?} (dat SEZOY_REPO de chi dinh)");
+        eprintln!("SKIP: SEZOY repo not found at {repo:?} (set SEZOY_REPO to point to it)");
         return;
     }
     let mut checked = 0;
@@ -81,7 +81,7 @@ fn every_pinned_hash_matches_the_real_file() {
         checked >= 4,
         "phai doi chieu it nhat 4 asset, chi duoc {checked}"
     );
-    eprintln!("DA DOI CHIEU {checked} asset voi file that trong {repo:?}");
+    eprintln!("CROSS-CHECKED {checked} asset(s) against real files in {repo:?}");
 }
 
 #[test]

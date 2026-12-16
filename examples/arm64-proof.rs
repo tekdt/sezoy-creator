@@ -47,7 +47,7 @@ const PREFIX: &str = "/EFI/ubuntu";
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }
@@ -65,7 +65,7 @@ fn run() -> Result<(), String> {
         (IPXE_ISO, "iPXE arm64 .iso (GitHub release)"),
     ] {
         if !Path::new(p).exists() {
-            return Err(format!("thieu {what}: {p}"));
+            return Err(format!("missing {what}: {p}"));
         }
     }
 

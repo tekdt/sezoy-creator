@@ -39,7 +39,7 @@ const STANDALONE_TOOL: &str =
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }

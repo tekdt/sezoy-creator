@@ -8,7 +8,7 @@ fn main() {
         .unwrap_or_else(|| r"D:\sezoy-lab\partres\out\hfs-test.img".to_string());
     let mb: u64 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
     if let Err(e) = run(&out_path, mb) {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }

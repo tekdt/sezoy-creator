@@ -109,7 +109,7 @@ fn assert_readonly_script(script: &str) {
         );
         std::process::exit(2);
     }
-    eprintln!("[guard] {checked} cmdlet, not co dong tu lam thay rename device bi");
+    eprintln!("[guard] {checked} cmdlet(s), no self-made device-rename lines");
 }
 
 /// Đọc bố cục đĩa THẬT (chỉ đọc) qua PowerShell, trả JSON.
@@ -226,9 +226,9 @@ fn main() {
         vec![raw.clone()]
     };
 
-    println!("# OD-128 — KIEM CHEO TANG QUYET DINH GHI THIET BI VOI DIA THAT");
+    println!("# OD-128 — CROSS-CHECK DEVICE-WRITE DECISION LAYER AGAINST REAL DISKS");
     println!();
-    println!("Bai kiem CHI DOC. Khong mo thiet bi, khong ghi byte nao.");
+    println!("This test is READ-ONLY. It does not open devices or write any byte.");
     println!();
 
     let mut violations = 0usize;
@@ -314,13 +314,13 @@ fn main() {
         checked += 1;
         match (&whole, is_system) {
             (Err(Refusal::SystemDisk), true) => {
-                println!("PASS  WholeDevice tren dia HE THONG -> tu choi (SystemDisk)");
+                println!("PASS  WholeDevice on SYSTEM disk -> refused (SystemDisk)");
             }
             (Err(e), true) => {
-                println!("PASS  WholeDevice tren dia HE THONG -> tu choi ({e:?})");
+                println!("PASS  WholeDevice on SYSTEM disk -> refused ({e:?})");
             }
             (Ok(_), true) => {
-                println!("FAIL  WholeDevice tren dia HE THONG -> CHO QUA — GUARD HONG!");
+                println!("FAIL  WholeDevice on SYSTEM disk -> ALLOWED — GUARD BROKEN!");
                 violations += 1;
             }
             (Ok(p), false) => {
@@ -331,7 +331,7 @@ fn main() {
                 );
             }
             (Err(Refusal::NotRemovable), false) => {
-                println!("      WholeDevice tren dia khong thao roi -> tu choi (NotRemovable)");
+                println!("      WholeDevice on non-removable disk -> refused (NotRemovable)");
             }
             (Err(e), false) => println!("      WholeDevice -> tu choi ({e:?})"),
         }
@@ -340,9 +340,9 @@ fn main() {
         r.is_admin = false;
         checked += 1;
         match plan_write(&r) {
-            Err(Refusal::NotAdmin) => println!("PASS  thieu Admin -> NotAdmin (D4)"),
+            Err(Refusal::NotAdmin) => println!("PASS  missing Admin -> NotAdmin (D4)"),
             other => {
-                println!("FAIL  thieu Admin -> {other:?} thay vi NotAdmin");
+                println!("FAIL  missing Admin -> {other:?} instead of NotAdmin");
                 violations += 1;
             }
         }
@@ -360,17 +360,17 @@ fn main() {
                     .filter(|s| matches!(s, Step::CreatePartitionFat16 { .. }))
                     .collect();
                 if bad.is_empty() {
-                    println!("PASS  Sidecar -> cho qua, KHONG co buoc format/ghi anh");
+                    println!("PASS  Sidecar -> allowed, no format/image-write step");
                 } else {
-                    println!("FAIL  Sidecar co buoc nguy hiem: {bad:?}");
+                    println!("FAIL  Sidecar has a dangerous step: {bad:?}");
                     violations += 1;
                 }
             }
             Err(Refusal::NoMountedVolume) => {
-                println!("      Sidecar -> khong co phan vung da gan (dung, khong doan)");
+                println!("      Sidecar -> no mounted partition (correct, no guessing)");
             }
             Err(e) => {
-                println!("FAIL  Sidecar -> {e:?} (dang le phai cho qua)");
+                println!("FAIL  Sidecar -> {e:?} (should have been allowed)");
                 violations += 1;
             }
         }
@@ -378,7 +378,7 @@ fn main() {
     }
 
     println!("---");
-    println!("dia kiem tra: {checked} phep; vi pham: {violations}");
+    println!("disks checked: {checked}; violations: {violations}");
     if violations > 0 {
         std::process::exit(1);
     }

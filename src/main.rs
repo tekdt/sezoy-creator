@@ -26,44 +26,44 @@ use sezoy_creator::saas::{ClientConfig, CurlTransport, Secret, WriteError};
 use std::process::ExitCode;
 
 fn usage() {
-    eprintln!("sezoy-creator <lenh>");
+    eprintln!("sezoy-creator <command>");
     eprintln!();
-    eprintln!("  mok-gen --out-dir <dir>    sinh private.pem + mok.cer + mok.esl");
-    eprintln!("  mok-check <file.cer>       kiem `.cer` va in fingerprint");
+    eprintln!("  mok-gen --out-dir <dir>    generate private.pem + mok.cer + mok.esl");
+    eprintln!("  mok-check <file.cer>       check `.cer` and print fingerprint");
     eprintln!();
-    eprintln!("  auth-device --base-url <url> --label <ten> --out-dir <dir> \\");
+    eprintln!("  auth-device --base-url <url> --label <name> --out-dir <dir> \\");
     eprintln!("              --resource-id <id> [--mode iscsi|nbd]");
-    eprintln!("  auth-login  --base-url <url> --account <acc> --label <ten> \\");
+    eprintln!("  auth-login  --base-url <url> --account <acc> --label <name> \\");
     eprintln!("              --out-dir <dir> --resource-id <id> \\");
     eprintln!("              --password-file <path> | --password-stdin");
     eprintln!();
-    eprintln!("  serve       --base-url <url> --label <ten> --out-dir <dir> \\");
+    eprintln!("  serve       --base-url <url> --label <name> --out-dir <dir> \\");
     eprintln!("              --resource-id <id> [--bind 127.0.0.1:8765] \\");
     eprintln!("              [--devices-json <snapshots.json>] [--assets-dir <dir>]");
-    eprintln!("              (HTTP view noi bo, chi loopback, OD-014;");
-    eprintln!("               thiet bi: enumerator HDH that; --devices-json ghi de cho lab;");
-    eprintln!("               tu dong resume sezoy-client.json trong --out-dir;");
-    eprintln!("               --assets-dir mo /api/media/targets + /api/media/assets)");
+    eprintln!("              (local HTTP view, loopback only, OD-014;");
+    eprintln!("               devices: real OS enumerator; --devices-json overrides for lab;");
+    eprintln!("               auto-resume sezoy-client.json in --out-dir;");
+    eprintln!("               --assets-dir enables /api/media/targets + /api/media/assets)");
     eprintln!();
     eprintln!("  build-media --target <arch>-<bios|uefi[-sb|-nosb]> \\");
     eprintln!("              --assets-dir <dir> --iso <file.ipxe.iso> [--iso ...] \\");
     eprintln!("              --out-dir <dir> [--grub-modules <sub>=<dir>] \\");
     eprintln!("              [--image <file.img>] [--allow-unpinned] [--fetch]");
-    eprintln!("              [--auth-base-url <url>]  (base nhung vao iPXE phase-1;");
-    eprintln!("               mac dinh http://child.tekdt.org — MOI firmware xac thuc");
-    eprintln!("               child qua day, khong goi thang https://tekdt.org/auth/)");
+    eprintln!("              [--auth-base-url <url>]  (base embedded into iPXE phase-1;");
+    eprintln!("               default http://child.tekdt.org — EVERY firmware authenticates");
+    eprintln!("               child through it, never calls https://tekdt.org/auth/ directly)");
     eprintln!("              [--base-url <url> --client-config <sezoy-client.json>]");
-    eprintln!("              (noi dung phan vung boot; --image chi de kiem cheo/lab)");
-    eprintln!("              (--allow-unpinned: chap nhan GRUB2 shim/core chua ghim hash)");
-    eprintln!("              (--fetch: tu tai asset thieu tu nguon CHINH THUC truoc)");
+    eprintln!("              (boot partition contents; --image is for cross-check/lab only)");
+    eprintln!("              (--allow-unpinned: accept GRUB2 shim/core without pinned hash)");
+    eprintln!("              (--fetch: download missing assets from OFFICIAL sources first)");
     eprintln!();
     eprintln!("  fetch-assets --assets-dir <dir> [--target <arch>-<bios|uefi[-sb|-nosb]>] \\");
     eprintln!("              [--curl <path>]");
-    eprintln!("              (gom asset tu nguon CHINH THUC (OD-132) theo quy uoc");
-    eprintln!("               <assets-dir>/<ten-ghim>; khong --target => moi asset ghim)");
-    eprintln!("              (chi host trong allowlist, kiem sha256, khong tai khi da co)");
+    eprintln!("              (collect assets from OFFICIAL sources (OD-132) by convention");
+    eprintln!("               <assets-dir>/<pinned-name>; no --target => every pinned asset)");
+    eprintln!("              (allowlisted hosts only, sha256 checked, skips existing files)");
     eprintln!();
-    eprintln!("Dung xuyen suot du an cho ISO khong ho tro Secure Boot (OD-110).");
+    eprintln!("Project-wide for ISOs without Secure Boot support (OD-110).");
 }
 
 fn main() -> ExitCode {
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!("lenh la: {other}");
+            eprintln!("unknown command: {other}");
             usage();
             ExitCode::from(2)
         }
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
 /// vá blocklist (`OD-176`). Không ghi byte nào.
 fn cmd_probe_extent(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("dung: probe-extent <file-tuyet-doi>");
+        eprintln!("usage: probe-extent <absolute-file-path>");
         return ExitCode::from(2);
     };
     let p = std::path::Path::new(path);
@@ -108,11 +108,11 @@ fn cmd_probe_extent(args: &[String]) -> ExitCode {
         let drive: String = path.chars().take(3).collect();
         sezoy_creator::diskprobe::volume_location(&drive)
     }) else {
-        eprintln!("khong suy duoc vi tri volume cua {path}");
+        eprintln!("cannot determine volume location of {path}");
         return ExitCode::from(1);
     };
     let Some(clusters) = sezoy_creator::diskprobe::file_clusters(p) else {
-        eprintln!("khong suy duoc cluster cua {path}");
+        eprintln!("cannot determine clusters of {path}");
         return ExitCode::from(1);
     };
     let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -121,7 +121,7 @@ fn cmd_probe_extent(args: &[String]) -> ExitCode {
         "volume    disk={disk} offset={offset} (LBA {})",
         offset / 512
     );
-    println!("clusters  {} (byte offset trên đĩa)", clusters.len());
+    println!("clusters  {} (byte offset on disk)", clusters.len());
     let contiguous = clusters.windows(2).all(|w| clusters[0] == 0 || w[1] > w[0]);
     for (i, c) in clusters.iter().enumerate().take(8) {
         println!("  [{i}] {c}  LBA {}", c / 512);
@@ -133,14 +133,14 @@ fn cmd_probe_extent(args: &[String]) -> ExitCode {
     // bằng số byte mỗi cluster (đọc từ khoảng cách giữa hai cluster đầu).
     let ok = clusters.len() >= 2;
     println!(
-        "lien tuc  {}  (so sanh buoc cluster; {})",
+        "contiguous {} (comparing cluster steps; {})",
         if ok && contiguous {
-            "co the"
+            "likely"
         } else {
-            "KHONG chac"
+            "UNCERTAIN"
         },
         if clusters.len() < 2 {
-            "file < 2 cluster"
+            "file < 2 clusters"
         } else {
             ""
         }
@@ -168,25 +168,25 @@ fn cmd_mok_gen(args: &[String]) -> ExitCode {
                 i += 2;
             }
             other => {
-                eprintln!("tham so la: {other}");
+                eprintln!("unknown argument: {other}");
                 return ExitCode::from(2);
             }
         }
     }
     let Some(dir) = out_dir else {
-        eprintln!("thieu --out-dir");
+        eprintln!("missing --out-dir");
         return ExitCode::from(2);
     };
     let kp = match sezoy_creator::mok::MokKeypair::generate(&cn) {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("[mok-gen] that bai: {e}");
+            eprintln!("[mok-gen] failed: {e}");
             return ExitCode::from(1);
         }
     };
     // Tao thu muc neu chua co.
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("[mok-gen] khong tao duoc thu muc {dir}: {e}");
+        eprintln!("[mok-gen] cannot create directory {dir}: {e}");
         return ExitCode::from(1);
     }
     let p_priv = format!("{dir}/private_key.pem");
@@ -195,47 +195,49 @@ fn cmd_mok_gen(args: &[String]) -> ExitCode {
     // Ghi private key TRUOC, va neu that bai thi KHONG ghi cert (tranh trang thai
     // nua voi: co cert ma mat khoa).
     if let Err(e) = std::fs::write(&p_priv, kp.private_pem.as_bytes()) {
-        eprintln!("[mok-gen] khong ghi duoc private key: {e}");
+        eprintln!("[mok-gen] cannot write private key: {e}");
         return ExitCode::from(1);
     }
     if let Err(e) = std::fs::write(&p_cer, kp.cer_bytes()) {
-        eprintln!("[mok-gen] khong ghi duoc {p_cer}: {e}");
+        eprintln!("[mok-gen] cannot write {p_cer}: {e}");
         return ExitCode::from(1);
     }
     let esl = kp.esl();
     if let Err(e) = std::fs::write(&p_esl, &esl) {
-        eprintln!("[mok-gen] khong ghi duoc {p_esl}: {e}");
+        eprintln!("[mok-gen] cannot write {p_esl}: {e}");
         return ExitCode::from(1);
     }
     // Chi in TEN FILE + fingerprint. KHONG in private key, khong in PEM.
-    println!("da sinh:");
-    println!("  {p_priv}   <- KHOA RIENG: giu ky, KHONG commit, KHONG gui ai");
+    println!("generated:");
+    println!("  {p_priv}   <- PRIVATE KEY: keep safe, NEVER commit, never send to anyone");
     println!(
-        "  {p_cer}    {} byte  <- dua vao MokManager de enroll",
+        "  {p_cer}    {} byte  <- enroll via MokManager",
         kp.cer_bytes().len()
     );
     println!(
-        "  {p_esl}    {} byte  <- duong ghi bien UEFI MokList",
+        "  {p_esl}    {} byte  <- path that writes the UEFI MokList variable",
         esl.len()
     );
     println!();
     println!("CN = {cn}");
     println!("fingerprint (SHA-256 DER) = {}", kp.fingerprint);
     println!();
-    println!("=> Doi chieu fingerprint tren voi kenh chinh thuc cua owner TRUOC khi enroll.");
+    println!(
+        "=> Cross-check the fingerprint above over the official owner channel BEFORE enrolling."
+    );
     ExitCode::SUCCESS
 }
 
 /// `mok-check <file>` — doc `.cer` (DER tran hoac ESL) va in fingerprint.
 fn cmd_mok_check(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("thieu duong dan file");
+        eprintln!("missing file path");
         return ExitCode::from(2);
     };
     let raw = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("khong doc duoc {path}: {e}");
+            eprintln!("cannot read {path}: {e}");
             return ExitCode::from(2);
         }
     };
@@ -243,7 +245,7 @@ fn cmd_mok_check(args: &[String]) -> ExitCode {
     // neu khong duoc thi coi la DER tran.
     match sezoy_creator::mok::parse_efi_signature_list(&raw) {
         Ok(certs) => {
-            println!("dang: EFI_SIGNATURE_LIST, {} cert", certs.len());
+            println!("format: EFI_SIGNATURE_LIST, {} cert(s)", certs.len());
             for (n, c) in certs.iter().enumerate() {
                 println!(
                     "  [{n}] {} byte  sha256={}",
@@ -253,7 +255,7 @@ fn cmd_mok_check(args: &[String]) -> ExitCode {
             }
         }
         Err(_) => {
-            println!("dang: DER X.509 tran (khong phai ESL)");
+            println!("format: raw DER X.509 (not ESL)");
             println!(
                 "  {} byte  sha256={}",
                 raw.len(),
@@ -261,7 +263,7 @@ fn cmd_mok_check(args: &[String]) -> ExitCode {
             );
             println!();
             println!(
-                "=> Doi chieu fingerprint nay voi kenh chinh thuc cua owner TRUOC khi enroll."
+                "=> Cross-check this fingerprint over the official owner channel BEFORE enrolling."
             );
         }
     }
@@ -403,7 +405,7 @@ fn parse_auth_args(args: &[String]) -> Result<AuthArgs, String> {
                 spec.ready_dir = next_val(args, i, key)?.to_string();
                 i += 2;
             }
-            other => return Err(format!("tham so la: {other}")),
+            other => return Err(format!("unknown argument: {other}")),
         }
     }
     Ok(AuthArgs {
@@ -436,11 +438,11 @@ fn read_password(file: Option<&str>, stdin: bool) -> Result<String, String> {
                 .map_err(|e| format!("doc stdin loi: {e}"))?;
             s
         }
-        (None, false) => return Err("thieu --password-file hoac --password-stdin".to_string()),
+        (None, false) => return Err("missing --password-file or --password-stdin".to_string()),
     };
     let pw = raw.trim_end_matches(|c| c == '\r' || c == '\n').to_string();
     if pw.is_empty() {
-        return Err("mat khau rong".to_string());
+        return Err("empty password".to_string());
     }
     Ok(pw)
 }
@@ -460,11 +462,11 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
         AuthMode::Device => None,
         AuthMode::Password => match a.account.as_deref() {
             None => {
-                eprintln!("[auth-login] thieu --account");
+                eprintln!("[auth-login] missing --account");
                 return ExitCode::from(2);
             }
             Some(acc) if acc.trim().is_empty() => {
-                eprintln!("[auth-login] --account rong");
+                eprintln!("[auth-login] --account is empty");
                 return ExitCode::from(2);
             }
             Some(_) => match read_password(a.password_file.as_deref(), a.password_stdin) {
@@ -495,12 +497,12 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            println!("Mo trinh duyet: {}", auth.verification_uri);
-            println!("Nhap ma: {}", auth.user_code);
+            println!("Open in browser: {}", auth.verification_uri);
+            println!("Enter code: {}", auth.user_code);
             if !auth.verification_uri_complete.is_empty() {
-                println!("Hoac mo: {}", auth.verification_uri_complete);
+                println!("Or open: {}", auth.verification_uri_complete);
             }
-            println!("Dang cho duyet (toi da 900s)...");
+            println!("Waiting for approval (up to 900s)...");
             let wait = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
             if let Err(e) = eng.await_device_grant(900, wait) {
                 eprintln!("[auth-device] {e}");
@@ -519,13 +521,13 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
     }
 
     if let Err(e) = eng.exchange_child_token(&a.label) {
-        eprintln!("[auth] doi child_token that bai: {e}");
+        eprintln!("[auth] child_token exchange failed: {e}");
         return ExitCode::from(1);
     }
     // `OD-014`: CLI hiển thị cùng số liệu quota với view HTTP (SaaS quyết định,
     // creator chỉ hiển thị).
     if let Some(q) = eng.quota() {
-        println!("han muc: {}/{} (con {})", q.used, q.limit, q.remaining);
+        println!("quota: {}/{} (remaining {})", q.used, q.limit, q.remaining);
     }
     let cfg = match eng.client_config(&a.spec) {
         Ok(c) => c,
@@ -544,8 +546,8 @@ fn cmd_auth(args: &[String], mode: AuthMode) -> ExitCode {
     };
     let ready = sezoy_creator::saas::ready_marker_path(&path, &cfg.ready_dir);
     // KHONG in token; chi duong dan + noi connector se bao san sang.
-    println!("da ghi cau hinh: {}", path.display());
-    println!("connector se ghi bao san sang: {}", ready.display());
+    println!("config written: {}", path.display());
+    println!("connector will write readiness report: {}", ready.display());
     ExitCode::SUCCESS
 }
 
@@ -588,24 +590,24 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     Ok(raw) => {
                         let sec = Secret::new(raw);
                         if let Err(e) = eng.resume_parent_token(&sec) {
-                            eprintln!("[serve] phien luu: {e}");
+                            eprintln!("[serve] saved session: {e}");
                         } else {
                             session_save = true;
-                            println!("[serve] resume phien luu (con han, dung may)");
+                            println!("[serve] resuming saved session (still valid)");
                         }
                     }
                     Err(e) => {
-                        eprintln!("[serve] phien luu hong ({e}) -> xoa");
+                        eprintln!("[serve] saved session unreadable ({e}) -> discarding");
                         let _ = sezoy_creator::session::xoa();
                     }
                 }
             } else {
-                println!("[serve] phien luu het han -> xoa, buoc dang nhap lai");
+                println!("[serve] saved session expired -> discarding, sign in again");
                 let _ = sezoy_creator::session::xoa();
             }
         }
         Ok(None) => {}
-        Err(e) => eprintln!("[serve] doc phien luu: {e}"),
+        Err(e) => eprintln!("[serve] cannot read saved session: {e}"),
     }
     match sezoy_creator::saas::read_client_config(&out_dir) {
         Ok((path, cfg)) => {
@@ -631,7 +633,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         }));
     } else {
         // Mac dinh: enumerator HDH that (Windows IOCTL / Linux sysfs). `CH-1085`.
-        println!("[serve] thiet bi: enumerator HDH (Windows IOCTL / Linux sysfs)");
+        println!("[serve] devices: OS enumerator (Windows IOCTL / Linux sysfs)");
         view = view.with_device_source(Box::new(sezoy_creator::diskprobe::OsSource));
     }
     // `CH-1067`: route media chỉ đọc trạng thái asset; không có thư mục thì
@@ -654,15 +656,15 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     match bind.parse::<std::net::SocketAddr>() {
         Ok(addr) if addr.ip().is_loopback() => {}
         Ok(_) => {
-            eprintln!("[serve] chi bind 127.0.0.1");
+            eprintln!("[serve] bind must be 127.0.0.1 only");
             return ExitCode::from(1);
         }
         Err(_) => {
-            eprintln!("[serve] bind khong hop le: {bind}");
+            eprintln!("[serve] invalid bind: {bind}");
             return ExitCode::from(1);
         }
     }
-    println!("HTTP view: http://{bind}/  (chi loopback; Ctrl+C de dung)");
+    println!("HTTP view: http://{bind}/  (loopback only; Ctrl+C to stop)");
     match sezoy_creator::httpview::serve(&bind, &mut view) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -768,7 +770,7 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                 a.modules.push((sub.to_string(), dir.to_string()));
             }
             "--image" => a.image = Some(v(&mut i)?),
-            "--help" => return Err("dung: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <giay>] [--auth-base-url <url>]  (--disk tro dia HE THONG bi TU CHOI tru khi them --allow-system-disk-sidecar, chi dung trong may ao/lab — OD-172). --auth-base-url: base nhung vao iPXE phase-1 (mac dinh http://child.tekdt.org; http:// chi cho child.tekdt.org)".into()),
+            "--help" => return Err("usage: build-media --target <t> --assets-dir <d> --iso <i> --out-dir <d> [--disk <N|/dev/sdX> --table mbr|gpt --datafs <fs> --confirm] [--image <img>] [--allow-unpinned] [--fetch] [--boot-timeout <seconds>] [--auth-base-url <url>]  (--disk pointing at the SYSTEM disk is REFUSED unless --allow-system-disk-sidecar is added; VM/lab only — OD-172). --auth-base-url: base embedded into iPXE phase-1 (default http://child.tekdt.org; plain http:// only for child.tekdt.org)".into()),
             "--allow-unpinned" => a.allow_unpinned = true,
             // OD-172: CO NAY CHI DUNG TRONG MAY AO/LAB.
             "--allow-system-disk-sidecar" => a.allow_system_disk = true,
@@ -790,24 +792,24 @@ fn parse_media_args(args: &[String]) -> Result<MediaArgs, String> {
                         .map_err(|_| "--boot-timeout phai la so nguyen (giay)".to_string())?,
                 )
             }
-            other => return Err(format!("tham so la: {other}")),
+            other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
     }
     if a.target.is_empty() {
-        return Err("thieu --target".into());
+        return Err("missing --target".into());
     }
     if a.assets_dir.is_empty() {
-        return Err("thieu --assets-dir".into());
+        return Err("missing --assets-dir".into());
     }
     if a.isos.is_empty() {
-        return Err("thieu --iso (can it nhat mot .iso iPXE)".into());
+        return Err("missing --iso (at least one iPXE .iso required)".into());
     }
     if a.out_dir.is_empty() {
-        return Err("thieu --out-dir".into());
+        return Err("missing --out-dir".into());
     }
     if a.base_url.is_some() != a.client_config.is_some() {
-        return Err("--base-url va --client-config phai di CUNG NHAU".into());
+        return Err("--base-url and --client-config must be given TOGETHER".into());
     }
     // `OD-189`: nếu người dùng KHÔNG truyền `--client-config` nhưng `--out-dir`
     // đã có `sezoy-client.json` (do `auth-login`/`auth-device` ghi), TỰ dùng nó
@@ -918,7 +920,7 @@ fn cmd_fetch_assets(args: &[String]) -> ExitCode {
             "--assets-dir" => val(&mut i).map(|v| assets_dir = Some(v)),
             "--target" => val(&mut i).map(|v| target = Some(v)),
             "--curl" => val(&mut i).map(|v| curl = v),
-            other => Err(format!("tham so la: {other}")),
+            other => Err(format!("unknown argument: {other}")),
         };
         if let Err(e) = r {
             eprintln!("[fetch-assets] {e}");
@@ -927,7 +929,7 @@ fn cmd_fetch_assets(args: &[String]) -> ExitCode {
         i += 1;
     }
     let Some(dir) = assets_dir else {
-        eprintln!("[fetch-assets] thieu --assets-dir");
+        eprintln!("[fetch-assets] missing --assets-dir");
         return ExitCode::from(2);
     };
 
@@ -956,7 +958,7 @@ fn cmd_fetch_assets(args: &[String]) -> ExitCode {
     };
 
     println!(
-        "thu muc    {dir}\nso asset   {} (allowlist: {} host)",
+        "directory {dir}\nassets     {} (allowlist: {} host(s))",
         kinds.len(),
         fetch::OFFICIAL_HOSTS.len()
     );
@@ -968,25 +970,27 @@ fn cmd_fetch_assets(args: &[String]) -> ExitCode {
             .map(|p| p.file_name)
             .unwrap_or("");
         match res {
-            Ok(fetch::Outcome::AlreadyPresent) => println!("da co      {kind:?}  {file}"),
+            Ok(fetch::Outcome::AlreadyPresent) => println!("present    {kind:?}  {file}"),
             Ok(fetch::Outcome::Fetched { url, bytes }) => {
-                println!("tai OK     {kind:?}  {file}  {bytes} B  <- {url}")
+                println!("fetched OK {kind:?}  {file}  {bytes} B  <- {url}")
             }
             Ok(fetch::Outcome::MustBundle) => {
                 bundled += 1;
-                println!("dong goi   {kind:?}  {file}  (khong co nguon — phai co san trong goi)");
+                println!(
+                    "bundled    {kind:?}  {file}  (no source — must already be in the package)"
+                );
             }
             Err(e) => {
                 failed += 1;
-                eprintln!("[fetch-assets] THAT BAI {kind:?}: {e}");
+                eprintln!("[fetch-assets] FAILED {kind:?}: {e}");
             }
         }
     }
     if failed > 0 {
-        eprintln!("[fetch-assets] {failed} asset khong lay duoc — kiem mang/nguon");
+        eprintln!("[fetch-assets] {failed} asset(s) could not be fetched — check network/source");
         return ExitCode::from(1);
     }
-    println!("PASS fetch-assets ({bundled} asset phai dong goi san)");
+    println!("PASS fetch-assets ({bundled} asset(s) must be bundled)");
     ExitCode::SUCCESS
 }
 
@@ -1033,18 +1037,18 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     if a.fetch {
         let kinds = sezoy_creator::assets::required_for(&plan, target.arch);
         println!(
-            "fetch      tu nguon chinh thuc ({} host)",
+            "fetch      from official sources ({} host(s))",
             fetch::OFFICIAL_HOSTS.len()
         );
         let dl = curl_download(&a.curl);
         for (kind, res) in fetch::ensure_all(&kinds, std::path::Path::new(&a.assets_dir), &dl) {
             match res {
-                Ok(fetch::Outcome::AlreadyPresent) => println!("fetch OK   {kind:?}  da co"),
+                Ok(fetch::Outcome::AlreadyPresent) => println!("fetch OK   {kind:?}  present"),
                 Ok(fetch::Outcome::Fetched { url, bytes }) => {
                     println!("fetch OK   {kind:?}  {bytes} B  <- {url}")
                 }
                 Ok(fetch::Outcome::MustBundle) => eprintln!(
-                    "[build-media] CANH BAO {kind:?} — khong co nguon tai (phai co san trong --assets-dir)"
+                    "[build-media] WARNING {kind:?} — no download source (must already exist in --assets-dir)"
                 ),
                 Err(e) => eprintln!("[build-media] fetch {kind:?}: {e}"),
             }
@@ -1064,18 +1068,18 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             // `--allow-unpinned`: nguoi dung da noi ro; van in canh bao de khong
             // ai tuong file nay da duoc kiem hash.
             eprintln!(
-                "[build-media] CANH BAO {:?}  {} — CHUA GHIM HASH (da cho phep bang --allow-unpinned)",
+                "[build-media] WARNING {:?}  {} — HASH NOT PINNED (allowed via --allow-unpinned)",
                 s.kind, s.file_name
             );
         } else {
             bad += 1;
             let hint = if s.presence == sezoy_creator::assets::Presence::NotPinned {
-                " — them --allow-unpinned neu chap nhan file do distro ky"
+                " — add --allow-unpinned if you accept the distro-signed file"
             } else {
                 ""
             };
             eprintln!(
-                "[build-media] KHONG DUNG DUOC {:?} — can `{}` ({}){hint}",
+                "[build-media] UNUSABLE {:?} — need `{}` ({}){hint}",
                 s.kind,
                 adir.dir().join(s.file_name).display(),
                 presence_text(&s.presence)
@@ -1083,7 +1087,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         }
     }
     if bad > 0 {
-        eprintln!("[build-media] {bad} asset thieu/hong — sua truoc khi dung media");
+        eprintln!("[build-media] {bad} asset(s) missing/invalid — fix before building media");
         return ExitCode::from(1);
     }
 
@@ -1094,24 +1098,24 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         let name = match path.file_name().and_then(|n| n.to_str()) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => {
-                eprintln!("[build-media] --iso khong hop le: {p}");
+                eprintln!("[build-media] invalid --iso: {p}");
                 return ExitCode::from(2);
             }
         };
         let dest = format!("/{name}");
         if isos.iter().any(|(n, _)| n == &dest) {
-            eprintln!("[build-media] --iso trung ten tren media: {dest}");
+            eprintln!("[build-media] duplicate --iso name on media: {dest}");
             return ExitCode::from(2);
         }
         let data = match std::fs::read(path) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("[build-media] doc iso {}: {e}", path.display());
+                eprintln!("[build-media] cannot read iso {}: {e}", path.display());
                 return ExitCode::from(2);
             }
         };
         if data.is_empty() {
-            eprintln!("[build-media] iso rong: {}", path.display());
+            eprintln!("[build-media] empty iso: {}", path.display());
             return ExitCode::from(2);
         }
         println!("iso        {dest}  {} B", data.len());
@@ -1123,13 +1127,13 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     let mut seen: Vec<String> = Vec::new();
     for (sub, dir) in &a.modules {
         if seen.iter().any(|s| s == sub) {
-            eprintln!("[build-media] --grub-modules lap thu muc `{sub}`");
+            eprintln!("[build-media] duplicate --grub-modules directory `{sub}`");
             return ExitCode::from(2);
         }
         seen.push(sub.clone());
         match sezoy_creator::assetsdir::read_grub_modules(sub, std::path::Path::new(dir)) {
             Ok(files) => {
-                println!("modules    /boot/grub/{sub}/  {} file", files.len());
+                println!("modules    /boot/grub/{sub}/  {} file(s)", files.len());
                 extra.extend(files);
             }
             Err(e) => {
@@ -1146,7 +1150,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             let raw = match std::fs::read_to_string(cfg_path) {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("[build-media] doc {cfg_path}: {e}");
+                    eprintln!("[build-media] cannot read {cfg_path}: {e}");
                     return ExitCode::from(1);
                 }
             };
@@ -1171,11 +1175,13 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             }
             match eng.saas_auth() {
                 Some(s) => println!(
-                    "auth       phase-1 script, child_token_id={} (chi id cong khai)",
+                    "auth       phase-1 script, child_token_id={} (public id only)",
                     s.child_token_id
                 ),
                 None => {
-                    eprintln!("[build-media] cau hinh khong co child_token_id — khong dung media");
+                    eprintln!(
+                        "[build-media] config has no child_token_id — refusing to build media"
+                    );
                     return ExitCode::from(1);
                 }
             }
@@ -1213,8 +1219,8 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 eprintln!(
-                    "[build-media] thieu {} cho nhanh BIOS: {e}\n\
-                     [build-media] -> dat `ipxe.lkrn` vao --assets-dir (ban chinh thuc tu ipxe.org)",
+                    "[build-media] missing {} for the BIOS branch: {e}\n\
+                     [build-media] -> put `ipxe.lkrn` into --assets-dir (official build from ipxe.org)",
                     lkrn_src.display()
                 );
                 return ExitCode::from(1);
@@ -1240,11 +1246,11 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     let mut spec = MediaSpec::new(target, Vec::new());
     spec.extra = Vec::new();
     for w in media::sanity_check(&layout.plan, &layout.names()) {
-        eprintln!("[build-media] CANH BAO: {w}");
+        eprintln!("[build-media] WARNING: {w}");
     }
     let total = sezoy_creator::assetsdir::total_bytes(&layout.files);
     println!(
-        "noi dung   {} file, {} B / {} B (ESP)",
+        "contents   {} file(s), {} B / {} B (ESP)",
         layout.files.len(),
         total,
         spec.fat_bytes
@@ -1253,7 +1259,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     const FAT_META_MARGIN: u64 = 1024 * 1024;
     if total + FAT_META_MARGIN > spec.fat_bytes {
         eprintln!(
-            "[build-media] noi dung {total} B vuot phan vung boot {} B (tru {FAT_META_MARGIN} B metadata)",
+            "[build-media] contents {total} B exceed boot partition {} B (minus {FAT_META_MARGIN} B metadata)",
             spec.fat_bytes
         );
         return ExitCode::from(1);
@@ -1262,7 +1268,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
     // 6. Ghi cay file (mac dinh) — duong `OD-133`, khong ghi anh toan dia.
     let out = std::path::Path::new(&a.out_dir);
     match sezoy_creator::assetsdir::write_tree(&layout.files, out) {
-        Ok(n) => println!("da ghi     {n} file -> {}", out.display()),
+        Ok(n) => println!("written    {n} file(s) -> {}", out.display()),
         Err(e) => {
             eprintln!("[build-media] {e}");
             return ExitCode::from(1);
@@ -1282,7 +1288,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             "gpt" => sezoy_creator::table::TableKind::Gpt,
             "mbr" => sezoy_creator::table::TableKind::Mbr,
             o => {
-                eprintln!("[build-media] --table la: {o}");
+                eprintln!("[build-media] invalid --table: {o}");
                 return ExitCode::from(2);
             }
         };
@@ -1319,8 +1325,8 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
                 }
                 None => {
                     eprintln!(
-                        "[build-media] CANH BAO: thieu --grub-toolkit de sinh boot code Legacy \
-                         cho --image (firmware BIOS se bao 'Operating System not found')"
+                        "[build-media] WARNING: missing --grub-toolkit to generate Legacy boot code \
+                         for --image (BIOS firmware will report 'Operating System not found')"
                     );
                 }
             }
@@ -1340,7 +1346,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         };
         let dst = std::path::Path::new(img);
         if let Err(e) = sezoy_creator::fetch::write_atomic(dst, &built.image) {
-            eprintln!("[build-media] ghi {}: {e}", dst.display());
+            eprintln!("[build-media] cannot write {}: {e}", dst.display());
             return ExitCode::from(1);
         }
         println!(
@@ -1372,7 +1378,7 @@ fn legacy_boot_code(a: &MediaArgs) -> Result<Vec<u8>, String> {
         .boot_img_440()
         .map_err(|e| e.to_string())?;
     if boot.len() < 440 {
-        return Err(format!("boot.img chi {} byte", boot.len()));
+        return Err(format!("boot.img is only {} bytes", boot.len()));
     }
     Ok(boot[..440].to_vec())
 }
@@ -1389,14 +1395,14 @@ fn cmd_ghi_dia(
     layout: &mut media::MediaLayout,
 ) -> ExitCode {
     if !a.confirm {
-        eprintln!("[build-media] --disk can --confirm (ghi dia XOA du lieu)");
+        eprintln!("[build-media] --disk requires --confirm (writing DISK ERASES data)");
         return ExitCode::from(2);
     }
     // Thiết bị: chấp nhận số (`1` => PhysicalDrive1 / sdX theo OS) hoặc đường dẫn.
     let snaps = match sezoy_creator::diskprobe::list_snapshots() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[build-media] liet ke dia: {e}");
+            eprintln!("[build-media] cannot enumerate disks: {e}");
             return ExitCode::from(1);
         }
     };
@@ -1417,7 +1423,7 @@ fn cmd_ghi_dia(
         }
     }
     let Some(dev) = chon else {
-        eprintln!("[build-media] khong tim thay dia `{disk}`");
+        eprintln!("[build-media] disk `{disk}` not found");
         return ExitCode::from(2);
     };
     // `OD-171`: dia he thong di duong `Sidecar` (chep vao volume da gan) —
@@ -1429,7 +1435,7 @@ fn cmd_ghi_dia(
         // `OD-172`: CHOT CUNG. Mac dinh KHONG ghi ke len dia he thong dang
         // chay. Nguoi van hanh phai bat --allow-system-disk-sidecar tuong minh.
         eprintln!(
-            "[build-media] TU CHOI `{}`: day la DIA HE THONG dang chay. Ghi ke chi              dung duoc khi them --allow-system-disk-sidecar (chi trong may ao/lab).",
+            "[build-media] REFUSED `{}`: this is the RUNNING SYSTEM DISK. Sidecar writing is              allowed only with --allow-system-disk-sidecar (VM/lab only).",
             dev.path
         );
         return ExitCode::from(2);
@@ -1441,14 +1447,14 @@ fn cmd_ghi_dia(
         )
     {
         eprintln!(
-            "[build-media] tu choi `{}`: {}",
+            "[build-media] refused `{}`: {}",
             dev.path, assessment.headline
         );
         return ExitCode::from(2);
     }
     if !sidecar && !dev.removable {
         eprintln!(
-            "[build-media] tu choi `{}` (system={} removable={})",
+            "[build-media] refused `{}` (system={} removable={})",
             dev.path, dev.system_disk, dev.removable
         );
         return ExitCode::from(2);
@@ -1463,7 +1469,7 @@ fn cmd_ghi_dia(
         "gpt" => sezoy_creator::table::TableKind::Gpt,
         "mbr" => sezoy_creator::table::TableKind::Mbr,
         o => {
-            eprintln!("[build-media] --table la: {o}");
+            eprintln!("[build-media] invalid --table: {o}");
             return ExitCode::from(2);
         }
     };
@@ -1489,11 +1495,11 @@ fn cmd_ghi_dia(
         (sezoy_creator::table::TableKind::Mbr, Some(dir)) if sidecar => {
             match sezoy_creator::mediabuild::sinh_legacy_sidecar(std::path::Path::new(dir)) {
                 Some((c, b)) => {
-                    println!("legacy     core.img {} B + boot.img 440 B (sidecar, tu do phan vung) tu {dir}", c.len());
+                    println!("legacy     core.img {} B + boot.img 440 B (sidecar, free-form partition) from {dir}", c.len());
                     (Some(c), Some(b))
                 }
                 None => {
-                    eprintln!("[build-media] CANH BAO: khong sinh duoc core.img (thieu grub-mkimage/module) — bo nhanh Legacy");
+                    eprintln!("[build-media] WARNING: cannot generate core.img (grub-mkimage/modules missing) — skipping Legacy branch");
                     (None, None)
                 }
             }
@@ -1502,13 +1508,13 @@ fn cmd_ghi_dia(
             match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
                 Some((c, b)) => {
                     println!(
-                        "legacy     core.img {} B + boot.img 440 B tu {dir}",
+                        "legacy     core.img {} B + boot.img 440 B from {dir}",
                         c.len()
                     );
                     (Some(c), Some(b))
                 }
                 None => {
-                    eprintln!("[build-media] CANH BAO: khong sinh duoc core.img (thieu grub-mkimage/module) — bo nhanh Legacy");
+                    eprintln!("[build-media] WARNING: cannot generate core.img (grub-mkimage/modules missing) — skipping Legacy branch");
                     (None, None)
                 }
             }
@@ -1521,13 +1527,13 @@ fn cmd_ghi_dia(
             match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
                 Some((c, b)) => {
                     println!(
-                        "legacy     core.img {} B + boot.img 440 B tu {dir} (GPT)",
+                        "legacy     core.img {} B + boot.img 440 B from {dir} (GPT)",
                         c.len()
                     );
                     (Some(c), Some(b))
                 }
                 None => {
-                    eprintln!("[build-media] CANH BAO: khong sinh duoc core.img cho GPT (thieu grub-mkimage/module) — bo nhanh Legacy");
+                    eprintln!("[build-media] WARNING: cannot generate core.img for GPT (grub-mkimage/modules missing) — skipping Legacy branch");
                     (None, None)
                 }
             }
@@ -1548,7 +1554,7 @@ fn cmd_ghi_dia(
                 ));
             }
             None => {
-                eprintln!("[build-media] CANH BAO: Legacy sidecar khong co core.img (thieu --grub-toolkit) — entry se bi tu choi");
+                eprintln!("[build-media] WARNING: Legacy sidecar has no core.img (missing --grub-toolkit) — entry will be rejected");
             }
         }
     }
@@ -1569,14 +1575,14 @@ fn cmd_ghi_dia(
                 let m = v.trim().trim_end_matches(['\\', '/']);
                 let b = m.as_bytes();
                 if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-                    eprintln!("[build-media] --vol phai la ky tu o (vd C:), nhan `{v}`");
+                    eprintln!("[build-media] --vol must be a drive letter (e.g. C:), got `{v}`");
                     return ExitCode::from(2);
                 }
                 format!("{m}\\")
             }
             None => {
                 let Some(vol) = sezoy_creator::assess::best_sidecar_volume(&dev) else {
-                    eprintln!("[build-media] dia he thong khong co volume du cho de ghi ke (co the dung --vol <X:> trong lab)");
+                    eprintln!("[build-media] system disk has no volume with enough free space for sidecar writing (use --vol <X:> in lab)");
                     return ExitCode::from(2);
                 };
                 vol.mount.clone()
@@ -1586,24 +1592,24 @@ fn cmd_ghi_dia(
         for (path, data) in &file_boot {
             let rel = path.trim_start_matches('/');
             if rel.is_empty() || rel.split('/').any(|c| c == ".." || c == ".") {
-                eprintln!("[build-media] duong dan khong hop le: {path}");
+                eprintln!("[build-media] invalid path: {path}");
                 return ExitCode::from(1);
             }
             let dst =
                 std::path::Path::new(&mount).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             if let Some(dir) = dst.parent() {
                 if let Err(e) = std::fs::create_dir_all(dir) {
-                    eprintln!("[build-media] tao {}: {e}", dir.display());
+                    eprintln!("[build-media] cannot create {}: {e}", dir.display());
                     return ExitCode::from(1);
                 }
             }
             if let Err(e) = std::fs::write(&dst, data) {
-                eprintln!("[build-media] ghi {}: {e}", dst.display());
+                eprintln!("[build-media] cannot write {}: {e}", dst.display());
                 return ExitCode::from(1);
             }
             n += 1;
         }
-        println!("PASS ghi-ke   {mount}  ({n} file, khong format, khong dung phan vung)");
+        println!("PASS sidecar-write {mount}  ({n} file(s), no format, partition untouched)");
         // `OD-174`: cung duong voi GUI — them MOT entry tro volume da chep,
         // Windows van mac dinh, menu N giay (mac dinh 3).
         let timeout = a.boot_timeout.unwrap_or(3).clamp(1, 300);
@@ -1616,7 +1622,7 @@ fn cmd_ghi_dia(
                 &boot_code,
                 &sezoy_creator::executor::LEGACY_BOOTSECTOR_PATH,
             ) {
-                Ok(()) => println!("PASS legacy-bs {mount}  (512 B, Windows khong bi dong)"),
+                Ok(()) => println!("PASS legacy-bs {mount}  (512 B, Windows untouched)"),
                 Err(e) => {
                     eprintln!("[build-media] legacy bootsector: {e}");
                     return ExitCode::from(1);
@@ -1630,7 +1636,7 @@ fn cmd_ghi_dia(
             Some(target.firmware),
         ) {
             Ok(()) => {
-                println!("PASS boot-entry  {mount}  timeout={timeout}s (Windows van mac dinh)")
+                println!("PASS boot-entry  {mount}  timeout={timeout}s (Windows stays default)")
             }
             Err(e) => {
                 eprintln!("[build-media] boot entry: {e}");
@@ -1658,10 +1664,10 @@ fn cmd_ghi_dia(
                     for v in &vols {
                         match sezoy_creator::volumelock::lock_and_dismount(v) {
                             Ok(h) => {
-                                println!("khoa+dismount {v}");
+                                println!("lock+dismount {v}");
                                 giu.push(h);
                             }
-                            Err(e) => eprintln!("[build-media] khoa {v}: {e:?}"),
+                            Err(e) => eprintln!("[build-media] lock {v}: {e:?}"),
                         }
                     }
                     // Cho Windows nha volume truoc khi mo handle tho.
@@ -1669,7 +1675,7 @@ fn cmd_ghi_dia(
                     std::mem::forget(giu);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[build-media] liet ke volume: {e:?}"),
+                Err(e) => eprintln!("[build-media] cannot enumerate volumes: {e:?}"),
             }
         }
     }
@@ -1680,7 +1686,10 @@ fn cmd_ghi_dia(
     {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("[build-media] mo {} (can Admin/root): {e}", dev.path);
+            eprintln!(
+                "[build-media] cannot open {} (needs Admin/root): {e}",
+                dev.path
+            );
             return ExitCode::from(1);
         }
     };
@@ -1702,7 +1711,7 @@ fn cmd_ghi_dia(
         boot_img_440: boot_img_440.as_deref(),
     };
     println!(
-        "ghi dia    {} ({} B) table={:?} datafs={:?}",
+        "writing disk {} ({} B) table={:?} datafs={:?}",
         dev.path, dev.size, table, datafs
     );
     match sezoy_creator::mediapipe::create_media(
@@ -1716,7 +1725,7 @@ fn cmd_ghi_dia(
             let f = d.into_inside();
             let _ = f.sync_all();
             println!(
-                "PASS ghi-dia  ESP@{} ({} B)  DATA@{} ({} B)",
+                "PASS write-disk  ESP@{} ({} B)  DATA@{} ({} B)",
                 kq.esp_offset, kq.esp_bytes, kq.data_offset, kq.data_bytes
             );
             ExitCode::SUCCESS

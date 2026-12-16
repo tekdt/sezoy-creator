@@ -34,7 +34,7 @@ const PAYLOAD_NAME: &str = "marker.txt";
 const PAYLOAD_BODY: &str = "SEZOY writetest: phan vung nay do creator tao\n";
 
 fn die(msg: &str) -> ! {
-    eprintln!("DUNG: {msg}");
+    eprintln!("STOP: {msg}");
     std::process::exit(2);
 }
 
@@ -162,9 +162,9 @@ fn main() {
     }
 
     let before = disks();
-    println!("# OD-130 — CHAY THAT TANG THUC THI TREN VHD AO");
+    println!("# OD-130 — REAL RUN OF THE EXECUTION LAYER ON A VIRTUAL VHD");
     println!();
-    println!("## Dia CO SAN before khi create VHD (not duoc build toi)");
+    println!("## Disks present BEFORE creating the VHD (baseline snapshot)");
     for d in &before {
         println!(
             "* disk {} `{}` {} B system={} boot={} letters={:?}",
@@ -199,7 +199,7 @@ fn main() {
         .filter(|d| !before.iter().any(|b| b.number == d.number))
         .collect();
     println!();
-    println!("## Dia MOI xuat hien sau khi attach");
+    println!("## NEW disk appeared after attach");
     for d in &new {
         println!("* disk {} `{}` {} B", d.number, d.bus, d.size);
     }
@@ -213,7 +213,7 @@ fn main() {
 
     // ---- 3. BON CHOT AN TOAN CUNG ----------------------------------------
     if target.is_system || target.is_boot {
-        die("dia dich la dia HE THONG — dung");
+        die("target disk is the SYSTEM disk — stop");
     }
     if !target.bus.contains("Virtual") && !target.bus.contains("File") {
         die(&format!(
@@ -222,7 +222,7 @@ fn main() {
         ));
     }
     if target.size > VHD_MB as u64 * 1024 * 1024 * 2 {
-        die("dia dich lon hon VHD dang le phai co — dung");
+        die("target disk larger than the expected VHD — stop");
     }
     println!();
     println!(
@@ -321,7 +321,7 @@ fn main() {
     // TRUOC HET: dry run de chung minh mac dinh khong ghi gi.
     let dry = executor::execute(&script, &probe, &run, &write, true).expect("dry run phai xong");
     println!();
-    println!("## DRY RUN (khong ghi gi)");
+    println!("## DRY RUN (writes nothing)");
     for s in &dry.steps {
         println!("* {s}");
     }
@@ -332,7 +332,7 @@ fn main() {
     let rep: Report = match executor::execute(&script, &probe, &run, &write, false) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("  loi: {e}");
+            eprintln!("  error: {e}");
             // Don dep roi thoat.
             cleanup();
             std::process::exit(1);
@@ -356,23 +356,23 @@ fn main() {
                     Ok(body) => {
                         println!("* doc lai `{p}`: {:?}", body.trim());
                         if body == PAYLOAD_BODY {
-                            println!("PASS  phan vung duoc tao, dinh dang, VA chep dung noi dung");
+                            println!("PASS  partition created, formatted, AND exact contents copied");
                         } else {
-                            println!("FAIL  noi dung khac");
+                            println!("FAIL  contents differ");
                         }
                     }
-                    Err(e) => println!("FAIL  khong doc duoc {p}: {e}"),
+                    Err(e) => println!("FAIL  cannot read {p}: {e}"),
                 }
             } else {
-                println!("FAIL  khong co chu cai nao duoc gan");
+                println!("FAIL  no drive letter was assigned");
             }
         }
-        None => println!("FAIL  khong tim thay dia {tnum} sau khi ghi"),
+        None => println!("FAIL  disk {tnum} not found after writing"),
     }
 
     cleanup();
     println!();
-    println!("XONG. VHD da duoc detach + xoa.");
+    println!("DONE. VHD detached + deleted.");
 }
 
 /// Detach + xoa VHD. Luon chay, ke ca khi loi.

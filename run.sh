@@ -4,8 +4,8 @@
 # Muc dich: bat loi TRUOC khi chay build.bat/build.sh (build 9 san pham mat
 # vai phut va can toolchain cross). Script nay chi can `cargo`.
 #
-#   bash run.sh                 -> chay `sezoy-creator` (in usage)
-#   bash run.sh help            -> nhu tren
+#   bash run.sh                 -> mo GUI (serve) o http://127.0.0.1:8765
+#   bash run.sh help            -> chay `sezoy-creator help`
 #   bash run.sh <lenh> [...]    -> cargo run --release -- <lenh> [...]
 #   bash run.sh gui             -> mo GUI (serve) o http://127.0.0.1:8765
 #   bash run.sh test            -> cargo test (toan bo, bat hoi quy)
@@ -19,26 +19,26 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$REPO" || { echo "[run:loi] khong vao duoc $REPO" >&2; exit 1; }
+cd "$REPO" || { echo "[run:error] cannot enter $REPO" >&2; exit 1; }
 
 log() { printf '\033[1;36m[run]\033[0m %s\n' "$*"; }
-err() { printf '\033[1;31m[run:loi]\033[0m %s\n' "$*" >&2; }
+err() { printf '\033[1;31m[run:error]\033[0m %s\n' "$*" >&2; }
 
 # --- Toolchain: nap ~/.cargo/env neu co, roi kiem `cargo` ---
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 if ! command -v cargo >/dev/null 2>&1; then
-  err "khong thay cargo. Cai rustup: https://rustup.rs (hoac apt install cargo)."
+  err "cargo not found. Install rustup: https://rustup.rs (or apt install cargo)."
   exit 1
 fi
 log "cargo $(cargo --version | awk '{print $2}')"
 
 PROFILE="--release"
-CMD="${1:-help}"; shift || true
+CMD="${1:-gui}"; shift || true
 
 case "$CMD" in
   --debug)
     PROFILE=""
-    CMD="${1:-help}"; shift || true
+    CMD="${1:-gui}"; shift || true
     ;;
 esac
 
@@ -59,7 +59,7 @@ case "$CMD" in
     mkdir -p "$OUT" "$ASSETS"
     # `OD-190`: `serve` tu tai asset iPXE (ghim sha256) khi thieu — nguoi dung
     # khong phai chuan bi gi. `.iso` iPXE khong con bat buoc.
-    log "GUI: http://$BIND  (Ctrl+C de dung)"
+    log "GUI: http://$BIND  (Ctrl+C to stop)"
     log "  base=$BASE label=$LABEL out=$OUT res=$RES"
     log "  assets=$ASSETS"
     exec cargo run $PROFILE -- serve --base-url "$BASE" --label "$LABEL" \
@@ -71,25 +71,25 @@ case "$CMD" in
     ;;
   check)
     log "1/3 cargo fmt --check"
-    cargo fmt --check || { err "fmt: can chay 'cargo fmt'"; exit 1; }
+    cargo fmt --check || { err "fmt: run 'cargo fmt'"; exit 1; }
     log "2/3 cargo clippy -D warnings"
-    cargo clippy --all-targets -- -D warnings || { err "clippy co canh bao"; exit 1; }
+    cargo clippy --all-targets -- -D warnings || { err "clippy reported warnings"; exit 1; }
     log "3/3 cargo test"
     exec cargo test
     ;;
   examples)
-    log "cac example:"
+    log "examples:"
     ls examples/*.rs 2>/dev/null | sed 's#examples/##; s#\.rs$##' | sed 's/^/  /'
     exit 0
     ;;
   ex|example)
     NAME="${1:-}"; shift || true
-    [ -n "$NAME" ] || { err "thieu ten example. Xem: bash run.sh examples"; exit 2; }
+    [ -n "$NAME" ] || { err "missing example name. See: bash run.sh examples"; exit 2; }
     log "cargo run $PROFILE --example $NAME -- $*"
     exec cargo run $PROFILE --example "$NAME" -- "$@"
     ;;
   help|"")
-    log "sezoy-creator tu ma nguon ($PROFILE)"
+    log "sezoy-creator from source ($PROFILE)"
     exec cargo run $PROFILE -- help
     ;;
   *)

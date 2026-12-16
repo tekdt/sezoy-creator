@@ -8,9 +8,8 @@ publish = false
 
 [dependencies]
 # Sinh khoa + X.509. Dung `rcgen` cho cert self-signed (CSPRNG that, khong
-# deterministic — xem OD-110 muc 5). `rsa`/`sha2` de ki + fingerprint.
+# deterministic — xem OD-110 muc 5). `sha2` de fingerprint.
 rcgen = "0.13"
-rsa = { version = "0.9", features = ["sha2"] }
 sha2 = "0.10"
 base64 = "0.22"
 # Verify envelope ký của SaaS (`OD-008`): RSA-2048 PKCS#1 v1.5 + SHA-256.

@@ -21,7 +21,7 @@ fn num(s: &str) -> u64 {
 }
 
 fn main() {
-    println!("# OD-133 — DANH GIA KHONG PHA HUY TREN THIET BI THAT (chi doc)");
+    println!("# OD-133 — NON-DESTRUCTIVE ASSESSMENT ON REAL DEVICES (read-only)");
     println!();
 
     let disks = ps("Get-Disk | ForEach-Object { $_.Number } | ConvertTo-Json -Compress")
@@ -144,7 +144,7 @@ fn main() {
             println!("* {d}");
         }
         println!();
-        println!("Phương án: {:?}", a.options);
+        println!("Options: {:?}", a.options);
         println!();
     }
 }

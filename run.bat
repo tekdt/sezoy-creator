@@ -5,7 +5,8 @@ REM
 REM  Muc dich: bat loi TRUOC khi chay build.bat (build 9 san pham mat vai phut
 REM  va can toolchain cross). Script nay chi can `cargo`.
 REM
-REM    run.bat                    -> chay `sezoy-creator help`
+REM    run.bat                    -> mo GUI (serve) o http://127.0.0.1:8765
+REM    run.bat help               -> chay `sezoy-creator help`
 REM    run.bat <lenh> [...]       -> cargo run --release -- <lenh> [...]
 REM    run.bat gui                -> mo GUI (serve) o http://127.0.0.1:8765
 REM    run.bat test               -> cargo test (toan bo)
@@ -17,20 +18,20 @@ REM ===========================================================================
 setlocal EnableExtensions EnableDelayedExpansion
 set "REPO=%~dp0"
 if "%REPO:~-1%"=="\" set "REPO=%REPO:~0,-1%"
-pushd "%REPO%" || ( echo [run:loi] khong vao duoc "%REPO%" & exit /b 1 )
+pushd "%REPO%" || ( echo [run:error] cannot enter "%REPO%" & exit /b 1 )
 
 where cargo >nul 2>&1
 if errorlevel 1 (
-  echo [run:loi] khong thay cargo. Cai rustup: https://rustup.rs
+  echo [run:error] cargo not found. Install rustup: https://rustup.rs
   popd & exit /b 1
 )
 for /f "tokens=2" %%v in ('cargo --version') do echo [run] cargo %%v
 
 set "PROFILE=--release"
 set "CMD=%~1"
-if "%CMD%"=="" set "CMD=help"
+if "%CMD%"=="" set "CMD=gui"
 REM tach --debug
-if /I "%CMD%"=="--debug" ( set "PROFILE=" & shift & set "CMD=%~1" & if "%CMD%"=="" set "CMD=help" ) else ( shift )
+if /I "%CMD%"=="--debug" ( set "PROFILE=" & shift & set "CMD=%~1" & if "%CMD%"=="" set "CMD=gui" ) else ( shift )
 
 REM --- GUI: dung goto (khong block ngoac) vi gia tri mac dinh chua ':' va '(' ---
 if /I "%CMD%"=="gui" goto do_gui
@@ -42,16 +43,16 @@ if /I "%CMD%"=="test" (
 )
 if /I "%CMD%"=="check" (
   echo [run] 1/3 cargo fmt --check
-  cargo fmt --check || ( echo [run:loi] fmt & popd & exit /b 1 )
+  cargo fmt --check || ( echo [run:error] fmt failed & popd & exit /b 1 )
   echo [run] 2/3 cargo clippy -D warnings
-  cargo clippy --all-targets -- -D warnings || ( echo [run:loi] clippy & popd & exit /b 1 )
+  cargo clippy --all-targets -- -D warnings || ( echo [run:error] clippy failed & popd & exit /b 1 )
   echo [run] 3/3 cargo test
   cargo test
   set "RC=%ERRORLEVEL%"
   popd & exit /b %RC%
 )
 if /I "%CMD%"=="examples" (
-  echo [run] cac example:
+  echo [run] examples:
   for %%f in (examples\*.rs) do echo   %%~nf
   popd & exit /b 0
 )
@@ -65,7 +66,7 @@ popd & exit /b %RC%
 
 :run_example
 set "NAME=%~1"
-if "%NAME%"=="" ( echo [run:loi] thieu ten example. Xem: run.bat examples & popd & exit /b 2 )
+if "%NAME%"=="" ( echo [run:error] missing example name. See: run.bat examples & popd & exit /b 2 )
 shift
 echo [run] cargo run %PROFILE% --example %NAME% -- %*
 cargo run %PROFILE% --example %NAME% -- %*
@@ -81,11 +82,11 @@ REM assets mac dinh <repo>\assets: thieu thi buoc 2 cua wizard khong bao gio rea
 if "%SEZOY_ASSETS%"=="" set "SEZOY_ASSETS=%REPO%\assets"
 if not exist "%SEZOY_OUT%" mkdir "%SEZOY_OUT%"
 if not exist "%SEZOY_ASSETS%" mkdir "%SEZOY_ASSETS%"
-echo [run] GUI: http://%SEZOY_BIND%  - Ctrl+C de dung
+echo [run] GUI: http://%SEZOY_BIND%  - Ctrl+C to stop
 echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZOY_RES%
 echo [run]   assets=%SEZOY_ASSETS%
 dir /b "%SEZOY_ASSETS%" >nul 2>&1
-if errorlevel 1 echo [run]   CANH BAO: %SEZOY_ASSETS% rong - buoc 2 se bao thieu asset.
+if errorlevel 1 echo [run]   WARNING: %SEZOY_ASSETS% is empty - wizard step 2 will report missing assets.
 set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%"
 cargo run %PROFILE% -- %A%
 set "RC=%ERRORLEVEL%"

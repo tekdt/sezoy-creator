@@ -628,7 +628,7 @@ mod tests {
     fn dual_config_passes_grub_script_check() {
         let checker = r"D:\sezoy-lab\grubwin\grub-2.16-for-windows\grub-script-check.exe";
         if !std::path::Path::new(checker).exists() {
-            eprintln!("CANH BAO: khong co {checker} — bo qua");
+            eprintln!("WARNING: {checker} not found — skipping");
             return;
         }
         for sb in [SecureBoot::On, SecureBoot::Off] {
@@ -747,7 +747,7 @@ mod tests {
     fn output_passes_real_grub_script_check() {
         let checker = r"D:\sezoy-lab\grubwin\grub-2.16-for-windows\grub-script-check.exe";
         if !std::path::Path::new(checker).exists() {
-            eprintln!("CANH BAO: khong co {checker} — bo qua kiem cu phap that");
+            eprintln!("WARNING: {checker} not found — skipping real syntax check");
             return;
         }
         let outs = [

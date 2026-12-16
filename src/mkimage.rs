@@ -402,12 +402,12 @@ mod tests {
     #[test]
     fn generates_real_artifacts_when_toolkit_present() {
         let Ok(dir) = std::env::var("SEZOY_GRUB_TOOLKIT") else {
-            eprintln!("BO QUA: chua dat SEZOY_GRUB_TOOLKIT");
+            eprintln!("SKIP: SEZOY_GRUB_TOOLKIT not set");
             return;
         };
         let t = Toolkit::new(&dir);
         if t.ready_for(GrubFlavor::I386Pc).is_err() {
-            eprintln!("BO QUA: bo cong cu khong san sang tai {dir}");
+            eprintln!("SKIP: toolkit not ready at {dir}");
             return;
         }
 

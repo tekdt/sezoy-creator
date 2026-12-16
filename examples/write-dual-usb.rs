@@ -20,13 +20,13 @@
 use std::io::{Seek, SeekFrom, Write};
 
 fn die(m: &str) -> ! {
-    eprintln!("DUNG: {m}");
+    eprintln!("STOP: {m}");
     std::process::exit(2);
 }
 
 fn main() {
     let img_path = std::env::var("SEZOY_WRITE_IMG").unwrap_or_else(|_| {
-        die("thieu SEZOY_WRITE_IMG — dat duong dan anh can ghi")
+        die("missing SEZOY_WRITE_IMG — set the image path to write")
     });
     let img = std::fs::read(&img_path).unwrap_or_else(|e| die(&format!("doc {img_path}: {e}")));
     println!("anh: {img_path} ({} B)", img.len());
@@ -35,8 +35,8 @@ fn main() {
 
     // --- Liệt kê đĩa qua tầng trừu tượng (cả hai nền) ---
     let raw = sezoy_creator::diskprobe::list_snapshots()
-        .unwrap_or_else(|e| die(&format!("liet ke dia: {e}")));
-    println!("## Dia:");
+        .unwrap_or_else(|e| die(&format!("cannot enumerate disks: {e}")));
+    println!("## Disks:");
     for d in &raw {
         println!(
             "   {} | {} | {} B | removable={} system={}",
@@ -59,7 +59,7 @@ fn main() {
         .collect();
 
     if ung_vien.is_empty() {
-        die("khong co USB nao thoa (removable, khong phai dia he thong, du cho, dung serial neu dat)");
+        die("no USB satisfies (removable, not a system disk, enough space, matching serial if given)");
     }
     if ung_vien.len() > 1 {
         let names: Vec<&str> = ung_vien.iter().map(|d| d.path.as_str()).collect();
@@ -68,7 +68,7 @@ fn main() {
         ));
     }
     let disk = ung_vien.remove(0).clone();
-    println!("\n## Cổng an toàn: QUA — ghi vào {}", disk.path);
+    println!("\n## Safety gate: PASSED — writing to {}", disk.path);
 
     // --- Windows: khoá + dismount volume TRƯỚC khi mở handle (OD-151) ---
     // Windows giữ volume của đĩa vừa plug => ghi thẳng bị `Access is denied
@@ -82,7 +82,7 @@ fn main() {
                 let mut giu = Vec::new();
                 for v in &vols {
                     if let Ok(h) = sezoy_creator::volumelock::lock_and_dismount(v) {
-                        println!("   khoá+dismount {v}");
+                        println!("   lock+dismount {v}");
                         giu.push(h);
                     }
                 }
@@ -113,12 +113,12 @@ fn main() {
         f.write_all(&zero[..n]).unwrap_or_else(|e| die(&format!("zero: {e}")));
         off += n as u64;
     }
-    println!("   đã xoá sạch {} B", disk.size);
+    println!("   wiped {} B", disk.size);
 
     f.seek(SeekFrom::Start(0)).unwrap_or_else(|e| die(&format!("seek: {e}")));
     f.write_all(&img).unwrap_or_else(|e| die(&format!("ghi anh: {e}")));
     f.sync_all().unwrap_or_else(|e| die(&format!("sync: {e}")));
-    println!("   đã ghi {} B", img.len());
+    println!("   wrote {} B", img.len());
 
-    println!("\nPASS — đã ghi {}", disk.path);
+    println!("\nPASS — wrote {}", disk.path);
 }

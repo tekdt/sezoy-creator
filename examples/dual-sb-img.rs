@@ -113,7 +113,7 @@ const PART_LBA: u32 = 2048;
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }

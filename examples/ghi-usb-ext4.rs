@@ -8,7 +8,7 @@ const SECTOR: u64 = 512;
 const ESP_BYTES: u64 = sezoy_creator::ghidja::PHAN_VUNG_BOOT_BYTES;
 
 fn main() {
-    if let Err(e) = run() { eprintln!("LOI: {e}"); std::process::exit(1); }
+    if let Err(e) = run() { eprintln!("ERROR: {e}"); std::process::exit(1); }
 }
 
 fn run() -> Result<(), String> {
@@ -112,7 +112,7 @@ fn run() -> Result<(), String> {
     for v in &vols {
         // Volume nao CO ky tu ⇒ kiem xem la DATA hay ESP.
         if let Some(kt) = sezoy_creator::drivemount::drive_letter_of(v) {
-            println!("   {v} dang co {kt}:");
+            println!("   {v} currently has {kt}:");
             // ESP la phan vung DAU; go het ky tu cua no.
             // Cach phan biet: doc kich thuoc — ESP 64 MB, DATA > 1 GB.
             let is_esp = volume_small_hon(v, 128 * 1024 * 1024);

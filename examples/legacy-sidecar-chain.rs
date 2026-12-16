@@ -30,7 +30,7 @@ const QEMU: &str = r"C:\Program Files\qemu\qemu-system-i386.exe";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("dung: legacy-sidecar-chain <grubkit-dir> <out.img> [--no-boot]");
+        eprintln!("usage: legacy-sidecar-chain <grubkit-dir> <out.img> [--no-boot]");
         std::process::exit(2);
     }
     let grubkit = PathBuf::from(&args[1]);
@@ -85,7 +85,7 @@ sleep 30\n"
 
     // --- 3. LBA thật của core.img trong ảnh (đọc bảng FAT, khớp tên 8.3) ---
     let lba_core = find_file_lba(&image, 0).unwrap_or_else(|| {
-        eprintln!("khong thay core.img trong root dir");
+        eprintln!("core.img not found in root dir");
         std::process::exit(1);
     });
     println!("core.img o LBA {lba_core}");
@@ -110,7 +110,7 @@ sleep 30\n"
     let mut vbr = bs.clone();
     vbr[3..90].copy_from_slice(&image[3..90]);
     image[0..512].copy_from_slice(&vbr);
-    println!("boot sector kernel_sector = {first} (BPB giu nguyen trong VBR)");
+    println!("boot sector kernel_sector = {first} (BPB preserved in VBR)");
 
     let mut f = std::fs::File::create(&out).expect("tao anh");
     f.write_all(&image).expect("ghi anh");
@@ -149,7 +149,7 @@ sleep 30\n"
     if ok {
         println!("PASS legacy-sidecar-chain: core.img chay, marker ra serial");
     } else {
-        eprintln!("FAIL legacy-sidecar-chain: khong thay marker trong serial");
+        eprintln!("FAIL legacy-sidecar-chain: marker not found in serial output");
         std::process::exit(1);
     }
 }

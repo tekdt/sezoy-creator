@@ -38,7 +38,7 @@ fn main() {
         "ipxe-iso-x64" => AssetKind::IpxeIsoX64Sb,
         "ipxe-iso-arm64" => AssetKind::IpxeIsoAa64Sb,
         other => {
-            eprintln!("khong biet asset `{other}`");
+            eprintln!("unknown asset `{other}`");
             std::process::exit(2);
         }
     };
@@ -46,7 +46,7 @@ fn main() {
 
     println!("# OD-132 — GOM CONG CU TU NGUON CHINH THUC");
     println!();
-    println!("## Danh sach host CHINH THUC duoc phep");
+    println!("## OFFICIAL hosts allowed");
     for h in fetch::OFFICIAL_HOSTS {
         println!("* `{h}`");
     }
@@ -72,10 +72,10 @@ fn main() {
 
     // Nguon ghim cho asset nay.
     println!();
-    println!("## Nguon ghim cho {kind:?}");
+    println!("## Pinned source for {kind:?}");
     let srcs = fetch::sources_for(kind);
     if srcs.is_empty() {
-        println!("* (khong co nguon tai — phai dong goi san)");
+        println!("* (no download source — must be bundled)");
     }
     for s in &srcs {
         println!(
@@ -91,8 +91,8 @@ fn main() {
     println!();
     println!("## Tai THAT bang curl tu nguon chinh thuc");
     match fetch::ensure(kind, dir, &curl) {
-        Ok(Outcome::AlreadyPresent) => println!("* da co ban dung — KHONG tai (bat bien 3)"),
-        Ok(Outcome::MustBundle) => println!("* khong co nguon — phai dong goi san"),
+        Ok(Outcome::AlreadyPresent) => println!("* correct copy already present — NOT downloading (invariant 3)"),
+        Ok(Outcome::MustBundle) => println!("* no source — must be bundled"),
         Ok(Outcome::Fetched { url, bytes }) => {
             println!("* PASS tai `{url}` ({bytes} B) — hash KHOP");
             println!("* file: `{DIR}\\<ten>`");
@@ -105,6 +105,6 @@ fn main() {
 
     // Kiem lai tren dia.
     println!();
-    println!("## Kiem lai tren dia");
+    println!("## Re-check on disk");
     println!("* present() = {:?}", fetch::present(kind, dir));
 }

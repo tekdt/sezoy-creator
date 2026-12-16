@@ -489,6 +489,7 @@ fn file_lcns(path: &std::path::Path) -> Option<Vec<i64>> {
 /// thứ N phải tự tính offset — dùng thẳng crate sẽ panic khi N > 1.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[allow(non_snake_case)] // field names mirror the Win32 API layout
 struct RP_HEADER {
     ExtentCount: u32,
     StartingVcn: i64,
@@ -497,6 +498,7 @@ struct RP_HEADER {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[allow(non_snake_case)] // field names mirror the Win32 API layout
 struct RP_EXTENT {
     NextVcn: i64,
     Lcn: i64,

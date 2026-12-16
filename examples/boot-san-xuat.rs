@@ -37,7 +37,7 @@ const IPXE_BIN: &str = r"D:\sezoy-lab\saasboot\esp\EFI\BOOT\IPXE.EFI";
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }
@@ -64,7 +64,7 @@ fn run() -> Result<(), String> {
     // --- 1. Lắp nội dung bằng MÃ SẢN XUẤT (`media::layout`) ----------------
     // `asset_of` tra nội dung thật theo loại asset. Đây là chỗ duy nhất bài này
     // khác sản phẩm: trong sản phẩm, `asset_of` đọc từ gói đã tải.
-    println!("## 1. Lap noi dung bang media::layout (ma san xuat)");
+    println!("## 1. Build contents with media::layout (production code)");
 
     // Cay module GRUB2 can cho `insmod` luc chay. Trong san pham, `assets` gom
     // chung vao `extra`; o bai do nay ta them tay de co du cay.
@@ -115,8 +115,8 @@ fn run() -> Result<(), String> {
     let l = match media::layout(&spec, asset_of) {
         Ok(l) => l,
         Err(e) => {
-            println!("   KHONG lap duoc media: {e}");
-            println!("   (thieu asset that — bai nay KHONG bia ket qua)");
+            println!("   cannot build media: {e}");
+            println!("   (real assets missing — this test does NOT fabricate results)");
             return Ok(());
         }
     };
@@ -130,14 +130,14 @@ fn run() -> Result<(), String> {
 
     // Kiem co `BOOTX64.EFI` — firmware nap theo TEN NAY.
     let co_bootx64 = files.iter().any(|(n, _)| n == "EFI/BOOT/BOOTX64.EFI");
-    println!("   co EFI/BOOT/BOOTX64.EFI: {co_bootx64}");
+    println!("   has EFI/BOOT/BOOTX64.EFI: {co_bootx64}");
     if !co_bootx64 {
-        println!("   CANH BAO: thieu BOOTX64.EFI ⇒ firmware se roi vao UEFI shell");
+        println!("   WARNING: BOOTX64.EFI missing ⇒ firmware will drop to UEFI shell");
     }
 
     // --- 2. Ghi bang `ghidja` — KHONG ky tu o dia --------------------------
     println!();
-    println!("## 2. Ghi bang ghidja (thuan Rust, KHONG ky tu o dia)");
+    println!("## 2. Write via ghidja (pure Rust, no drive letter)");
     let out = Path::new(OUT);
     if let Some(p) = out.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -167,7 +167,7 @@ fn run() -> Result<(), String> {
         kq.offset_part_region, kq.part_region_bytes
     );
     println!("   {} file / {} byte", kq.so_file, kq.total_byte);
-    println!("   (KHONG goi `assign letter=`, KHONG mount)");
+    println!("   (never calls `assign letter=`, never mounts)");
 
     // --- 3. Doc lai qua offset (khong mount) -------------------------------
     println!();
@@ -183,7 +183,7 @@ fn run() -> Result<(), String> {
 
     println!();
     println!("---");
-    println!("PASS  ma san xuat ghi duoc: {so} file / {t} B, KHONG ky tu o dia");
+    println!("PASS  production code wrote: {so} file(s) / {t} B, no drive letter");
     println!("Anh: {OUT}");
     println!();
     println!("Buoc boot that:");

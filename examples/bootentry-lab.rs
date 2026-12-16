@@ -61,20 +61,20 @@ fn main() -> std::process::ExitCode {
     // Chuan hoa: `bcdedit device partition=<X>` nhan ca `E:` va `E:\`.
     let mount = mount.trim_end_matches(['\\', '/']).to_string() + "\\";
 
-    println!("## lenh san pham se chay (mount={mount}, timeout={timeout}s)");
+    println!("## production command that will run (mount={mount}, timeout={timeout}s)");
     println!("   bcdedit /create /d \"SEZOY Bootstrap\" /application bootapp   (lay {{GUID}})");
     println!("   bcdedit /set {{GUID}} device partition={mount}");
     println!("   bcdedit /set {{GUID}} path \\EFI\\BOOT\\BOOTX64.EFI");
     println!("   bcdedit /set {{bootmgr}} displayorder {{GUID}} /addlast");
     println!("   bcdedit /timeout {timeout}");
-    println!("## KHONG dat `{{bootmgr}} path` va KHONG `/addfirst` — Windows van mac dinh");
+    println!("## does NOT set `{{bootmgr}} path` and NO `/addfirst` — Windows stays default");
 
     if !apply {
-        println!("## dry-run: chua chay (them --apply; CHI trong may ao)");
+        println!("## dry-run: not executed (add --apply; VM only)");
         return std::process::ExitCode::SUCCESS;
     }
     if std::env::var("SEZOY_ALLOW_BOOT_ENTRY").as_deref() != Ok("1") {
-        eprintln!("## TU CHOI: can SEZOY_ALLOW_BOOT_ENTRY=1 (cung chot voi san pham)");
+        eprintln!("## REFUSED: need SEZOY_ALLOW_BOOT_ENTRY=1 (same latch as production)");
         return std::process::ExitCode::from(1);
     }
 
@@ -130,7 +130,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn usage() -> std::process::ExitCode {
-    eprintln!("dung: bootentry-lab [--mount E:\\] [--timeout 3] [--apply]");
+    eprintln!("usage: bootentry-lab [--mount E:\\] [--timeout 3] [--apply]");
     std::process::ExitCode::from(2)
 }
 

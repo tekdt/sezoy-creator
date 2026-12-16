@@ -51,7 +51,7 @@ const GRUB_I386PC_MODS: &str = r"D:\sezoy-lab\official\grubwin\grub-2.16-for-win
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("LOI: {e}");
+        eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }

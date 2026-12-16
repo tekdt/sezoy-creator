@@ -41,7 +41,7 @@ const VHD_MB: u32 = 512;
 // duong cu dang quay ve — dung lai ma doc `ghidja.rs`.
 
 fn die(m: &str) -> ! {
-    eprintln!("DUNG: {m}");
+    eprintln!("STOP: {m}");
     std::process::exit(2);
 }
 
@@ -108,12 +108,12 @@ fn main() {
     }
     for (p, what) in [(ESP, "cay ESP GRUB2"), (ISO, "iPXE .iso")] {
         if !Path::new(p).exists() {
-            die(&format!("thieu {what}: {p}"));
+            die(&format!("missing {what}: {p}"));
         }
     }
     let _ = std::fs::create_dir_all(LAB);
 
-    println!("# OD-131 — KHÉP VÒNG: media of creator -> write len VHD -> BOOT THAT");
+    println!("# OD-131 — CLOSED LOOP: creator media -> written onto VHD -> REAL BOOT");
     println!();
 
     // ---- 1. Noi dung media (CUNG ham ma duong dong goi dung) ---------------
@@ -164,14 +164,14 @@ fn main() {
 
     let l = media::layout(&spec, asset).expect("dung noi dung media that bai");
     let names = l.names();
-    println!("## Noi dung media ({} file, tu media::layout)", names.len());
+    println!("## Media contents ({} file(s), from media::layout)", names.len());
     for n in names.iter().filter(|n| {
         !n.contains("-efi/") // cay module GRUB2 dai, khong liet ke het
     }) {
         println!("* `{n}`");
     }
     let modules = names.iter().filter(|n| n.contains("-efi/")).count();
-    println!("* ... va {modules} module GRUB2 trong `<arch>-efi/`");
+    println!("* ... and {modules} GRUB2 module(s) in `<arch>-efi/`");
     // Kiem media co du manh khong (dung chinh ham sanity cua module).
     let warns = media::sanity_check(&l.plan, &names);
     println!();
@@ -195,7 +195,7 @@ fn main() {
     // ---- 2. Tao VHD -------------------------------------------------------
     let before = disk_numbers();
     println!();
-    println!("## Dia co san truoc: {before:?}");
+    println!("## Disks present before: {before:?}");
     if Path::new(VHD).exists() {
         let _ = std::fs::remove_file(VHD);
     }
@@ -211,21 +211,21 @@ fn main() {
         .filter(|n| !before.contains(n))
         .collect();
     if new.len() != 1 {
-        die(&format!("phai co DUNG MOT dia moi, thay {new:?}"));
+        die(&format!("must have EXACTLY ONE new disk, found {new:?}"));
     }
     let dn = new[0];
     let bus = disk_field(dn, "BusType");
     let is_sys = disk_field(dn, "IsSystem");
-    println!("## Dia moi: disk {dn} bus=`{bus}` IsSystem={is_sys}");
+    println!("## New disk: disk {dn} bus=`{bus}` IsSystem={is_sys}");
 
     // ---- 3. Bon chot an toan -------------------------------------------------
     if is_sys.eq_ignore_ascii_case("True") {
-        die("dia dich la dia HE THONG");
+        die("target disk is the SYSTEM disk");
     }
     if !bus.contains("Virtual") && !bus.contains("File") {
-        die(&format!("dia dich khong phai loai AO (bus={bus})"));
+        die(&format!("target disk is not a VIRTUAL disk (bus={bus})"));
     }
-    println!("## CHOT AN TOAN: dia ao, khong phai he thong => OK");
+    println!("## SAFETY LATCH: virtual disk, not a system disk => OK");
 
     // ---- 4. Dung WriteScript roi CHAY THAT -----------------------------------
     let dev = Device {
@@ -329,7 +329,7 @@ fn main() {
             }
         }
         Err(e) => {
-            eprintln!("  LOI: {e}");
+            eprintln!("  ERROR: {e}");
             cleanup();
             std::process::exit(1);
         }
@@ -340,7 +340,7 @@ fn main() {
     // `std::fs::metadata("E:\\...")`. Phai doc qua `fatfs` + offset — dung cach
     // ma ta vua ghi, va cung la cach chung minh "khong can ky tu o dia".
     println!();
-    println!("## KIEM: doc lai noi dung QUA OFFSET (khong mount)");
+    println!("## CHECK: read contents back VIA OFFSET (no mount)");
     let missing =
         match sezoy_creator::ghidja::read_back_count(&format!(r"\\.\PhysicalDrive{dn}"), 0) {
             Ok((so, total)) => {
@@ -348,7 +348,7 @@ fn main() {
                 0
             }
             Err(e) => {
-                println!("FAIL  khong doc lai duoc: {e}");
+                println!("FAIL  cannot read back: {e}");
                 1
             }
         };
@@ -360,7 +360,7 @@ fn main() {
 
     // ---- 6. Boot THAT trong QEMU ---------------------------------------------
     println!();
-    println!("## BOOT THAT trong QEMU (UEFI, OVMF)");
+    println!("## REAL BOOT in QEMU (UEFI, OVMF)");
     let vars = std::env::temp_dir().join("sezoy-mediaboot-vars.fd");
     std::fs::copy(OVMF_VARS, &vars).expect("copy vars");
     let ppm = format!("{LAB}\\boot.ppm");
@@ -426,7 +426,7 @@ fn main() {
 
     // Doc PPM: khung co nhieu mau khac nen = co chu tren man hinh.
     println!();
-    println!("## Man hinh theo thoi diem (co chu = co hien thi)");
+    println!("## Screen over time (text present = display works)");
     let mut live = 0;
     for p in &shots {
         let n = ppm_colors(p);
@@ -441,9 +441,9 @@ fn main() {
     }
     println!();
     if live > 0 {
-        println!("PASS  media do creator ghi ra CO HIEN THI khi boot trong QEMU");
+        println!("PASS  media written by creator DOES DISPLAY when booting in QEMU");
     } else {
-        println!("FAIL  khong khung nao co chu — media khong boot duoc hoac qua nhanh");
+        println!("FAIL  no frame contains text — media does not boot or passed too fast");
     }
 
     if std::env::var("SEZOY_KEEP_VHD").is_ok() {

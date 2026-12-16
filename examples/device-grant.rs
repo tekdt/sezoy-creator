@@ -52,7 +52,7 @@ fn parse_args() -> Result<Args, ExitCode> {
     while i < a.len() {
         let need = |i: usize| -> Result<&str, ExitCode> {
             a.get(i + 1).map(String::as_str).ok_or_else(|| {
-                eprintln!("tham so {} thieu gia tri", a[i]);
+                eprintln!("argument {} is missing its value", a[i]);
                 ExitCode::from(2)
             })
         };
@@ -87,22 +87,22 @@ fn parse_args() -> Result<Args, ExitCode> {
             }
             "-h" | "--help" => return Err(usage()),
             other => {
-                eprintln!("tham so la: {other}");
+                eprintln!("unknown argument: {other}");
                 return Err(usage());
             }
         }
     }
 
     let Some(base_url) = base_url else {
-        eprintln!("thieu --base-url");
+        eprintln!("missing --base-url");
         return Err(usage());
     };
     let Some(resource_id) = resource_id else {
-        eprintln!("thieu --resource-id");
+        eprintln!("missing --resource-id");
         return Err(usage());
     };
     let Some(out_dir) = out_dir else {
-        eprintln!("thieu --out-dir");
+        eprintln!("missing --out-dir");
         return Err(usage());
     };
     let saas_url = saas_url.unwrap_or_else(|| saas::endpoint(&base_url, "/api/v1/auth/ticket"));
@@ -130,7 +130,7 @@ fn main() -> ExitCode {
         max_wait_sec: 600,
     };
 
-    eprintln!("[device-grant] xin ma tren {} ...", args.base_url);
+    eprintln!("[device-grant] requesting code from {} ...", args.base_url);
     let parent = match saas::run_device_grant(
         &mut transport,
         &opts,
@@ -191,7 +191,7 @@ fn main() -> ExitCode {
                 "[device-grant] connector se ghi marker sau khi bind: {}",
                 ready.display()
             );
-            println!("[device-grant] bootstrap_token KHONG in ra (OD-031).");
+            println!("[device-grant] bootstrap_token is never printed (OD-031).");
             ExitCode::SUCCESS
         }
         Err(e) => {
