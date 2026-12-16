@@ -934,11 +934,42 @@ impl<B: AuthBackend> HttpView<B> {
         HttpResponse::sse(200, format!("retry: 500\n\ndata: {data}\n\n"))
     }
 
+    /// Snapshot của thiết bị người dùng đã chọn (nếu vẫn còn). Lỗi đọc nguồn
+    /// ⇒ `None`: thiếu thông tin thì coi như **không** có đĩa, để các cổng sau
+    /// tự báo lỗi thay vì đoán.
+    fn selected_snapshot(&self) -> Option<DeviceSnapshot> {
+        let id = self.selected.clone()?;
+        let devs = self.devices.list().ok()?;
+        devs.into_iter().find(|d| d.id == id)
+    }
+
+    /// `CH-1251` — đích ghi do **máy chủ** kiểm, không tin tham số của client.
+    ///
+    /// Đã chọn một đĩa ghi được (`removable` hoặc đĩa hệ thống) thì job
+    /// `cay-file` bị **từ chối**: `cay-file` chỉ dựng cây thư mục trong
+    /// `--out-dir` và **không chạm** thiết bị. Đó đúng là lỗi owner báo — bấm
+    /// "Create boot media" trên USB nhưng cây rơi vào `.run-out`, USB không đổi.
+    /// Từ chối rõ ràng (`wrong_destination`) thay vì lặng lẽ ghi sai đích.
+    fn refuse_tree_for_selected_drive(&self) -> Option<HttpResponse> {
+        let dev = self.selected_snapshot()?;
+        if !(dev.removable || dev.system_disk) {
+            return None;
+        }
+        Some(err_json(
+            409,
+            "wrong_destination",
+            "A drive is selected, so this job must write to that drive (mode \"ghi-dia\"). \
+             \"cay-file\" only builds a directory tree and never touches the device.",
+        ))
+    }
+
     /// `POST /api/job/start {"mode":"cay-file","target":"x86_64-...","confirmations":N}`
     /// — bắt đầu một job nền (`OD-014`).
     ///
     /// * `cay-file` (mặc định): dựng **cây file** media (`OD-133`) vào
-    ///   `<out-dir>/media-<n>`; phải có `--assets-dir` + `--iso`.
+    ///   `<out-dir>/media-<n>`; phải có `--assets-dir` + `--iso`. **Từ chối**
+    ///   khi đã chọn đĩa ghi được (`CH-1251`, xem
+    ///   [`Self::refuse_tree_for_selected_drive`]).
     /// * `ghi-dia`: kiểm cổng an toàn (`plan_write` + `final_gate` + xác nhận)
     ///   rồi spawn `create_media` — thiếu điều kiện ⇒ `409`, không spawn.
     fn start_job(&mut self, body: &[u8]) -> HttpResponse {
@@ -951,7 +982,10 @@ impl<B: AuthBackend> HttpView<B> {
         }
         let mode = v.get("mode").and_then(Value::as_str).unwrap_or("cay-file");
         match mode {
-            "cay-file" => self.start_cay(&v),
+            "cay-file" => match self.refuse_tree_for_selected_drive() {
+                Some(r) => r,
+                None => self.start_cay(&v),
+            },
             "ghi-dia" => self.start_ghi_dia(&v),
             other => err_json(400, "bad_mode", &format!("Unknown mode: {other}")),
         }
@@ -2147,7 +2181,13 @@ mod tests {
     ) -> DeviceSnapshot {
         DeviceSnapshot {
             id: id.into(),
-            path: format!("/dev/{id}"),
+            // `CH-1251`: KHONG dung `/dev/<id>` — tren may Linux co the trung
+            // mot dia that va `job/start` se mo handle ghi vao do. Duong dan
+            // duoi temp dir khong bao gio la block device tren ca Windows/Linux.
+            path: std::env::temp_dir()
+                .join(format!("sezoy-test-{id}.img"))
+                .display()
+                .to_string(),
             size: 32 * 1024 * 1024 * 1024,
             removable: !system,
             system_disk: system,
@@ -2737,6 +2777,36 @@ mod tests {
         ));
         assert_eq!(r.status, 400);
         assert_eq!(body_json(&r)["error"], "assets_dir_not_set");
+    }
+
+    /// `CH-1251`: chọn USB (removable) thì `cay-file` phải bị TỪ CHỐI — đây là
+    /// lỗi owner báo ("tạo USB boot" chỉ dựng cây trong `.run-out`, không chạm
+    /// USB). Fail-closed: `cay-file` (kể cả thiếu `mode`) không được spawn job.
+    #[test]
+    fn job_start_cay_file_refused_when_removable_drive_selected() {
+        let dev = snap("sdb", false, TableKind::Mbr, mbr_full());
+        let mut v = view_with(StaticSource(vec![dev])).with_assets_dir(std::env::temp_dir());
+        let r = v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        assert_eq!(r.status, 200);
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"cay-file","target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "wrong_destination");
+        assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
+        // Thieu `mode` cung mac dinh `cay-file` ⇒ van bi chan (fail-closed).
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 409);
+        assert_eq!(body_json(&r)["error"], "wrong_destination");
+        assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
+        // Duong `ghi-dia` da co test rieng (`job_start_ghi_dia_*`): cong dich
+        // chi chan `cay-file`, khong chan ghi that.
     }
 
     #[test]

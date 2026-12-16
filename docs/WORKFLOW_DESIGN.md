@@ -26,6 +26,7 @@ Mục tiêu: thêm **một tiến trình hoàn chỉnh trên GUI**, chia hai mod
 |---|---|
 | Kênh tiến độ GUI | **Cả hai**: polling `GET /api/job` trước, SSE `GET /api/job/stream` sau |
 | Phạm vi ghi của GUI | **Cả hai chế độ**: mặc định dựng cây file (an toàn, `OD-133`); ghi đĩa thật khi người dùng chọn rõ + xác nhận |
+| Đích ghi khi **đã chọn đĩa** (`CH-1251`, thay dòng trên) | Đĩa đã chọn là **đích ghi thật**: USB (`removable`) ⇒ `ghi-dia`/`WholeDevice`; đĩa hệ thống ⇒ `ghi-dia`/`Sidecar`. Máy chủ **từ chối** `cay-file` (`409 wrong_destination`) khi có đĩa ghi được đang chọn, nên không còn cảnh "tạo USB boot" chỉ dựng cây trong `.run-out` rồi báo `done: N files` |
 | Thứ tự triển khai | Design doc trước, rồi code chia đơn vị |
 
 ## 2. Hiện trạng (đo từ mã, kèm `file:line`)

@@ -551,10 +551,17 @@ function wireStep4() {
     // Media da arch: target suy ra tu arch (UEFI+SB; grub.cfg re nhanh luc chay).
     const target = targetFor(S.arch) || '';
     const isSys = !!(S.selected && S.selected.system_disk);
+    // `CH-1251`: USB (removable) LA dich GHI THAT. Truoc day chi dia he thong
+    // moi di `ghi-dia`; moi dia khac (ke ca USB) roi vao `cay-file` nen nut
+    // "Create boot media" chi dung cay thu muc trong out-dir (`.run-out`) va
+    // KHONG cham vao USB — dung loi owner bao. Tu day: da chon dia ghi duoc
+    // (`removable` hoac dia he thong) ⇒ `ghi-dia`; `cay-file` chi con la duong
+    // an toan khi khong co dia nao (khong the tới buoc 4).
+    const writeDisk = !!(S.selected && (S.selected.removable || isSys));
     const [s, v] = await j('POST', '/api/job/start', {
-    // Dia he thong: ghi-dia che do Sidecar (ghi ke + boot entry) — cay-file
-    // chi dung cay thu muc trong out-dir, khong dung vao dia nao.
-    mode: isSys ? 'ghi-dia' : 'cay-file', target: target,
+    // Dia he thong: `ghi-dia` che do Sidecar (ghi ke + boot entry); USB:
+    // `ghi-dia` che do WholeDevice (tao bang phan vung + ESP + DATA).
+    mode: writeDisk ? 'ghi-dia' : 'cay-file', target: target,
     confirmations: (($('cf1') && $('cf1').checked) ? 1 : 0) + (($('cf2') && $('cf2').checked) ? 1 : 0),
     allow_system_disk_sidecar: isSys,
     table: S.table, datafs: S.datafs, label: S.label,

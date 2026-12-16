@@ -704,6 +704,14 @@ fn chep_vao_volume(
 /// trước khi hàm này được gọi — hàm không tự kiểm lại.
 pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // `OD-177` ap cho ca duong job nen (GUI): Windows giu volume cua USB
+        // vua cam ⇒ mo handle `\\.\PhysicalDriveN` de ghi bi `Access is denied
+        // (os error 5)` (do that: USB con phan vung dang mount). Khoa + dismount
+        // MOI volume cua DUNG dia do truoc khi mo handle; handle khoa duoc giu
+        // toi het thread de volume khong mount lai giua luc ghi. Duong CLI
+        // `build-media --disk` da lam dung tu dau — duong GUI truoc day thieu.
+        #[cfg(windows)]
+        let _khoa_volume = khoa_volume_cua_dia(&yc.device);
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -719,6 +727,36 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
             }
         }
     })
+}
+
+/// Khoá + dismount **mọi volume của đúng số đĩa** trong `device`
+/// (`\\.\PhysicalDriveN`). Trả danh sách handle khoá; caller phải **giữ sống**
+/// tới khi ghi xong. Không nhận ra số đĩa ⇒ trả rỗng (không chạm volume nào).
+#[cfg(windows)]
+fn khoa_volume_cua_dia(device: &str) -> Vec<crate::volumelock::VolumeDaKhoa> {
+    let Some(n) = device
+        .rsplit("PhysicalDrive")
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return Vec::new();
+    };
+    let Ok(vols) = crate::volumelock::volumes_on_disk(n) else {
+        eprintln!("[job] cannot enumerate volumes of PhysicalDrive{n}");
+        return Vec::new();
+    };
+    let mut giu = Vec::new();
+    for v in &vols {
+        match crate::volumelock::lock_and_dismount(v) {
+            Ok(h) => giu.push(h),
+            Err(e) => eprintln!("[job] lock {v}: {e:?}"),
+        }
+    }
+    if !giu.is_empty() {
+        // Cho Windows nha volume truoc khi mo handle tho.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    giu
 }
 
 /// Dựng **cây file** media ra thư mục (`OD-133`) trên một luồng nền, có tiến độ
