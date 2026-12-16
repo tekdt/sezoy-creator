@@ -113,7 +113,7 @@
     "child_token_new": "Create a new child token",
     "child_bound": "bound",
     "signout_forget_confirm": "A saved 30-day sign-in exists on this machine. Delete it too? If you delete it, you must sign in again the next time you start SEZOY Creator.",
-    "err_child_token_unavailable": "This child token was not created on this machine, so it cannot be reused here. Create a new child token instead.",
+    "err_child_token_unavailable": "This child token has no recoverable secret (issued before CH-1249), so it cannot be reused here. Create a new child token instead.",
     "auth_linux_weak": "Note (Linux): stored file is protected by a machine key that is weaker than Windows DPAPI.",
     "err_transport": "Could not reach the SaaS server. Check the connection and try again.",
     "err_http": "The server returned an HTTP error.",

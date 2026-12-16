@@ -62,7 +62,7 @@ Mở địa chỉ loopback mà `serve` in ra, ví dụ `http://127.0.0.1:8765`.
 
 Menu **Account** (nút hamburger trên topbar) hiện số thiết bị còn tạo được theo quota tenant đã cấp và nút **Sign out**. Khi đăng xuất, nếu máy đang lưu phiên 30 ngày còn hạn, creator hỏi kỹ thuật viên có xoá luôn phiên đã lưu không. Đồng ý thì lần mở creator sau phải đăng nhập lại từ đầu. Không đồng ý thì chỉ thoát phiên hiện tại, phiên đã lưu giữ nguyên. Không có phiên đã lưu thì đăng xuất thẳng ra màn hình đăng nhập.
 
-Mọi child token của parent token đều hiện trong danh sách và chọn được. Muốn dùng lại một token thì máy này phải có secret của token trong kho mã hoá cục bộ: SaaS chỉ giữ hash của từng token nên secret cấp ở máy khác không khôi phục lại được ở đây. Chọn token như vậy sẽ dừng job ngay lúc bắt đầu với lỗi rõ ràng; hãy chọn **Tạo child token mới** để cấp token mới cho thiết bị boot.
+Mọi child token của parent token đều hiện trong danh sách và chọn được. Khi SaaS trả bản khôi phục được của token (đã niêm trong SecretVault lúc cấp, với token cấp từ CH-1249 trở đi), creator lưu secret vào kho mã hoá cục bộ của máy này nên token tạo ở máy khác vẫn dùng lại được ở đây. Token cấp trước CH-1249 chỉ còn hash phía SaaS và không khôi phục lại được; chọn token như vậy sẽ dừng job ngay lúc bắt đầu với lỗi rõ ràng, hãy chọn **Tạo child token mới** cho các token đó.
 
 ## Dùng CLI
 

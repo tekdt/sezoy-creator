@@ -488,17 +488,38 @@ impl<B: AuthBackend> HttpView<B> {
     }
 
     /// `GET /api/auth/child-tokens` — danh sách child token của parent token
-    /// hiện tại (`CH-1245`, **không có secret**) + quota. GUI gọi **một lần
-    /// ngay sau đăng nhập** và mỗi khi vào bước 4 để đổ dropdown chọn token.
-    /// `CH-1248`: không còn cờ `has_local_secret` — owner chốt hiển thị đầy
-    /// đủ mọi token, không vô hiệu hoá token nào; việc secret có nằm trong
-    /// kho máy này hay không chỉ được phát hiện lúc `job/start` dùng token
-    /// đó (SaaS chỉ giữ hash nên không khôi phục được secret đã cấp).
+    /// hiện tại (`CH-1245`) + quota. GUI gọi **một lần ngay sau đăng nhập**
+    /// và mỗi khi vào bước 4 để đổ dropdown chọn token.
+    /// `CH-1248`: không còn cờ `has_local_secret` — hiển thị đầy đủ mọi
+    /// token, không vô hiệu hoá token nào.
+    /// `CH-1249`: SaaS trả kèm secret khôi phục được (bản lưu SecretVault,
+    /// chỉ cho token cấp từ `CH-1249` trở đi) — handler **nạp thẳng vào kho
+    /// mã hoá trên máy này** để chọn token tạo ở máy khác vẫn ghi đĩa được;
+    /// secret **không** đi xuống browser (response chỉ có id/nhãn/trạng thái).
     fn child_tokens(&mut self) -> HttpResponse {
         let list = match self.engine.list_child_tokens() {
             Ok(l) => l,
             Err(e) => return err_json_saas(&e),
         };
+        // Nap secret khoi phuc duoc vao kho may (loi luu khong chan listing;
+        // token do se bao loi ro rang luc job/start neu secret khong co).
+        let with_secret: Vec<crate::childtokens::StoredChild> = list
+            .tokens
+            .iter()
+            .filter_map(|t| {
+                t.token.as_ref().map(|secret| crate::childtokens::StoredChild {
+                    id: t.id.clone(),
+                    label: t.label.clone(),
+                    token: secret.expose().to_string(),
+                })
+            })
+            .collect();
+        if !with_secret.is_empty() {
+            let k = crate::session::khoa_may();
+            for entry in with_secret {
+                let _ = crate::childtokens::luu_token(k.as_ref(), entry);
+            }
+        }
         let arr: Vec<Value> = list
             .tokens
             .iter()
@@ -548,8 +569,9 @@ impl<B: AuthBackend> HttpView<B> {
     /// Đảm bảo job ghi đĩa có child token + `sezoy-client.json` (`CH-1245`):
     /// * `child_choice` vắng/`"new"` ⇒ **tự tạo child token mới** từ parent
     ///   token (mặc định của dropdown bước 4), lưu secret vào kho máy.
-    /// * `child_choice=<id>` ⇒ dùng lại token đó: secret chỉ có trong kho mã
-    ///   hoá trên máy này (SaaS chỉ giữ hash); không có ⇒ `409`
+    /// * `child_choice=<id>` ⇒ dùng lại token đó: secret lấy từ kho mã hoá
+    ///   trên máy này (được nạp lúc listing, `CH-1249`); không có (token cũ
+    ///   trước `CH-1249` chỉ còn hash phía SaaS) ⇒ `409`
     ///   `child_token_unavailable` thay vì ghi media không dùng được.
     /// Sau đó **tự ghi** `sezoy-client.json` vào out-dir — kỹ thuật viên
     /// không cần nút ghi config thủ công nữa.
@@ -579,7 +601,7 @@ impl<B: AuthBackend> HttpView<B> {
                         return Err(err_json(
                             409,
                             "child_token_unavailable",
-                            "This child token was not created on this machine, so its secret is unavailable here. Create a new child token instead.",
+                            "This child token has no recoverable secret (issued before CH-1249), so it cannot be reused here. Create a new child token instead.",
                         ))
                     }
                 }
@@ -2932,6 +2954,9 @@ mod tests {
                         bound_at: "2026-12-01T00:00:00Z".into(),
                         created_at: "2026-11-01T00:00:00Z".into(),
                         last_seen_at: String::new(),
+                        // `CH-1249`: secret khoi phuc duoc tu SaaS — handler
+                        // nap vao kho may nhung KHONG dua xuong browser.
+                        token: Some(Secret::new("cid1.csecret1")),
                     },
                     ChildTokenInfo {
                         id: "cid2".into(),
@@ -2941,6 +2966,7 @@ mod tests {
                         bound_at: String::new(),
                         created_at: "2026-12-01T00:00:00Z".into(),
                         last_seen_at: String::new(),
+                        token: None,
                     },
                 ],
                 quota: Some(Quota {
@@ -2966,8 +2992,12 @@ mod tests {
         // `CH-1248`: khong con co has_local_secret de vo hieu hoa token.
         assert!(j["child_tokens"][0].get("has_local_secret").is_none());
         assert_eq!(j["quota"]["remaining"], 18);
-        // Khong lo secret nao trong response.
-        assert!(!String::from_utf8_lossy(&r.body).contains("ptsecret"));
+        // Khong lo secret nao trong response (parent token + child secret
+        // `CH-1249` deu khong xuong browser).
+        let raw_body = String::from_utf8_lossy(&r.body);
+        assert!(!raw_body.contains("ptsecret"));
+        assert!(!raw_body.contains("csecret1"), "child secret khong duoc xuong browser");
+        assert!(j["child_tokens"][0].get("child_token").is_none());
         // Quota da cap nhat vao snapshot de menu Account hien so con lai.
         let st = body_json(&v.handle(&req("GET", "/api/status", "")));
         assert_eq!(st["quota"]["remaining"], 18);

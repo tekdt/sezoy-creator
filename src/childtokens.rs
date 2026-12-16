@@ -1,10 +1,11 @@
-//! Kho child token đã tạo trên máy này (`CH-1245`).
+//! Kho child token trên máy này (`CH-1245`, mở rộng `CH-1249`).
 //!
-//! SaaS chỉ lưu hash của child token nên secret không lấy lại được từ server.
-//! Để kỹ thuật viên CHỌN lại token cũ khi ghi ổ đĩa, creator lưu secret của
-//! từng token nó tự tạo vào một file mã hoá theo máy (cùng cơ chế
-//! [`crate::session`] dùng cho phiên 30 ngày): copy sang máy khác thì không
-//! giải mã được, đúng như phiên lưu.
+//! Creator lưu secret của từng token vào một file mã hoá theo máy (cùng cơ
+//! chế [`crate::session`] dùng cho phiên 30 ngày): copy sang máy khác thì
+//! không giải mã được, đúng như phiên lưu. `CH-1249`: secret có hai nguồn —
+//! token creator tự tạo (`job/start`) và secret khôi phục được SaaS trả kèm
+//! lúc listing (bản lưu SecretVault phía server, chỉ token cấp từ `CH-1249`
+//! trở đi) — cả hai đều nạp vào kho này để ghi đĩa dùng lại được.
 //!
 //! Format file `child-tokens.json` cạnh file phiên: envelope
 //! `{v, machine, blob}` trong đó `blob` là base64 của JSON mảng

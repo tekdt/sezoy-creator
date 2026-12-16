@@ -164,7 +164,12 @@ impl ChildToken {
     }
 }
 
-/// Thông tin một child token đã cấp (KHÔNG có secret — SaaS chỉ giữ hash).
+/// Thông tin một child token đã cấp. `CH-1249`: kèm secret đầy đủ
+/// `<id>.<secret>` **khi SaaS có bản lưu khôi phục được** trong SecretVault
+/// (AES-256-GCM bằng khoá suy từ pepper, ghi lúc cấp token) — chỉ trả cho
+/// caller đã xác thực bằng chính parent token qua envelope đã ký. Token cấp
+/// trước `CH-1249` chỉ còn hash phía SaaS ⇒ `token` là `None` (không khôi
+/// phục được, không đoán).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildTokenInfo {
     /// Định danh công khai của token.
@@ -181,6 +186,9 @@ pub struct ChildTokenInfo {
     pub created_at: String,
     /// Mốc dùng gần nhất, rỗng nếu chưa dùng.
     pub last_seen_at: String,
+    /// Secret đầy đủ `<id>.<secret>` nếu SaaS trả bản lưu khôi phục được
+    /// (`CH-1249`); `<id>` trong secret phải khớp `id` nếu không bị bỏ.
+    pub token: Option<Secret>,
 }
 
 /// Kết quả `/child-tokens`: danh sách token của client + quota hiện tại.
@@ -624,6 +632,19 @@ fn parse_child_token_list_payload(status: u16, p: &Value) -> Result<ChildTokenLi
                 if id.is_empty() {
                     return None;
                 }
+                // `CH-1249`: secret khôi phục được (nếu SaaS còn bản lưu
+                // trong SecretVault). Chỉ nhận khi phần `<id>` trước dấu
+                // `.` khớp đúng `child_token_id` — lệch nhau là dữ liệu
+                // hỏng/tráo, coi như không có secret.
+                let token = get_str(t, "child_token").and_then(|s| {
+                    let s = s.trim();
+                    let (tid, secret) = s.split_once('.')?;
+                    if tid == id && !secret.is_empty() {
+                        Some(Secret::new(s.to_string()))
+                    } else {
+                        None
+                    }
+                });
                 Some(ChildTokenInfo {
                     id,
                     label: get_str(t, "label").unwrap_or("").to_string(),
@@ -632,6 +653,7 @@ fn parse_child_token_list_payload(status: u16, p: &Value) -> Result<ChildTokenLi
                     bound_at: get_str(t, "bound_at").unwrap_or("").to_string(),
                     created_at: get_str(t, "created_at").unwrap_or("").to_string(),
                     last_seen_at: get_str(t, "last_seen_at").unwrap_or("").to_string(),
+                    token,
                 })
             })
             .collect();
@@ -749,7 +771,8 @@ pub fn issue_child_token<T: Transport>(
 }
 
 /// `POST /api/v1/child-tokens` — liệt kê child token của chính chủ
-/// `parent_token` (kèm trạng thái bind + quota, **không có secret**).
+/// `parent_token` (kèm trạng thái bind + quota; secret đầy đủ chỉ khi SaaS
+/// có bản lưu khôi phục được trong SecretVault, `CH-1249`).
 /// Response **vẫn verify envelope** trước parse (`OD-008`).
 pub fn list_child_tokens<T: Transport>(
     transport: &mut T,
@@ -1306,7 +1329,7 @@ mod tests {
     /// `CH-1245`: danh sách child token kèm bind + quota (parse, không verify).
     #[test]
     fn parse_child_token_list_reads_bound_and_quota() {
-        let raw = r#"{"payload":{"child_tokens":[{"child_token_id":"cid1","label":"USB khach A","status":"active","bound":true,"bound_at":"2026-12-01T00:00:00Z","created_at":"2026-11-01T00:00:00Z","last_seen_at":"2026-12-10T00:00:00Z"},{"child_token_id":"cid2","label":"","status":"active","bound":false,"created_at":"2026-12-01T00:00:00Z"}],"quota":{"used":2,"limit":20,"remaining":18},"kid":"saas-dev-r1"},"signature":"x"}"#;
+        let raw = r#"{"payload":{"child_tokens":[{"child_token_id":"cid1","label":"USB khach A","status":"active","bound":true,"bound_at":"2026-12-01T00:00:00Z","created_at":"2026-11-01T00:00:00Z","last_seen_at":"2026-12-10T00:00:00Z","child_token":"cid1.csecret1"},{"child_token_id":"cid2","label":"","status":"active","bound":false,"created_at":"2026-12-01T00:00:00Z","child_token":"lid.khopp"}],"quota":{"used":2,"limit":20,"remaining":18},"kid":"saas-dev-r1"},"signature":"x"}"#;
         let list = parse_child_token_list(200, raw).expect("hinh dang dung");
         assert_eq!(list.tokens.len(), 2);
         assert_eq!(list.tokens[0].id, "cid1");
@@ -1314,6 +1337,13 @@ mod tests {
         assert_eq!(list.tokens[0].bound_at, "2026-12-01T00:00:00Z");
         assert!(!list.tokens[1].bound);
         assert_eq!(list.tokens[1].bound_at, "");
+        // `CH-1249`: secret khôi phục được chỉ nhận khi `<id>` khớp; token
+        // lệch id (cid2 mang secret của id khác) bị coi như không có secret.
+        assert_eq!(
+            list.tokens[0].token.as_ref().map(|t| t.expose()),
+            Some("cid1.csecret1")
+        );
+        assert!(list.tokens[1].token.is_none());
         assert_eq!(
             list.quota,
             Some(Quota {

@@ -7,12 +7,12 @@ REM  va can toolchain cross). Script nay chi can `cargo`.
 REM
 REM    run.bat                    -> mo GUI (serve) o http://127.0.0.1:8765
 REM    run.bat help               -> chay `sezoy-creator help`
-REM    run.bat <lenh> [...]       -> cargo run --release -- <lenh> [...]
+REM    run.bat <lenh> [...]       -> build roi chay thang sezoy-creator.exe
 REM    run.bat gui                -> mo GUI (serve) o http://127.0.0.1:8765
 REM    run.bat test               -> cargo test (toan bo)
 REM    run.bat check              -> cargo fmt --check + clippy -D warnings + test
 REM    run.bat examples           -> liet ke example
-REM    run.bat ex <ten> [...]     -> cargo run --release --example <ten> -- [...]
+REM    run.bat ex <ten> [...]     -> build example roi chay thang file exe
 REM    run.bat --debug ...        -> dung profile debug
 REM ===========================================================================
 setlocal EnableExtensions EnableDelayedExpansion
@@ -59,8 +59,15 @@ if /I "%CMD%"=="examples" (
 if /I "%CMD%"=="ex" goto run_example
 if /I "%CMD%"=="example" goto run_example
 
-echo [run] cargo run %PROFILE% -- %CMD% %*
-cargo run %PROFILE% -- %CMD% %*
+REM CH-1249: build truoc roi chay thang exe. `cargo run` la wrapper — Ctrl+C
+REM lam cargo in loi "process didn't exit successfully ... 0xc000013a".
+echo [run] cargo build %PROFILE%
+cargo build %PROFILE% --bin sezoy-creator
+if errorlevel 1 ( echo [run:error] build failed & popd & exit /b 1 )
+set "EXE=%REPO%\target\debug\sezoy-creator.exe"
+if defined PROFILE set "EXE=%REPO%\target\release\sezoy-creator.exe"
+echo [run] "%EXE%" %CMD% %*
+"%EXE%" %CMD% %*
 set "RC=%ERRORLEVEL%"
 popd & exit /b %RC%
 
@@ -68,8 +75,13 @@ popd & exit /b %RC%
 set "NAME=%~1"
 if "%NAME%"=="" ( echo [run:error] missing example name. See: run.bat examples & popd & exit /b 2 )
 shift
-echo [run] cargo run %PROFILE% --example %NAME% -- %*
-cargo run %PROFILE% --example %NAME% -- %*
+echo [run] cargo build %PROFILE% --example %NAME%
+cargo build %PROFILE% --example %NAME%
+if errorlevel 1 ( echo [run:error] build failed & popd & exit /b 1 )
+set "EXEDIR=%REPO%\target\debug\examples"
+if defined PROFILE set "EXEDIR=%REPO%\target\release\examples"
+echo [run] "%EXEDIR%\%NAME%.exe" %*
+"%EXEDIR%\%NAME%.exe" %*
 set "RC=%ERRORLEVEL%"
 popd & exit /b %RC%
 :do_gui
@@ -88,12 +100,20 @@ REM vao (Check Asset van kiem hash ghim truoc khi dung).
 set "SEZOY_TOOLS=%REPO%\..\SEZOY\Tools\Bootloaders\ipxe_x86_64-sb"
 if exist "%SEZOY_TOOLS%\ipxe-shim.efi" if not exist "%SEZOY_ASSETS%\ipxe-shim.efi" copy /y "%SEZOY_TOOLS%\ipxe-shim.efi" "%SEZOY_ASSETS%\ipxe-shim.efi" >nul
 if exist "%SEZOY_TOOLS%\ipxe.efi" if not exist "%SEZOY_ASSETS%\ipxe.efi" copy /y "%SEZOY_TOOLS%\ipxe.efi" "%SEZOY_ASSETS%\ipxe.efi" >nul
-echo [run] GUI: http://%SEZOY_BIND%  - Ctrl+C to stop
+echo [run] GUI: http://%SEZOY_BIND%
 echo [run]   base=%SEZOY_BASE_URL% label=%SEZOY_LABEL% out=%SEZOY_OUT% res=%SEZOY_RES%
 echo [run]   assets=%SEZOY_ASSETS%
 dir /b "%SEZOY_ASSETS%" >nul 2>&1
 if errorlevel 1 echo [run]   WARNING: %SEZOY_ASSETS% is empty - wizard step 2 will report missing assets.
 set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS%"
-cargo run %PROFILE% -- %A%
-set "RC=%ERRORLEVEL%"
-popd & exit /b %RC%
+REM CH-1249: build truoc roi mo GUI trong cua so rieng (`start`). Nhan Ctrl+C
+REM ngay trong cua so SEZOY Creator (hoac dong cua so do) de dung — batch da
+REM thoat nen khong con loi cargo 0xc000013a, khong con hoi Terminate batch job.
+echo [run] cargo build %PROFILE%
+cargo build %PROFILE% --bin sezoy-creator
+if errorlevel 1 ( echo [run:error] build failed & popd & exit /b 1 )
+set "EXE=%REPO%\target\debug\sezoy-creator.exe"
+if defined PROFILE set "EXE=%REPO%\target\release\sezoy-creator.exe"
+echo [run] GUI window opening - press Ctrl+C (or close) in the SEZOY Creator window to stop it.
+start "SEZOY Creator" "%EXE%" %A%
+popd & exit /b 0

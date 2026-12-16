@@ -113,7 +113,7 @@
     "child_token_new": "创建新的子令牌",
     "child_bound": "已绑定",
     "signout_forget_confirm": "本机保存着 30 天登录会话。是否一并删除？删除后，下次启动 SEZOY Creator 必须重新登录。",
-    "err_child_token_unavailable": "此子令牌不是在本机创建的，无法在此重用。请改用新建子令牌。",
+    "err_child_token_unavailable": "此子令牌没有可恢复的密钥（CH-1249 之前签发），无法在此重用。请改用新建子令牌。",
     "auth_linux_weak": "注意（Linux）：存储文件由机器密钥保护，强度低于 Windows DPAPI。",
     "err_transport": "无法连接 SaaS 服务器。请检查网络后重试。",
     "err_http": "服务器返回 HTTP 错误。",

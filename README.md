@@ -62,7 +62,7 @@ Open the loopback address that `serve` prints, for example `http://127.0.0.1:876
 
 The **Account** menu (the hamburger button in the topbar) shows how many more devices your tenant quota allows, and has **Sign out**. On sign-out, if this machine holds a saved 30-day session that is still valid, creator asks whether to delete it too. Agree and the next Creator start forces a fresh sign-in. Decline and only the current session ends; the saved session stays. With no saved session, sign-out goes straight to the sign-in screen.
 
-Every child token of your parent token appears in the list and stays selectable. Reusing one needs its secret in this machine's encrypted local store: SaaS keeps only a hash of each token, so a secret issued on another machine cannot be recovered here. Picking such a token stops the job at start with a clear error; pick **Create a new child token** instead to issue a fresh token for the boot device.
+Every child token of your parent token appears in the list and stays selectable. When SaaS returns a recoverable copy of a token (sealed in its SecretVault at issue time, for tokens issued since CH-1249), the creator stores the secret in this machine's encrypted local store, so a token created on another machine can be reused here. Tokens issued before CH-1249 exist on SaaS as hashes only and cannot be recovered; picking one stops the job at start with a clear error, so pick **Create a new child token** for those.
 
 ## Use the CLI
 
