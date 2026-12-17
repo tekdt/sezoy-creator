@@ -163,6 +163,52 @@ pub struct HttpView<B: AuthBackend> {
     session_save: bool,
 }
 
+/// Quyết định dùng/xin-cấp token cho một job ghi đĩa (U3/U4).
+///
+/// * Kỹ thuật viên **chọn thẳng một token** ở STEP 4 (`choice` là `<id>`):
+///   luôn dùng lại token đó — kể cả token đã `bound_at`. Đây là đường ghi
+///   lại cho thiết bị cũ: cài lại Windows xoá phân vùng boot, USB hỏng/mất
+///   ⇒ ghi lại đúng child token cũ cho máy đã bind. Creator offline không
+///   kiểm được bo mạch đích nên lựa chọn tay của kỹ thuật viên là quyết
+///   định cuối (dropdown đã hiển thị trạng thái đã-bind để thấy rõ).
+/// * Mặc định (`choice` rỗng/`"new"`): job ghi đĩa vào `dich` ⇒ **dùng lại**
+///   token đã gắn với đúng đĩa đó (còn hiệu lực) thay vì xin SaaS cấp mới
+///   mỗi lần ghi; chưa có (hoặc đã thu hồi) ⇒ xin cấp mới. Đường tự động
+///   không bao giờ tự lấy token của đĩa khác.
+///
+/// Pure function trên dữ liệu kho đã biết — không gọi mạng, không đọc đĩa —
+/// để unit-test được toàn bộ luật reuse/mint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuyetDinhToken {
+    /// Xin SaaS cấp token mới (qua `parent_token`).
+    XinCapMoi,
+    /// Dùng lại token đã gắn với đĩa đích của job này.
+    DungLaiCuaDia,
+    /// Dùng lại token kỹ thuật viên đã chọn tay ở STEP 4.
+    DungLaiDaChon,
+}
+
+pub(crate) fn quyet_dinh_token(
+    choice: &str,
+    dich: Option<&str>,
+    stored_cua_dia: Option<&crate::childtokens::StoredChild>,
+    stored_da_chon: Option<&crate::childtokens::StoredChild>,
+) -> QuyetDinhToken {
+    let choice = choice.trim();
+    if !choice.is_empty() && choice != "new" {
+        let _ = stored_da_chon; // chon tay o STEP 4: luon ton trong (ke ca da bind)
+        return QuyetDinhToken::DungLaiDaChon;
+    }
+    if dich.is_some() {
+        if let Some(s) = stored_cua_dia {
+            if s.status != "revoked" {
+                return QuyetDinhToken::DungLaiCuaDia;
+            }
+        }
+    }
+    QuyetDinhToken::XinCapMoi
+}
+
 impl<B: AuthBackend> HttpView<B> {
     pub fn new(engine: AuthEngine<B>, spec: ClientSpec, out_dir: PathBuf) -> Self {
         HttpView {
@@ -462,16 +508,18 @@ impl<B: AuthBackend> HttpView<B> {
                 // `CH-1245`: lưu secret trên máy này (mã hoá theo máy) để
                 // kỹ thuật viên chọn lại token cũ ở bước 4 — SaaS chỉ giữ
                 // hash nên không lấy lại secret từ server được.
-                self.store_current_child(&label);
+                self.store_current_child(&label, None);
                 HttpResponse::json(200, &self.snapshot())
             }
             Err(e) => err_json_saas(&e),
         }
     }
 
-    /// Lưu child token hiện tại vào kho mã hoá trên máy (`CH-1245`). Lỗi lưu
+    /// Lưu child token hiện tại vào kho mã hoá trên máy (`CH-1245`); khi
+    /// job ghi đĩa thì gắn thêm `dich` (đĩa đích) để lần ghi sau vào đúng
+    /// đĩa đó dùng lại token này thay vì xin SaaS cấp mới (U3/U4). Lỗi lưu
     /// không chặn luồng chính — token vẫn dùng được cho lần ghi này.
-    fn store_current_child(&self, label: &str) {
+    fn store_current_child(&self, label: &str, dich: Option<&str>) {
         let (Some(tok), Some(id)) = (self.engine.child_token(), self.engine.child_token_id())
         else {
             return;
@@ -483,6 +531,9 @@ impl<B: AuthBackend> HttpView<B> {
                 id: id.to_string(),
                 label: label.to_string(),
                 token: tok.expose().to_string(),
+                target: dich.map(str::to_string),
+                status: "active".into(),
+                ..Default::default()
             },
         );
     }
@@ -511,6 +562,14 @@ impl<B: AuthBackend> HttpView<B> {
                     id: t.id.clone(),
                     label: t.label.clone(),
                     token: secret.expose().to_string(),
+                    // `target` khong ro tu listing — giu mapping dia cu
+                    // (`luu_token`/`hop_nhat`); `bound_at`/`status` cap
+                    // nhat tu SaaS: duong tu dong bo qua token da thu hoi,
+                    // dropdown STEP 4 hien trang thai da-bind cho ky thuat
+                    // vien khi chon tay ghi lai cho thiet bi cu (U3/U4).
+                    bound_at: t.bound_at.clone(),
+                    status: t.status.clone(),
+                    ..Default::default()
                 })
             })
             .collect();
@@ -566,47 +625,114 @@ impl<B: AuthBackend> HttpView<B> {
         HttpResponse::json(200, &v)
     }
 
-    /// Đảm bảo job ghi đĩa có child token + `sezoy-client.json` (`CH-1245`):
-    /// * `child_choice` vắng/`"new"` ⇒ **tự tạo child token mới** từ parent
-    ///   token (mặc định của dropdown bước 4), lưu secret vào kho máy.
-    /// * `child_choice=<id>` ⇒ dùng lại token đó: secret lấy từ kho mã hoá
-    ///   trên máy này (được nạp lúc listing, `CH-1249`); không có (token cũ
-    ///   trước `CH-1249` chỉ còn hash phía SaaS) ⇒ `409`
-    ///   `child_token_unavailable` thay vì ghi media không dùng được.
+    /// Đảm bảo job ghi đĩa có child token + `sezoy-client.json` (`CH-1245`; U3/U4 `CH-1264`):
+    /// * `dich = Some(drive_id)` (job ghi đĩa): mặc định **dùng lại** token đã gắn với
+    ///   đúng đĩa đó; chưa có/đã thu hồi ⇒ xin SaaS cấp mới và gắn token mới với đĩa.
+    /// * `dich = None` (job dựng cây portable): giữ hành vi cũ — mặc định xin cấp mới
+    ///   hoặc dùng token chọn tay; không gắn token với đĩa nào.
+    /// * Chọn tay token ở STEP 4 (`child_choice=<id>`) ⇒ **luôn dùng lại**
+    ///   token đó, kể cả đã `bound_at` — đường ghi lại cho thiết bị cũ khi
+    ///   cài lại Windows xoá phân vùng boot hoặc USB hỏng/mất (creator
+    ///   offline không kiểm được bo mạch đích; dropdown đã hiện nhãn
+    ///   đã-bind).
+    /// * `child_choice=<id>` ⇒ secret lấy từ kho mã hoá trên máy này (được nạp lúc
+    ///   listing, `CH-1249`); không có (token cũ trước `CH-1249` chỉ còn hash phía
+    ///   SaaS) ⇒ `409` `child_token_unavailable` thay vì ghi media không dùng được.
     /// Sau đó **tự ghi** `sezoy-client.json` vào out-dir — kỹ thuật viên
     /// không cần nút ghi config thủ công nữa.
-    fn ensure_child_for_job(&mut self, v: &Value) -> Result<(), HttpResponse> {
+    fn ensure_child_for_job(
+        &mut self,
+        v: &Value,
+        dich: Option<&str>,
+    ) -> Result<(), HttpResponse> {
         let choice = v
             .get("child_choice")
             .and_then(Value::as_str)
             .unwrap_or("new")
             .trim();
-        if choice.is_empty() || choice == "new" {
-            let label = self.engine.client_label().to_string();
-            self.engine
-                .exchange_child_token(&label)
-                .map_err(|e| err_json_saas(&e))?;
-            self.store_current_child(&label);
+        let khoa = crate::session::khoa_may();
+        let stored_cua_dia =
+            dich.and_then(|d| crate::childtokens::tim_theo_dich(khoa.as_ref(), d));
+        let stored_da_chon = if choice.is_empty() || choice == "new" {
+            None
         } else {
-            let already = self.engine.child_token().is_some()
-                && self.engine.child_token_id() == Some(choice);
-            if !already {
-                let k = crate::session::khoa_may();
-                match crate::childtokens::tim(k.as_ref(), choice) {
-                    Some(secret) => self
-                        .engine
-                        .set_child_token(Secret::new(secret))
-                        .map_err(|e| err_json_saas(&e))?,
-                    None => {
-                        return Err(err_json(
-                            409,
-                            "child_token_unavailable",
-                            "This child token cannot be reused on this machine because the server has no stored copy of its secret. Choose another child token or create a new one.",
-                        ))
+            crate::childtokens::tim_entry(khoa.as_ref(), choice)
+        };
+        match quyet_dinh_token(
+            choice,
+            dich,
+            stored_cua_dia.as_ref(),
+            stored_da_chon.as_ref(),
+        ) {
+            QuyetDinhToken::XinCapMoi => {
+                let label = self.engine.client_label().to_string();
+                self.engine
+                    .exchange_child_token(&label)
+                    .map_err(|e| err_json_saas(&e))?;
+                self.store_current_child(&label, dich);
+                self.ghi_config_cho_job()
+            }
+            QuyetDinhToken::DungLaiCuaDia => {
+                let s = stored_cua_dia.expect("quyet_dinh_token da kiem stored_cua_dia");
+                self.engine
+                    .set_child_token(Secret::new(s.token.clone()))
+                    .map_err(|e| err_json_saas(&e))?;
+                self.ghi_config_cho_job()
+            }
+            QuyetDinhToken::DungLaiDaChon => {
+                let already = self.engine.child_token().is_some()
+                    && self.engine.child_token_id() == Some(choice);
+                let secret = if already {
+                    self.engine.child_token().map(|s| s.expose().to_string())
+                } else {
+                    match crate::childtokens::tim(khoa.as_ref(), choice) {
+                        Some(secret) => {
+                            self.engine
+                                .set_child_token(Secret::new(secret.clone()))
+                                .map_err(|e| err_json_saas(&e))?;
+                            Some(secret)
+                        }
+                        None => {
+                            return Err(err_json(
+                                409,
+                                "child_token_unavailable",
+                                "This child token cannot be reused on this machine because the server has no stored copy of its secret. Choose another child token or create a new one.",
+                            ))
+                        }
                     }
+                };
+                // Job ghi dia dung lai token chon tay: ghi nhan gan ket voi
+                // dia dich de lan ghi sau vao dung dia nay dung lai duoc.
+                if let (Some(d), Some(secret)) = (dich, secret) {
+                    let _ = crate::childtokens::luu_token(
+                        khoa.as_ref(),
+                        crate::childtokens::StoredChild {
+                            id: choice.to_string(),
+                            label: stored_da_chon
+                                .as_ref()
+                                .map(|e| e.label.clone())
+                                .unwrap_or_default(),
+                            token: secret,
+                            target: Some(d.to_string()),
+                            bound_at: stored_da_chon
+                                .as_ref()
+                                .map(|e| e.bound_at.clone())
+                                .unwrap_or_default(),
+                            status: stored_da_chon
+                                .as_ref()
+                                .map(|e| e.status.clone())
+                                .unwrap_or_default(),
+                        },
+                    );
                 }
+                self.ghi_config_cho_job()
             }
         }
+    }
+
+    /// Ghi `sezoy-client.json` từ token hiện tại của engine vào out-dir
+    /// (phần cuối của [`Self::ensure_child_for_job`]).
+    fn ghi_config_cho_job(&mut self) -> Result<(), HttpResponse> {
         let cfg = self
             .engine
             .client_config(&self.spec)
@@ -1026,7 +1152,7 @@ impl<B: AuthBackend> HttpView<B> {
         };
         // `CH-1245`: media phải mang child token — tự tạo (hoặc dùng lại theo
         // dropdown bước 4) + tự ghi `sezoy-client.json` trước khi lắp cây.
-        if let Err(r) = self.ensure_child_for_job(v) {
+        if let Err(r) = self.ensure_child_for_job(v, None) {
             return r;
         }
         // `OD-190`: asset iPXE (ipxe.lkrn/shim/grub) da GHIM HASH trong
@@ -1192,10 +1318,11 @@ impl<B: AuthBackend> HttpView<B> {
             }
             list.push((format!("/{name}"), data));
         }
-        // `CH-1245`: tự tạo/dùng lại child token + ghi `sezoy-client.json`
-        // TRƯỚC khi chụp `auth` cho media — sau mọi cổng an toàn ở trên,
-        // trước `lap` để autoexec.ipxe mang đúng token sẽ ghi đĩa.
-        if let Err(r) = self.ensure_child_for_job(v) {
+        // `CH-1245`/`CH-1264`: dùng lại token của đúng đĩa đích (hoặc xin
+        // SaaS cấp mới gắn với đĩa) + ghi `sezoy-client.json` TRƯỚC khi chụp
+        // `auth` cho media — sau mọi cổng an toàn ở trên, trước `lap` để
+        // autoexec.ipxe mang đúng token sẽ ghi đĩa.
+        if let Err(r) = self.ensure_child_for_job(v, Some(&dev.id)) {
             return r;
         }
         // Nội dung ESP do `mediabuild` lắp: grub.cfg HAI NHÁNH lúc chạy
@@ -3173,5 +3300,86 @@ mod tests {
         ));
         assert_eq!(r.status, 403);
         assert_eq!(body_json(&r)["error"], "csrf");
+    }
+
+    // --- U3/U4 (`CH-1264`): quyet dinh token theo dia dich ---
+
+    fn stored(id: &str, dich: Option<&str>, bound_at: &str, status: &str) -> crate::childtokens::StoredChild {
+        crate::childtokens::StoredChild {
+            id: id.into(),
+            label: String::new(),
+            token: format!("{id}.secret"),
+            target: dich.map(str::to_string),
+            bound_at: bound_at.into(),
+            status: status.into(),
+        }
+    }
+
+    #[test]
+    fn token_cua_dia_duoc_dung_lai_mac_dinh_khong_mint_moi() {
+        // Ghi dia lan 2 vao dung dia cu: dung lai token da gan, khong xin
+        // SaaS cap moi (tron quota + phinh kho nhu hanh vi cu).
+        let cua_dia = stored("cid1", Some("USB-001"), "", "active");
+        assert_eq!(
+            quyet_dinh_token("new", Some("USB-001"), Some(&cua_dia), None),
+            QuyetDinhToken::DungLaiCuaDia
+        );
+        // Token cua dia da bind (da boot tren may dich) van dung lai cho
+        // dung dia do.
+        let da_bind = stored("cid1", Some("USB-001"), "2026-12-01T00:00:00Z", "active");
+        assert_eq!(
+            quyet_dinh_token("", Some("USB-001"), Some(&da_bind), None),
+            QuyetDinhToken::DungLaiCuaDia
+        );
+    }
+
+    #[test]
+    fn chua_co_token_cho_dia_thi_xin_cap_moi() {
+        assert_eq!(
+            quyet_dinh_token("new", Some("USB-002"), None, None),
+            QuyetDinhToken::XinCapMoi
+        );
+        // Token cua dia da bi thu hoi -> xin cap moi thay vi dung lai.
+        let revoked = stored("cid1", Some("USB-001"), "", "revoked");
+        assert_eq!(
+            quyet_dinh_token("new", Some("USB-001"), Some(&revoked), None),
+            QuyetDinhToken::XinCapMoi
+        );
+        // Cay portable (khong dia dich): giu hanh vi cu — xin cap moi.
+        let bat_ky = stored("cid1", Some("USB-001"), "", "active");
+        assert_eq!(
+            quyet_dinh_token("new", None, Some(&bat_ky), None),
+            QuyetDinhToken::XinCapMoi
+        );
+    }
+
+    #[test]
+    fn chon_tay_o_step4_luon_dung_lai_token_ke_ca_da_bind() {
+        // Ghi lai cho thiet bi cu (owner): cai lai Windows xoa phan vung
+        // boot, USB hong/mat — ky thuat vien chon tay dung child token cu
+        // (da `bound_at`) o STEP 4 de ghi lai cho may da bind. Creator
+        // offline khong kiem duoc bo mach dich nen chon tay luon duoc ton
+        // trong, du dia dich khac dia token duoc cap lan dau.
+        let da_bind_dia_khac = stored("cid1", Some("USB-001"), "2026-12-01T00:00:00Z", "active");
+        assert_eq!(
+            quyet_dinh_token("cid1", Some("USB-002"), None, Some(&da_bind_dia_khac)),
+            QuyetDinhToken::DungLaiDaChon
+        );
+        // Chon tay token chua bind -> dung lai binh thuong.
+        let chua_bind = stored("cid1", Some("USB-001"), "", "active");
+        assert_eq!(
+            quyet_dinh_token("cid1", Some("USB-002"), None, Some(&chua_bind)),
+            QuyetDinhToken::DungLaiDaChon
+        );
+        // Dung dia dich da dang ky -> dung lai.
+        assert_eq!(
+            quyet_dinh_token("cid1", Some("USB-001"), None, Some(&da_bind_dia_khac)),
+            QuyetDinhToken::DungLaiDaChon
+        );
+        // Cay portable (khong dia dich): chon tay van dung lai.
+        assert_eq!(
+            quyet_dinh_token("cid1", None, None, Some(&da_bind_dia_khac)),
+            QuyetDinhToken::DungLaiDaChon
+        );
     }
 }
