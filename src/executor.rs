@@ -371,7 +371,7 @@ fn exec_action(
                     "-l".to_string(),
                     efi.clone(),
                 ];
-                return run(&cmd).map_err(|s| ExecError::CommandFailed {
+                return run(&cmd).map(|_| ()).map_err(|s| ExecError::CommandFailed {
                     command: cmd.join(" "),
                     status: s,
                 });

@@ -1686,6 +1686,7 @@ fn cmd_ghi_dia(
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
         match sezoy_creator::job::tao_boot_entry_sau_khi_chep(
             &mount,
             timeout,

@@ -368,6 +368,8 @@ where
         // `OD-173`: chep xong moi tao BOOT ENTRY — entry tro toi file vua chep.
         // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
         // `{bootmgr} path`). Chay qua `executor` de dung chung ba lop chot.
+        // Linux: entry do nhanh efibootmgr cua executor tao (khong qua day).
+        #[cfg(not(target_os = "linux"))]
         if let Err(e) =
             tao_boot_entry_sau_khi_chep(mount, yc.boot_timeout_seconds, yc.arch, yc.firmware)
         {
