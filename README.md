@@ -125,6 +125,8 @@ bash build.sh
 
 The scripts check for the toolchains they need and install what is missing. The Linux binaries are fully static musl builds with no interpreter and no dynamic libraries, so the `.deb` packages declare no `Depends` and run on any Debian-family release whatever its glibc version. [BUILD.md](BUILD.md) covers the options, why zig and musl, and how the `.deb` packages are assembled.
 
+To build on the repository itself, use the **Build worker** GitHub Actions workflow (`.github/workflows/build-worker.yml`): open the **Actions** tab, choose **Build worker**, and click **Run workflow**. Leaving `release_tag` empty builds all 9 products and keeps them as downloadable artifacts without publishing a release. Pushing a `vX.Y.Z` tag, or filling `release_tag` with that tag when running the workflow, also publishes a GitHub release with the 9 files and `SHA256SUMS.txt` under the same name as the tag.
+
 ## Limits to know
 
 - The web UI listens on loopback only. Put something else in front of it before you expose it to anyone else; creator does not open itself to the network.

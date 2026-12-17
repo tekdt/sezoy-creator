@@ -112,3 +112,33 @@ Với binary musl thô (không cài), chỉ cần `chmod +x` rồi chạy.
 
 `i686` (Windows `.exe`) và `i386` (`.deb`) là **cùng một kiến trúc 32-bit x86**,
 chỉ khác quy ước tên gọi của Windows và Debian.
+
+## 7. Worker build tự động (GitHub Actions)
+
+File `.github/workflows/build-worker.yml` build đủ 9 sản phẩm ngay trên repo, không
+cần máy cá nhân:
+
+- **Job `windows`** (`windows-latest`): tự cài LLVM/clang và toolset MSVC ARM64
+  nếu thiếu, rồi chạy `build.bat --windows-only` ra 3 file `.exe`.
+- **Job `linux`** (`ubuntu-latest`): chạy `build.sh` ra 3 binary Linux musl tĩnh
+  cộng 3 gói `.deb`; `verify_static` trong script chặn binary link nhầm glibc.
+- Mỗi job đẩy bộ sản phẩm của mình lên tab **Actions** của repo (artifact
+  `creator-windows`, `creator-linux`, giữ 30 ngày).
+
+Có hai cách chạy:
+
+1. **Chạy tay (không phát hành release):** vào tab **Actions**, chọn **Build
+   worker**, bấm **Run workflow**, để trống ô `release_tag`. Kết quả là artifact
+   để tải về kiểm thử. Đây là cách dùng khi chưa muốn phát hành.
+2. **Phát hành release:** đẩy tag `vX.Y.Z` (ví dụ `git tag v0.1.0 && git push
+   origin v0.1.0`) hoặc bấm **Run workflow** và điền `release_tag` đúng bằng
+   `vX.Y.Z`. Job `release` kiểm đủ 9 sản phẩm, tạo `SHA256SUMS.txt`, rồi tạo
+   (hoặc cập nhật) GitHub Release với tên trùng khít tag.
+
+Lưu ý:
+
+- Tag/release phải là `vX.Y.Z` và khớp `version` trong `Cargo.toml`; workflow
+  không tự sửa số phiên bản.
+- Release chỉ dùng `secrets.GITHUB_TOKEN` có sẵn của Actions, không cần thêm
+  secret nào trong repo.
+- Mỗi lần chạy một nhóm `build-worker-<ref>`, không huỷ lần đang chạy dở.

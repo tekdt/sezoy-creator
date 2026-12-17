@@ -125,6 +125,8 @@ bash build.sh
 
 Script tự kiểm và tự cài toolchain còn thiếu. Binary Linux là bản musl tĩnh hoàn toàn (không interpreter, không thư viện động) nên gói `.deb` không khai báo `Depends` và chạy trên mọi bản phát hành họ Debian bất kể phiên bản glibc. Chi tiết các tuỳ chọn, lý do chọn zig và musl, cách đóng gói `.deb` nằm ở [BUILD.md](BUILD.md).
 
+Muốn build ngay trên repo, dùng worker **Build worker** của GitHub Actions (`.github/workflows/build-worker.yml`): mở tab **Actions**, chọn **Build worker**, bấm **Run workflow**. Để trống ô `release_tag` thì worker build đủ 9 sản phẩm và giữ thành artifact để tải về, không phát hành release. Đẩy tag `vX.Y.Z`, hoặc bấm **Run workflow** và điền `release_tag` đúng bằng `vX.Y.Z`, thì worker phát hành thêm GitHub Release gồm 9 file và `SHA256SUMS.txt`, tên release trùng khít tag.
+
 ## Giới hạn cần biết
 
 - Giao diện web chỉ nghe trên loopback. Muốn người khác truy cập phải đặt sau cơ chế khác, creator không tự mở ra mạng.

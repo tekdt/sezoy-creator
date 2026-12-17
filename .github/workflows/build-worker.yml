@@ -1,0 +1,163 @@
+name: Build worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Publish a GitHub release with this tag (for example v0.1.0). Leave empty to only build and upload artifacts."
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows EXE (amd64/i386/arm64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure LLVM clang (needed for the arm64 ring build)
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $llvm 'clang.exe'))) {
+            Write-Host 'clang not found, installing LLVM via Chocolatey'
+            choco install llvm -y --no-progress
+          }
+          if (Test-Path (Join-Path $llvm 'clang.exe')) {
+            $env:PATH = "$llvm;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $llvm
+          }
+          clang --version
+
+      - name: Ensure MSVC ARM64 toolset
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -property installationPath
+          if (-not $vs) { throw 'Visual Studio installation not found' }
+          $pattern = Join-Path $vs 'VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe'
+          $arm64 = Get-ChildItem $pattern -ErrorAction SilentlyContinue
+          if (-not $arm64) {
+            Write-Host 'MSVC ARM64 toolset missing, installing via VS Installer'
+            $setup = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+            & $setup modify --installPath "$vs" --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 --quiet --norestart --nocache
+            if ($LASTEXITCODE -ne 0) { throw "VS Installer exited with $LASTEXITCODE" }
+            $arm64 = Get-ChildItem $pattern -ErrorAction SilentlyContinue
+            if (-not $arm64) { throw 'MSVC ARM64 toolset still missing after install' }
+          }
+          Write-Host "MSVC ARM64: $($arm64[0].FullName)"
+
+      - name: Build Windows EXEs
+        shell: cmd
+        run: build.bat --windows-only
+
+      - name: List artifacts
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Select-Object Name, Length
+          Get-FileHash dist\* -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: creator-windows
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  linux:
+    name: Linux musl + .deb (amd64/i386/arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Linux binaries and .deb packages
+        run: bash build.sh
+
+      - name: List artifacts
+        run: |
+          ls -l dist
+          (cd dist && sha256sum *)
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: creator-linux
+          path: |
+            dist/sezoy-creator-linux-*
+            dist/sezoy-creator_*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish release
+    needs: [windows, linux]
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: creator-windows
+          path: dist
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: creator-linux
+          path: dist
+
+      - name: Check all 9 products are present
+        run: |
+          set -euo pipefail
+          exe=$(ls dist/sezoy-creator-windows-*.exe 2>/dev/null | wc -l)
+          linux=$(ls dist/sezoy-creator-linux-* 2>/dev/null | wc -l)
+          deb=$(ls dist/sezoy-creator_*.deb 2>/dev/null | wc -l)
+          echo "exe=$exe linux=$linux deb=$deb"
+          [ "$exe" -eq 3 ] && [ "$linux" -eq 3 ] && [ "$deb" -eq 3 ]
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: creator-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+          fi
