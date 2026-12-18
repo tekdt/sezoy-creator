@@ -41,6 +41,26 @@ pub enum TableKind {
     Gpt { entries: u32 },
 }
 
+/// Loại phân vùng đã biết (`CH-1301`) — đủ để selector ghi ké nhận diện ESP/
+/// BIOS Boot/active **theo type thật**, không theo thứ tự hay dung lượng lớn nhất.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PartKind {
+    /// Chưa đọc được type (enumerator cũ/JSON cũ) — selector phải từ chối
+    /// các ô cần type, không đoán.
+    #[default]
+    Unknown,
+    /// ESP: GPT `C12A7328-...` hoặc MBR `0xEF`.
+    Esp,
+    /// GPT BIOS Boot (`21686148-...`, `0xEF02` trong ghi chú GRUB).
+    BiosBoot,
+    /// GPT Microsoft Reserved (`E3C9E316-...`) — không bao giờ là đích ghi ké.
+    Msr,
+    /// Basic Data (GPT `EBD0A0A2-...`, MBR `0x07`/`0x0B`/`0x0C`/`0x0E`...).
+    BasicData,
+    /// Type khác (Linux `0x83`/GPT Linux, HFS+, ...).
+    Other,
+}
+
 /// Một phân vùng đang có.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExistingPartition {
@@ -49,6 +69,12 @@ pub struct ExistingPartition {
     pub size: u64,
     /// 0-based: GPT entry index, hoặc MBR slot 0..3.
     pub index: u32,
+    /// Loại phân vùng theo type GUID/byte thật (`CH-1301`).
+    #[serde(default)]
+    pub kind: PartKind,
+    /// Cờ boot/active của entry MBR (`0x80`); GPT luôn `false`.
+    #[serde(default)]
+    pub active: bool,
 }
 
 /// Ảnh chụp thiết bị đích **tại thời điểm đánh giá**.
@@ -88,6 +114,10 @@ pub struct DeviceSnapshot {
     /// được (`device::Refusal::NoMountedVolume`).
     #[serde(default)]
     pub mounted: Vec<MountedVolume>,
+    /// Kích thước sector (byte) đo từ HĐH (`CH-1301`); `0` = chưa đo.
+    /// Ghi toàn đĩa hiện chỉ hỗ trợ 512.
+    #[serde(default)]
+    pub sector_size: u64,
 }
 
 /// Volume đã gắn trên một đĩa — đủ để `device::plan_write(Intent::Sidecar)`
@@ -101,6 +131,11 @@ pub struct MountedVolume {
     /// Nhãn đọc được (rỗng nếu không có).
     #[serde(default)]
     pub label: String,
+    /// Offset byte của phân vùng chứa volume này (`CH-1301`) — khoá nối với
+    /// `ExistingPartition` để biết volume nằm trên ESP/active/thường.
+    /// `0` = chưa đo (JSON cũ) ⇒ selector theo type sẽ không nối được.
+    #[serde(default)]
+    pub offset: u64,
 }
 
 /// Cái Creator có thể làm trên thiết bị này.
@@ -217,16 +252,40 @@ pub fn largest_free_run(dev: &DeviceSnapshot) -> u64 {
     best
 }
 
-/// Volume đã gắn **tốt nhất** để ghi ké: chỗ trống lớn nhất và ≥ ngưỡng tối
-/// thiểu. `None` ⇒ không ghi ké được.
+/// Volume đã gắn **tốt nhất** để ghi ké cho firmware đích (`CH-1301`).
 ///
-/// Dùng chung cho `assess` và tầng HTTP, nên hai bên không thể lệch nhau.
-pub fn best_sidecar_volume(dev: &DeviceSnapshot) -> Option<&MountedVolume> {
-    dev.mounted
+/// Nối volume với phân vùng **theo offset** rồi ủy quyền cho selector duy nhất
+/// [`crate::device::pick_sidecar_volume`] — `assess`, HTTP và `writer` không thể
+/// chọn ba volume khác nhau nữa. `firmware` quyết định luật: BIOS ⇒ partition
+/// active; UEFI/Linux ⇒ ESP; UEFI/Windows ⇒ trống nhất (đường BCD đã đo).
+/// Kiểm dung lượng chính xác theo payload nằm ở `device::plan_write`.
+pub fn best_sidecar_volume_fw(
+    dev: &DeviceSnapshot,
+    firmware: crate::bootplan::Firmware,
+) -> Option<&MountedVolume> {
+    let vols: Vec<crate::device::Volume> = dev
+        .mounted
         .iter()
-        .filter(|v| !v.mount.trim().is_empty())
-        .max_by_key(|v| v.free_bytes)
-        .filter(|v| v.free_bytes >= BOOT_PARTITION_BYTES)
+        .map(|v| {
+            let p = dev.partitions.iter().find(|p| p.offset == v.offset);
+            crate::device::Volume {
+                mount: v.mount.clone(),
+                size_bytes: p.map(|p| p.size).unwrap_or(0),
+                free_bytes: v.free_bytes,
+                offset: v.offset,
+                kind: p.map(|p| p.kind).unwrap_or_default(),
+                active: p.map(|p| p.active).unwrap_or(false),
+                index: p.map(|p| p.index).unwrap_or(u32::MAX),
+            }
+        })
+        .collect();
+    let picked = crate::device::pick_sidecar_volume(&vols, firmware)?;
+    dev.mounted.iter().find(|v| v.mount == picked.mount)
+}
+
+/// Như trên với firmware mặc định UEFI (đường `assess()` chưa biết firmware đích).
+pub fn best_sidecar_volume(dev: &DeviceSnapshot) -> Option<&MountedVolume> {
+    best_sidecar_volume_fw(dev, crate::bootplan::Firmware::Uefi)
 }
 
 /// **Hàm đánh giá chính.** Hàm thuần: cùng đầu vào ⇒ cùng kết luận.
@@ -254,10 +313,11 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
                 options,
             };
         }
-        detail.push(format!(
-            "No mounted volume has >= {} MB free (needed for ESP + `.iso`).",
-            BOOT_PARTITION_BYTES / 1048576
-        ));
+        detail.push(
+            "No mounted volume matches the sidecar rules for the target firmware \
+             (UEFI: ESP on Linux / largest on Windows; BIOS: active MBR partition)."
+                .to_string(),
+        );
         return Assessment {
             verdict: Verdict::Impossible(
                 "not enough space for a sidecar write; and partitions on the system disk must not be deleted".to_string(),
@@ -394,7 +454,7 @@ mod tests {
     use super::*;
 
     fn part(offset: u64, size: u64, index: u32) -> ExistingPartition {
-        ExistingPartition {
+        ExistingPartition { kind: crate::assess::PartKind::Unknown, active: false, 
             offset,
             size,
             index,
@@ -403,7 +463,7 @@ mod tests {
 
     /// Đĩa trắng 32 GB.
     fn blank() -> DeviceSnapshot {
-        DeviceSnapshot {
+        DeviceSnapshot { sector_size: 0, 
             id: "BLANK".into(),
             path: r"\\.\PhysicalDrive5".into(),
             size: 32 * 1024 * 1024 * 1024,
@@ -505,7 +565,7 @@ mod tests {
     /// Đây là lý do `NonDestructive` phải xét **cả** slot **và** chỗ vật lý.
     #[test]
     fn slots_without_space_is_destructive() {
-        let d = DeviceSnapshot {
+        let d = DeviceSnapshot { sector_size: 0, 
             id: "3547b724-89e6-407e-a537-b02ac9f20a3e".into(),
             path: r"\\.\PhysicalDrive1".into(),
             size: 30_765_219_840,
@@ -620,7 +680,7 @@ mod tests {
             system_disk: true,
             table: TableKind::Gpt { entries: 128 },
             partitions: vec![part(1 << 20, 100 << 20, 0)],
-            mounted: vec![MountedVolume {
+            mounted: vec![MountedVolume { offset: 0, 
                 mount: r"C:\\".into(),
                 free_bytes: 500 * 1024 * 1024,
                 label: "Windows".into(),

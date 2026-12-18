@@ -1638,7 +1638,10 @@ fn cmd_ghi_dia(
                 format!("{m}\\")
             }
             None => {
-                let Some(vol) = sezoy_creator::assess::best_sidecar_volume(&dev) else {
+                let Some(vol) = sezoy_creator::assess::best_sidecar_volume_fw(
+                    &dev,
+                    target.firmware,
+                ) else {
                     eprintln!("[build-media] system disk has no volume with enough free space for sidecar writing (use --vol <X:> in lab)");
                     return ExitCode::from(2);
                 };
@@ -1699,6 +1702,33 @@ fn cmd_ghi_dia(
             Err(e) => {
                 eprintln!("[build-media] boot entry: {e}");
                 return ExitCode::from(1);
+            }
+        }
+        // `CH-1301` (Linux): truoc day CLI ghi ke tren Linux chep file xong
+        // bao PASS ma khong tao entry. Gio tao that voi so ESP da do.
+        #[cfg(target_os = "linux")]
+        {
+            let partition = dev
+                .partitions
+                .iter()
+                .find(|p| p.kind == sezoy_creator::assess::PartKind::Esp)
+                .map(|p| p.index + 1)
+                .unwrap_or(0);
+            match sezoy_creator::job::tao_boot_entry_linux_sau_khi_chep(
+                &dev.path,
+                &mount,
+                timeout,
+                Some(target.arch),
+                Some(target.firmware),
+                partition,
+            ) {
+                Ok(()) => {
+                    println!("PASS boot-entry  {mount}  (efibootmgr -d {} -p {partition} timeout={timeout}s)", dev.path)
+                }
+                Err(e) => {
+                    eprintln!("[build-media] boot entry: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
         return ExitCode::SUCCESS;
@@ -1767,6 +1797,7 @@ fn cmd_ghi_dia(
         device_bi_de_assign_ky_tu: None,
         core_img: core_img.as_deref(),
         boot_img_440: boot_img_440.as_deref(),
+        sector_size: dev.sector_size,
     };
     println!(
         "writing disk {} ({} B) table={:?} datafs={:?}",

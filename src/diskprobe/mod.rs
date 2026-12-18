@@ -63,6 +63,11 @@ pub struct RawPartition {
     /// Chỉ số 0-based (GPT entry / MBR slot). Không dùng để quyết định an toàn;
     /// chỉ để hiển thị và đối chiếu.
     pub index: u32,
+    /// Loại theo type GUID/byte thật (`CH-1301`) — khoá nối để selector ghi ké
+    /// nhận diện ESP/BIOS Boot thay vì đoán theo thứ tự/dung lượng.
+    pub kind: crate::assess::PartKind,
+    /// Entry MBR mang cờ active `0x80` (GPT: luôn `false`).
+    pub active: bool,
 }
 
 /// Một phân vùng **đã gắn** trên đĩa — đầu vào của chế độ `Sidecar` (`OD-171`).
@@ -115,6 +120,8 @@ pub struct RawDisk {
     /// Volume **đã gắn** của đĩa này (`OD-171`). Rỗng hợp lệ (Linux chưa
     /// gắn gì). `assess` dùng nó để biết ghi ké được vào đâu.
     pub volumes: Vec<RawVolume>,
+    /// Kích thước sector logic (byte); `0` = không đo được (`CH-1301`).
+    pub sector_size: u64,
 }
 
 /// Định danh **ổn định** của thiết bị, theo thứ tự ưu tiên:
@@ -149,6 +156,8 @@ pub fn snapshot_from_raw(raw: &RawDisk) -> DeviceSnapshot {
             offset: p.offset,
             size: p.size,
             index: p.index,
+            kind: p.kind,
+            active: p.active,
         })
         .collect();
     partitions.sort_by_key(|p| p.offset);
@@ -183,8 +192,10 @@ pub fn snapshot_from_raw(raw: &RawDisk) -> DeviceSnapshot {
                 mount: v.mount.clone(),
                 free_bytes: v.free_bytes,
                 label: v.label.clone(),
+                offset: v.offset,
             })
             .collect(),
+        sector_size: raw.sector_size,
     }
 }
 
@@ -278,6 +289,8 @@ mod tests {
             offset,
             size,
             index,
+            kind: crate::assess::PartKind::Unknown,
+            active: false,
         }
     }
 
@@ -316,6 +329,7 @@ mod tests {
             vendor: Some("Kingston".into()),
             model: Some("DataTraveler 2.0".into()),
             volumes: Vec::new(),
+            sector_size: 512,
         }
     }
 

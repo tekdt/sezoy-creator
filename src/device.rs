@@ -43,6 +43,65 @@ pub struct Volume {
     /// Điểm gắn kết (`D:\`, `/mnt/x`). Rỗng ⇒ chưa gắn.
     pub mount: String,
     pub size_bytes: u64,
+    /// Chỗ trống đo được trong volume (`CH-1301`); `0` = chưa đo thì dùng
+    /// `size_bytes` làm xấp xỉ khi chọn (`free` ở các đường cũ vẫn nằm đây).
+    pub free_bytes: u64,
+    /// Offset byte của phân vùng trên đĩa — khoá nối type/active.
+    pub offset: u64,
+    /// Loại phân vùng theo type thật (ESP/BIOS Boot/...).
+    pub kind: crate::assess::PartKind,
+    /// Entry MBR có cờ active (`0x80`).
+    pub active: bool,
+    /// Chỉ số phân vùng 0-based (GPT entry/MBR slot); `u32::MAX` = chưa đo.
+    /// `efibootmgr -p` cần số này + 1.
+    pub index: u32,
+}
+
+impl Volume {
+    /// Chỗ trống hiệu dụng để so với payload: ưu tiên số đo `free` thật.
+    pub fn effective_free(&self) -> u64 {
+        if self.free_bytes > 0 {
+            self.free_bytes
+        } else {
+            self.size_bytes
+        }
+    }
+}
+
+/// **Selector ghi ké duy nhất** (`CH-1301`) — ba tầng trước đây chọn ba volume
+/// khác nhau (đầu tiên đủ lớn / tổng lớn nhất / trống nhất).
+///
+/// Luật theo firmware đích + nền host:
+///
+/// * **Legacy BIOS**: volume trên phân vùng **active** (`0x80`, chỉ MBR).
+///   GPT không có active ⇒ không có ứng viên ⇒ từ chối, không đoán theo dung lượng.
+/// * **UEFI trên Linux**: volume trên phân vùng **ESP** (GPT ESP GUID / MBR
+///   `0xEF`) — `efibootmgr` trỏ firmware thẳng vào file trên ESP (FAT).
+/// * **UEFI trên Windows**: đường BCD đã đo (`OD-174`) chép lên volume hệ thống
+///   rồi `{fwbootmgr}` entry trỏ qua BCD ⇒ chọn volume trống nhất. ESP Windows
+///   thường **không có ký tự ổ** nên không nằm trong danh sách này — ép chọn ESP
+///   sẽ làm hỏng đường đã đo. Hạn chế này ghi rõ ở đây, không lặng lẽ.
+pub fn pick_sidecar_volume(
+    vols: &[Volume],
+    firmware: crate::bootplan::Firmware,
+) -> Option<&Volume> {
+    let mounted: Vec<&Volume> = vols.iter().filter(|v| !v.mount.trim().is_empty()).collect();
+    let cand: Vec<&Volume> = match firmware {
+        crate::bootplan::Firmware::Bios => {
+            mounted.into_iter().filter(|v| v.active).collect()
+        }
+        crate::bootplan::Firmware::Uefi => {
+            if cfg!(target_os = "linux") {
+                mounted
+                    .into_iter()
+                    .filter(|v| v.kind == crate::assess::PartKind::Esp)
+                    .collect()
+            } else {
+                mounted
+            }
+        }
+    };
+    cand.into_iter().max_by_key(|v| v.effective_free())
 }
 
 /// Thông tin thiết bị đích — do tầng liệt kê của hệ điều hành cung cấp.
@@ -66,6 +125,9 @@ pub struct Device {
     /// lên nó đều bị từ chối cứng.
     pub system_disk: bool,
     pub volumes: Vec<Volume>,
+    /// Kích thước sector đo từ HĐH (`CH-1301`); `0` = chưa đo. Ghi toàn đĩa
+    /// chỉ hỗ trợ 512 (toàn bộ LBA/GPT của `mediapipe` neo ở 512).
+    pub sector_size: u64,
 }
 
 /// Người dùng muốn ghi kiểu gì.
@@ -129,6 +191,12 @@ pub enum Refusal {
     /// được cho phép tường minh. Mặc định ở mọi đường là từ chối — không ai
     /// được chạm boot/đĩa của máy Creator đang chạy.
     SystemDiskSidecarNotAllowed,
+    /// `CH-1301`: ghi ké Legacy BIOS trên host **Linux** chưa có đường tạo boot
+    /// entry (`efibootmgr` chỉ cho UEFI; đo cluster/FIEMAP chưa nối) — từ chối
+    /// **trước khi chép file**, thay vì chép xong mới lỗi/không entry.
+    LegacySidecarUnsupported,
+    /// `CH-1301`: ghi toàn đĩa lên thiết bị sector khác 512 chưa được hỗ trợ.
+    UnsupportedSectorSize { size: u64 },
 }
 
 impl core::fmt::Display for Refusal {
@@ -163,6 +231,14 @@ impl core::fmt::Display for Refusal {
                 f,
                 "REFUSED: sidecar write to the RUNNING SYSTEM DISK — allowed only when the operator passes --allow-system-disk-sidecar (VM/lab use only). No one may touch the Creator machine boot."
             ),
+            Refusal::LegacySidecarUnsupported => write!(
+                f,
+                "REFUSED: a legacy BIOS sidecar boot entry is not supported on Linux yet (no ESP/BCD path; cluster mapping not implemented) — nothing was written"
+            ),
+            Refusal::UnsupportedSectorSize { size } => write!(
+                f,
+                "REFUSED: device sector size is {size} B — whole-device writing supports 512 B sectors only (nothing was written)"
+            ),
         }
     }
 }
@@ -179,6 +255,8 @@ impl Refusal {
             Refusal::TooSmall { .. } => "too_small",
             Refusal::NoMountedVolume => "no_mounted_volume",
             Refusal::SystemDiskSidecarNotAllowed => "system_disk_sidecar_not_allowed",
+            Refusal::LegacySidecarUnsupported => "legacy_sidecar_unsupported",
+            Refusal::UnsupportedSectorSize { .. } => "unsupported_sector_size",
         }
     }
 }
@@ -272,6 +350,12 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
             if !req.device.removable {
                 return Err(Refusal::NotRemovable);
             }
+            // --- 3b. Sector khác 512 ⇒ chưa hỗ trợ (`CH-1301`) ----------
+            if req.device.sector_size != 0 && req.device.sector_size != 512 {
+                return Err(Refusal::UnsupportedSectorSize {
+                    size: req.device.sector_size,
+                });
+            }
             // --- 4. Cảnh báo bắt buộc (owner: ≥ 2) ---------------------
             if req.confirmations < MIN_CONFIRMATIONS_WHOLE_DEVICE {
                 return Err(Refusal::InsufficientConfirmations {
@@ -329,19 +413,21 @@ pub fn plan_write(req: &Request) -> Result<WritePlan, Refusal> {
                 return Err(Refusal::SystemDiskSidecarNotAllowed);
             }
 
-            // --- Cần một phân vùng đã gắn để ghi ké --------------------
-            let target = req
-                .device
-                .volumes
-                .iter()
-                .find(|v| !v.mount.is_empty() && v.size_bytes >= SIDECAR_MIN_FREE);
-            let Some(vol) = target else {
+            // Legacy BIOS trên Linux: chưa có đường boot entry (`CH-1301`) —
+            // từ chối TRƯỚC khi chép file, không im lặng bỏ qua entry.
+            let firmware = req.firmware.unwrap_or(crate::bootplan::Firmware::Uefi);
+            if cfg!(target_os = "linux") && firmware == crate::bootplan::Firmware::Bios {
+                return Err(Refusal::LegacySidecarUnsupported);
+            }
+            // --- Cần đúng volume ghi ké theo selector duy nhất ----------
+            let Some(vol) = pick_sidecar_volume(&req.device.volumes, firmware) else {
                 return Err(Refusal::NoMountedVolume);
             };
-            if vol.size_bytes < req.payload_bytes {
+            let need = req.payload_bytes.max(SIDECAR_MIN_FREE);
+            if vol.effective_free() < need {
                 return Err(Refusal::TooSmall {
-                    need: req.payload_bytes,
-                    have: vol.size_bytes,
+                    need,
+                    have: vol.effective_free(),
                 });
             }
 
@@ -408,13 +494,13 @@ mod tests {
     use super::*;
 
     fn usb() -> Device {
-        Device {
+        Device { sector_size: 0, 
             id: "USB-8C4A-11".into(),
             path: r"\\.\PhysicalDrive2".into(),
             size_bytes: 32 * 1024 * 1024 * 1024,
             removable: true,
             system_disk: false,
-            volumes: vec![Volume {
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
                 mount: "E:\\".into(),
                 size_bytes: 30 * 1024 * 1024 * 1024,
             }],
@@ -422,13 +508,13 @@ mod tests {
     }
 
     fn system_disk() -> Device {
-        Device {
+        Device { sector_size: 0, 
             id: "5E201125".into(),
             path: r"\\.\PhysicalDrive0".into(),
             size_bytes: 512 * 1024 * 1024 * 1024,
             removable: false,
             system_disk: true,
-            volumes: vec![Volume {
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
                 mount: "C:\\".into(),
                 size_bytes: 400 * 1024 * 1024 * 1024,
             }],
@@ -579,7 +665,7 @@ mod tests {
     #[test]
     fn sidecar_needs_a_mounted_volume() {
         let mut d = system_disk();
-        d.volumes = vec![Volume {
+        d.volumes = vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
             mount: String::new(),
             size_bytes: 999 * 1024 * 1024,
         }];
@@ -599,13 +685,15 @@ mod tests {
     #[test]
     fn sidecar_refuses_when_volume_too_small() {
         let mut d = system_disk();
-        d.volumes = vec![Volume {
+        d.volumes = vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
             mount: "C:\\".into(),
             size_bytes: 1024 * 1024,
         }];
+        // `CH-1301`: volume co gan nhung khong du cho (payload/nguong 64 MiB)
+        // la `TooSmall` — phan biet ro voi "khong co volume nao khop quy tac".
         assert!(matches!(
             plan_write(&req_sidecar_cho_phep(d)),
-            Err(Refusal::NoMountedVolume)
+            Err(Refusal::TooSmall { .. })
         ));
     }
 
@@ -682,6 +770,63 @@ mod tests {
         let e = Refusal::SystemDisk.to_string();
         assert!(e.contains("SYSTEM DISK"), "{e}");
         assert!(e.contains("Sidecar"), "phai chi duong dung: {e}");
+    }
+
+    /// `CH-1301`: selector chon volume active cho BIOS ke ca khi volume
+    /// khac TRONG hon — dung luong khong bao gio quyet dinh ghi ke.
+    #[test]
+    fn pick_sidecar_bios_chon_active_khong_phai_trong_nhat() {
+        use crate::assess::PartKind;
+        let big = Volume {
+            mount: "D:\\".into(),
+            size_bytes: 500_000_000,
+            free_bytes: 500_000_000,
+            offset: 0,
+            kind: PartKind::BasicData,
+            active: false,
+            index: 0,
+        };
+        let act = Volume {
+            mount: "C:\\".into(),
+            size_bytes: 100_000_000,
+            free_bytes: 100_000_000,
+            offset: 1_048_576,
+            kind: PartKind::BasicData,
+            active: true,
+            index: 1,
+        };
+        let vols = vec![big, act];
+        let got = super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).unwrap();
+        assert_eq!(got.mount, "C:\\", "BIOS phai chon phan vung active");
+    }
+
+    /// `CH-1301`: GPT khong co active => BIOS khong co ung vien (tu choi,
+    /// khong doan theo dung luong).
+    #[test]
+    fn pick_sidecar_bios_gpt_khong_co_active() {
+        use crate::assess::PartKind;
+        let vols = vec![Volume {
+            mount: "C:\\".into(),
+            size_bytes: 500_000_000,
+            free_bytes: 500_000_000,
+            offset: 0,
+            kind: PartKind::Esp,
+            active: false,
+            index: 0,
+        }];
+        assert!(super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).is_none());
+    }
+
+    /// `CH-1301`: dia sector 4K bi tu choi ghi toan dia truoc khi ghi byte nao.
+    #[test]
+    fn whole_device_sector_4k_bi_tu_choi() {
+        let mut d = usb();
+        d.sector_size = 4096;
+        let r = req(d, Intent::WholeDevice);
+        assert_eq!(
+            plan_write(&r).unwrap_err(),
+            Refusal::UnsupportedSectorSize { size: 4096 }
+        );
     }
 
     #[test]

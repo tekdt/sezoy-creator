@@ -73,7 +73,7 @@ mod tests {
     use std::io::Write;
 
     fn snap(id: &str) -> DeviceSnapshot {
-        DeviceSnapshot {
+        DeviceSnapshot { sector_size: 0, 
             id: id.into(),
             path: format!("\\\\.\\PhysicalDrive{id}"),
             size: 32 * 1024 * 1024 * 1024,

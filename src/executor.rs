@@ -314,7 +314,8 @@ fn exec_action(
             efi_path,
             firmware,
             bootsector_path,
-            ..
+            partition,
+            path: _,
         } => {
             // `OD-176`: duong dan EFI theo kien truc dich (BOOTX64/IA32/AA64).
             // Rong (WriteAction dung tay / duong cu) => x86_64 de tuong thich.
@@ -353,8 +354,17 @@ fn exec_action(
             // ke len o he thong moi bat buoc.
             #[cfg(target_os = "linux")]
             {
+                // `CH-1301`: ESP khong mac dinh o phan vung 1 (MSR/recovery/
+                // BIOS Boot co the dung truoc). Khong biet so that => tu choi,
+                // khong doan.
+                if *partition == 0 {
+                    return Err(ExecError::Unsupported(
+                        "cannot determine the ESP partition number (efibootmgr -p) — refusing a blind boot entry"
+                            .to_string(),
+                    ));
+                }
                 rep.steps.push(format!(
-                    "UEFI boot entry via efibootmgr on disk {disk_number}"
+                    "UEFI boot entry via efibootmgr on disk {disk_number} partition {partition}"
                 ));
                 if dry_run {
                     return Ok(());
@@ -365,7 +375,7 @@ fn exec_action(
                     "-d".to_string(),
                     script.device_path.clone(),
                     "-p".to_string(),
-                    "1".to_string(),
+                    partition.to_string(),
                     "-L".to_string(),
                     "SEZOY".to_string(),
                     "-l".to_string(),
@@ -396,7 +406,7 @@ fn exec_action(
                 // Entry la `bootapp` tro THANG file EFI tren volume da chep —
                 // KHONG `bcdboot` (bcdboot sinh them bootloader + entry rieng,
                 // qua muc so voi yeu cau "them mot entry").
-                let _ = disk_number;
+                let _ = (disk_number, partition);
                 let Some(mount) = boot_entry_mount(&script.device_path) else {
                     return Err(ExecError::Unsupported(
                         "cannot determine the media mount point — refusing a blind write".to_string(),
@@ -654,13 +664,13 @@ mod tests {
     use std::cell::RefCell;
 
     fn usb() -> Device {
-        Device {
+        Device { sector_size: 0, 
             id: "USB-AAAA".into(),
             path: r"\\.\PhysicalDrive2".into(),
             size_bytes: 32 * 1024 * 1024 * 1024,
             removable: true,
             system_disk: false,
-            volumes: vec![Volume {
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::BasicData, active: true, index: 0, 
                 mount: "E:\\".into(),
                 size_bytes: 30 * 1024 * 1024 * 1024,
             }],
@@ -668,13 +678,15 @@ mod tests {
     }
 
     fn sysdisk() -> Device {
-        Device {
+        Device { sector_size: 0, 
             id: "SYS-0001".into(),
             path: r"\\.\PhysicalDrive0".into(),
             size_bytes: 512 * 1024 * 1024 * 1024,
             removable: false,
             system_disk: true,
-            volumes: vec![Volume {
+            // Phan vung he thong C: tren MBR la active + Basic Data — fixture
+            // phai mang type that de selector BIOS (CH-1301) chon dung.
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::BasicData, active: true, index: 0, 
                 mount: "C:\\".into(),
                 size_bytes: 400 * 1024 * 1024 * 1024,
             }],

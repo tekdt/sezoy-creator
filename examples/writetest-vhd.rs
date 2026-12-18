@@ -231,7 +231,7 @@ fn main() {
     );
 
     // ---- 4. Chay TANG THUC THI cua creator -------------------------------
-    let dev = Device {
+    let dev = Device { sector_size: 0, 
         id: format!("VHD-writetest-{}", target.number),
         path: format!(r"\\.\PhysicalDrive{}", target.number),
         size_bytes: target.size,
@@ -278,7 +278,7 @@ fn main() {
         disks()
             .into_iter()
             .find(|d| d.number == tnum)
-            .map(|d| Device {
+            .map(|d| Device { sector_size: 0, 
                 id: format!("VHD-writetest-{}", d.number),
                 path: format!(r"\\.\PhysicalDrive{}", d.number),
                 size_bytes: d.size,

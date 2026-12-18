@@ -104,7 +104,7 @@ fn main() {
         }
         ai += 1;
     }
-    let y = sezoy_creator::mediapipe::YeuCauMedia {
+    let y = sezoy_creator::mediapipe::YeuCauMedia { sector_size: 512, 
         device: &out_path,
         total_byte: bytes,
         table: if gpt {

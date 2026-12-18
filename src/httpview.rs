@@ -1405,11 +1405,20 @@ impl<B: AuthBackend> HttpView<B> {
             volumes: dev
                 .mounted
                 .iter()
-                .map(|v| device::Volume {
-                    mount: v.mount.clone(),
-                    size_bytes: v.free_bytes,
+                .map(|v| {
+                    let part = dev.partitions.iter().find(|p| p.offset == v.offset);
+                    device::Volume {
+                        mount: v.mount.clone(),
+                        size_bytes: part.map(|p| p.size).unwrap_or(0),
+                        free_bytes: v.free_bytes,
+                        offset: v.offset,
+                        kind: part.map(|p| p.kind).unwrap_or_default(),
+                        active: part.map(|p| p.active).unwrap_or(false),
+                        index: part.map(|p| p.index).unwrap_or(u32::MAX),
+                    }
                 })
                 .collect(),
+            sector_size: dev.sector_size,
         };
         // Che do ghi suy ra tu KET LUAN assess, khong tu y tham so nguoi dung:
         // `Sidecar` la cach DUY NHAT assess cho phep tren dia he thong.
@@ -1493,12 +1502,27 @@ impl<B: AuthBackend> HttpView<B> {
             boot_timeout_seconds: boot_timeout,
             arch: Some(target.arch),
             firmware: Some(target.firmware),
-            // Volume dich cua `Sidecar` do `assess` chon (rong nhat du cho) — truyen
-            // xuong de tang ghi biet chep vao dau.
+            sector_size: dev.sector_size,
+            // Volume dich cua `Sidecar` do `assess` chon theo firmware dich
+            // (`CH-1301`: cung selector voi `plan_write`/`writer`).
             mount: if intent == device::Intent::Sidecar {
-                assess::best_sidecar_volume(dev).map(|v| v.mount.clone())
+                assess::best_sidecar_volume_fw(dev, target.firmware)
+                    .map(|v| v.mount.clone())
             } else {
                 None
+            },
+            // So ESP (1-based) cho `efibootmgr -p` tren Linux (`CH-1301`).
+            sidecar_partition: if intent == device::Intent::Sidecar {
+                assess::best_sidecar_volume_fw(dev, target.firmware)
+                    .and_then(|v| {
+                        dev.partitions
+                            .iter()
+                            .find(|p| p.offset == v.offset && p.kind == assess::PartKind::Esp)
+                    })
+                    .map(|p| p.index + 1)
+                    .unwrap_or(0)
+            } else {
+                0
             },
         };
         // `CH-1239`: nguoi dung da xac nhan ghi ke len dia he thong ⇒ mo cong
@@ -2374,7 +2398,7 @@ mod tests {
         table: TableKind,
         parts: Vec<ExistingPartition>,
     ) -> DeviceSnapshot {
-        DeviceSnapshot {
+        DeviceSnapshot { sector_size: 0, 
             id: id.into(),
             // `CH-1251`: KHONG dung `/dev/<id>` — tren may Linux co the trung
             // mot dia that va `job/start` se mo handle ghi vao do. Duong dan
@@ -2422,22 +2446,22 @@ mod tests {
 
     fn mbr_full() -> Vec<ExistingPartition> {
         vec![
-            ExistingPartition {
+            ExistingPartition { kind: crate::assess::PartKind::Unknown, active: false, 
                 offset: 1 << 20,
                 size: 100 << 20,
                 index: 0,
             },
-            ExistingPartition {
+            ExistingPartition { kind: crate::assess::PartKind::Unknown, active: false, 
                 offset: 101 << 20,
                 size: 100 << 20,
                 index: 1,
             },
-            ExistingPartition {
+            ExistingPartition { kind: crate::assess::PartKind::Unknown, active: false, 
                 offset: 201 << 20,
                 size: 100 << 20,
                 index: 2,
             },
-            ExistingPartition {
+            ExistingPartition { kind: crate::assess::PartKind::Unknown, active: false, 
                 offset: 301 << 20,
                 size: 100 << 20,
                 index: 3,
@@ -2537,7 +2561,7 @@ mod tests {
     #[test]
     fn system_disk_with_sidecar_volume_is_selectable_from_the_gui() {
         let mut sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
-        sys.mounted = vec![MountedVolume {
+        sys.mounted = vec![MountedVolume { offset: 0, 
             mount: r"C:\\".into(),
             free_bytes: 200 * 1024 * 1024,
             label: String::new(),
@@ -2939,7 +2963,7 @@ mod tests {
     #[test]
     fn job_start_system_disk_needs_explicit_allow_flag() {
         let mut sys = snap("sda", true, TableKind::Mbr, mbr_full());
-        sys.mounted = vec![MountedVolume {
+        sys.mounted = vec![MountedVolume { offset: 0, 
             mount: r"C:\\".into(),
             free_bytes: 512 * 1024 * 1024,
             label: String::new(),

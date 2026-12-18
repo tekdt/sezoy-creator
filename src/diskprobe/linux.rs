@@ -68,7 +68,7 @@ pub fn file_clusters(_path: &std::path::Path) -> Option<Vec<u64>> {
 
 /// Liệt kê mọi đĩa vật lý từ `/sys/block`. Chỉ đọc.
 pub fn enumerate() -> Result<Vec<RawDisk>, String> {
-    let system = system_disk_name();
+    let systems = system_disk_names();
     let mut out = Vec::new();
     let dir = fs::read_dir("/sys/block").map_err(|e| format!("reading /sys/block failed: {e}"))?;
     for entry in dir.flatten() {
@@ -82,6 +82,7 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             .unwrap_or(0)
             .saturating_mul(512);
         let removable = read_trim(&format!("{base}/removable")).as_deref() == Some("1");
+        let sector_size = read_num(&format!("{base}/queue/logical_block_size")).unwrap_or(0);
         let (table, table_id, partitions) = read_layout(&name);
         let serial = read_first(&[
             format!("{base}/device/wwid"),
@@ -94,7 +95,7 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
         let model = read_trim(&format!("{base}/device/model")).filter(|s| !s.is_empty());
         out.push(RawDisk {
             path: format!("/dev/{name}"),
-            system: system.as_deref() == Some(name.as_str()),
+            system: systems.iter().any(|s| s == &name),
             size,
             removable,
             table,
@@ -107,6 +108,7 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             // `OD-171`: volume đã gắn — đường dữ liệu cho `Sidecar`.
             volumes: mounted_volumes(&name, &partitions),
             name,
+            sector_size,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -175,9 +177,25 @@ fn is_virtual(name: &str) -> bool {
     VIRTUAL_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Đọc bảng phân vùng: GPT/MBR từ 1024 byte đầu, phân vùng từ `sysfs`.
+/// Phân loại một type GUID GPT (16 byte trên đĩa, LE) (`CH-1301`).
+fn kind_of_gpt_bytes(type_guid: &[u8]) -> crate::assess::PartKind {
+    use crate::assess::PartKind;
+    if type_guid.iter().all(|b| *b == 0) {
+        return PartKind::Unknown;
+    }
+    match format_guid_le(type_guid).as_str() {
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => PartKind::Esp,
+        "21686148-6449-6E6F-744E-656564454649" => PartKind::BiosBoot,
+        "E3C9E316-0B5C-4DB8-817D-F92DFDFA7683" => PartKind::Msr,
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => PartKind::BasicData,
+        _ => PartKind::Other,
+    }
+}
+
+/// Đọc bảng phân vùng: GPT/MBR từ đầu đĩa, phân vùng từ `sysfs` (`CH-1301`:
+/// kèm kind/active theo type thật, không theo thứ tự).
 fn read_layout(name: &str) -> (RawTable, Option<String>, Vec<RawPartition>) {
-    let partitions = read_partitions(name);
+    let mut partitions = read_partitions(name);
     let mut table = RawTable::None;
     let mut table_id = None;
     if let Some(bytes) = read_head(name, 1024) {
@@ -188,14 +206,51 @@ fn read_layout(name: &str) -> (RawTable, Option<String>, Vec<RawPartition>) {
             if bytes.len() >= 584 {
                 table_id = Some(format_guid_le(&bytes[568..584]));
             }
+            // Entries ở LBA `entries_lba` (u64 @512+72), mỗi entry `entry_size`
+            // byte (@512+84). Đọc 33 sector đầu (đủ 128×128 mặc định).
+            let entries_lba = read_u64_le(&bytes, 584).unwrap_or(2) as usize;
+            let entry_size = read_u32_le(&bytes, 596).unwrap_or(128) as usize;
+            if entry_size >= 16 {
+                if let Some(all) = read_head(name, (entries_lba + 32) * 512) {
+                    for p in partitions.iter_mut() {
+                        let off = entries_lba * 512 + p.index as usize * entry_size;
+                        if let Some(t) = all.get(off..off + 16) {
+                            p.kind = kind_of_gpt_bytes(t);
+                        }
+                    }
+                }
+            }
         } else if bytes.len() >= 512 && bytes[510] == 0x55 && bytes[511] == 0xAA {
             table = RawTable::Mbr;
             if let Some(sig) = read_u32_le(&bytes, 440) {
                 table_id = Some(format!("{sig:08X}"));
             }
+            // 4 entry MBR @446: boot flag + type byte (`CH-1301`).
+            for p in partitions.iter_mut().filter(|p| p.index < 4) {
+                let off = 446 + p.index as usize * 16;
+                if off + 5 <= bytes.len() {
+                    // sysfs index là số phân vùng kernel - 1; slot MBR khớp với
+                    // đúng thứ tự đó trên đĩa một bảng MBR thông thường.
+                    let boot = bytes[off];
+                    let ty = bytes[off + 4];
+                    p.active = boot != 0;
+                    p.kind = match ty {
+                        0xEF => crate::assess::PartKind::Esp,
+                        0x00 => crate::assess::PartKind::Unknown,
+                        0x07 | 0x0B | 0x0C | 0x0E => crate::assess::PartKind::BasicData,
+                        _ => crate::assess::PartKind::Other,
+                    };
+                }
+            }
         }
     }
     (table, table_id, partitions)
+}
+
+/// Đọc `u64` little-endian tại `offset`; `None` khi thiếu byte.
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
 }
 
 /// Phân vùng của một đĩa, đọc `/sys/block/<d>/<d>N/{start,size}`.
@@ -225,24 +280,80 @@ fn read_partitions(name: &str) -> Vec<RawPartition> {
             offset: start.saturating_mul(512),
             size: size.saturating_mul(512),
             index: index.saturating_sub(1),
+            kind: crate::assess::PartKind::Unknown,
+            active: false,
         });
     }
     parts.sort_by_key(|p| p.offset);
     parts
 }
 
-/// Tên đĩa chứa phân vùng gắn tại `/` (`None` nếu root là overlay/tmpfs/NBD).
-fn system_disk_name() -> Option<String> {
-    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+/// Mọi đĩa vật lý mang hệ thống đang chạy (`CH-1301`): đĩa chứa `/`, `/boot`
+/// hoặc `/boot/efi`. Trước đây chỉ nhìn `/` và chỉ khi source là `/dev/<p>`
+/// trực tiếp — root trên LVM (`/dev/mapper/...`) rơi về "không đĩa nào là hệ
+/// thống", mở đường ghi toàn đĩa lên đĩa hệ thống gắn ngoài (USB live).
+fn system_disk_names() -> Vec<String> {
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    system_disks_from_mounts(&mounts, &|source: &str| resolve_source_disks(source))
+}
+
+/// Phần thuần của [`system_disk_names`] — `resolve` ánh xạ source → tên đĩa
+/// vật lý (trực tiếp hoặc qua dm/LVM chậm).
+fn system_disks_from_mounts(mounts: &str, resolve: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     for line in mounts.lines() {
         let mut fields = line.split_whitespace();
-        let source = fields.next()?;
-        let mount = fields.next()?;
-        if mount == "/" {
-            return parent_disk(source);
+        let (Some(source), Some(mount)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !matches!(mount, "/" | "/boot" | "/boot/efi") {
+            continue;
+        }
+        for d in resolve(source) {
+            if !out.contains(&d) {
+                out.push(d);
+            }
         }
     }
-    None
+    out
+}
+
+/// Ánh xạ một source trong `/proc/mounts` về tên đĩa vật lý: trực tiếp, hoặc
+/// qua device-mapper (LVM) bằng `/sys/block/dm-*/slaves`.
+fn resolve_source_disks(source: &str) -> Vec<String> {
+    if let Some(d) = parent_disk(source) {
+        return vec![d];
+    }
+    // `/dev/mapper/<vg>-<lv>` hoặc `/dev/dm-*`: tìm dm mang tên này rồi lấy slaves.
+    let want = source.rsplit('/').next().unwrap_or_default();
+    let Ok(entries) = fs::read_dir("/sys/block") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("dm-") {
+            continue;
+        }
+        let dm_name =
+            read_trim(&format!("/sys/block/{name}/dm/name")).unwrap_or_default();
+        if dm_name != want && name != want {
+            continue;
+        }
+        if let Ok(slaves) = fs::read_dir(format!("/sys/block/{name}/slaves")) {
+            for s in slaves.flatten() {
+                let sname = s.file_name().to_string_lossy().into_owned();
+                if let Some(d) = parent_disk(&format!("/dev/{sname}")) {
+                    if !out.contains(&d) {
+                        out.push(d);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `/dev/sda2` → `Some("sda")`; `/dev/nvme0n1p1` → `Some("nvme0n1")`.
@@ -353,5 +464,33 @@ mod tests {
         b.extend_from_slice(&0x407eu16.to_le_bytes());
         b.extend_from_slice(&[0xa5, 0x37, 0xb0, 0x2a, 0xc9, 0xf2, 0x0a, 0x3e]);
         assert_eq!(format_guid_le(&b), "3547B724-89E6-407E-A537-B02AC9F20A3E");
+    }
+
+    /// `CH-1301`: đĩa hệ thống gồm cả đĩa chứa `/boot/efi` và đĩa LVM sau dm.
+    #[test]
+    fn system_disks_cover_boot_efi_and_lvm() {
+        let mounts = "/dev/sda2 / ext4 rw 0 0\n/dev/mapper/vg-boot /boot ext4 rw 0 0\n/dev/nvme0n1p1 /boot/efi vfat rw 0 0\noverlay /media/x overlay rw 0 0\n";
+        let resolve = |src: &str| -> Vec<String> {
+            match parent_disk(src) {
+                Some(d) => vec![d],
+                None if src.starts_with("/dev/mapper/") => vec!["sda".into()],
+                None => Vec::new(),
+            }
+        };
+        let mut got = system_disks_from_mounts(mounts, &resolve);
+        got.sort();
+        assert_eq!(got, vec!["nvme0n1".to_string(), "sda".to_string()]);
+    }
+
+    /// `CH-1301`: ESP/BIOS Boot nhận diện theo GUID thật, entry trống = Unknown.
+    #[test]
+    fn gpt_kind_recognizes_esp_and_bios_boot() {
+        use crate::assess::PartKind;
+        assert_eq!(kind_of_gpt_bytes(&crate::table::gpt::ESP_TYPE), PartKind::Esp);
+        assert_eq!(
+            kind_of_gpt_bytes(&crate::table::gpt::BIOS_BOOT_TYPE),
+            PartKind::BiosBoot
+        );
+        assert_eq!(kind_of_gpt_bytes(&[0u8; 16]), PartKind::Unknown);
     }
 }

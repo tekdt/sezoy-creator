@@ -262,7 +262,7 @@ fn main() {
                 if mount.is_empty() {
                     None
                 } else {
-                    Some(Volume {
+                    Some(Volume { free_bytes: 0, offset: 0, kind: sezoy_creator::assess::PartKind::Unknown, active: false, index: u32::MAX, 
                         mount,
                         size_bytes: vsize,
                     })
@@ -270,7 +270,7 @@ fn main() {
             })
             .collect();
 
-        let d = Device {
+        let d = Device { sector_size: 0, 
             id: id.clone(),
             path: format!(r"\\.\PhysicalDrive{num}"),
             size_bytes: size,

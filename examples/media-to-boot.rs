@@ -228,7 +228,7 @@ fn main() {
     println!("## SAFETY LATCH: virtual disk, not a system disk => OK");
 
     // ---- 4. Dung WriteScript roi CHAY THAT -----------------------------------
-    let dev = Device {
+    let dev = Device { sector_size: 0, 
         id: format!("VHD-mediaboot-{dn}"),
         path: format!(r"\\.\PhysicalDrive{dn}"),
         size_bytes: (VHD_MB as u64) * 1024 * 1024,
@@ -269,7 +269,7 @@ fn main() {
         if bus.is_empty() {
             return None; // dia khong con
         }
-        Some(Device {
+        Some(Device { sector_size: 0, 
             id: format!("VHD-mediaboot-{probe_n}"),
             path: format!(r"\\.\PhysicalDrive{probe_n}"),
             size_bytes: (VHD_MB as u64) * 1024 * 1024,

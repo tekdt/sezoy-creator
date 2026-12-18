@@ -98,6 +98,10 @@ pub mod mbr_type {
     pub const FAT16_LBA: u8 = 0x0E;
     /// **Basic data** — `0x07` (NTFS/exFAT).
     pub const BASIC_DATA: u8 = 0x07;
+    /// **Linux filesystem** — `0x83` (`CH-1301`): DATA ext4 trên MBR.
+    pub const LINUX_FS: u8 = 0x83;
+    /// **macOS HFS/HFS+** — `0xAF` (`CH-1301`): DATA HFS+ trên MBR.
+    pub const MAC_HFS: u8 = 0xAF;
     /// **Protective MBR** — `0xEE`, phủ toàn đĩa (chỉ dùng cho GPT).
     pub const PROTECTIVE: u8 = 0xEE;
 }
@@ -259,6 +263,26 @@ pub mod gpt {
     pub const BIOS_BOOT_TYPE: [u8; 16] = [
         0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x74, 0x65, 0x45, 0x64, 0x49, 0x64,
         0x65,
+    ];
+
+    /// GUID loại "Linux filesystem" (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`,
+    /// `CH-1301`) — DATA ext4 trên GPT (trước đây luôn Basic Data).
+    pub const LINUX_FS_TYPE: [u8; 16] = [
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x47, 0x72, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
+        0xE4,
+    ];
+
+    /// GUID loại "HFS+" (`48465300-0000-11AA-AA11-00306543ECAC`, `CH-1301`).
+    pub const HFS_TYPE: [u8; 16] = [
+        0x00, 0x53, 0x46, 0x48, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC,
+        0xAC,
+    ];
+
+    /// GUID loại "Microsoft Reserved Partition" (`E3C9E316-0B5C-4DB8-817D-F92DFDFA7683`)
+    /// — chỉ dùng để **nhận diện** khi liệt kê (MSR không bao giờ là ESP/active).
+    pub const MSR_TYPE: [u8; 16] = [
+        0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xFD, 0xFA, 0x76,
+        0x83,
     ];
 
     /// CRC32 (IEEE 802.3, đa thức `0xEDB88320`) — GPT dùng đúng biến thể này.

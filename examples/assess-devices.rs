@@ -50,7 +50,7 @@ fn main() {
         for line in raw.lines() {
             let f: Vec<&str> = line.split(',').collect();
             if f.len() == 3 {
-                parts.push(ExistingPartition {
+                parts.push(ExistingPartition { kind: crate::assess::PartKind::Unknown, active: false, 
                     offset: num(f[0]),
                     size: num(f[1]),
                     index: num(f[2]) as u32,
@@ -101,7 +101,7 @@ fn main() {
             }
         }
 
-        snaps.push(DeviceSnapshot {
+        snaps.push(DeviceSnapshot { sector_size: 0, 
             id,
             path,
             size,

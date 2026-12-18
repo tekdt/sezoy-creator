@@ -104,6 +104,10 @@ pub enum WriteAction {
         /// `firmware == Bios`. Kèm theo `efi_path` (đường file EFI của GRUB)
         /// như dữ liệu để build ghi ra file boot sector.
         bootsector_path: String,
+        /// Số thứ tự (1-based) của phân vùng ESP trên đĩa — chỉ kênh Linux
+        /// (`efibootmgr -p`, `CH-1301`). Trước đây hardcode `1`, sai khi ESP
+        /// không đứng đầu bảng (MSR/recovery/BIOS Boot ở trước). `0` ⇒ Windows.
+        partition: u32,
     },
     /// **Ghi ké** nội dung media vào một volume **đã gắn** (`OD-171`, owner
     /// chốt hướng A).
@@ -271,19 +275,30 @@ pub fn build_script(
                     firmware: plan.firmware.unwrap_or(crate::bootplan::Firmware::Uefi),
                     // Chi co nghia khi BIOS: file 512 byte `bootmgr` nap.
                     bootsector_path: crate::executor::LEGACY_BOOTSECTOR_PATH.to_string(),
+                    // Dien o duoi khi Sidecar; WholeDevice khong can (Linux
+                    // sidecar can so ESP that, khong mac dinh 1).
+                    partition: 0,
                 });
-                // Ghi ke thi noi dung phai nam trong volume DA GAN — dung volume
-                // `plan_write` da chon (volume trong nhat con du cho).
+                // Ghi ke thi noi dung phai nam trong volume DA GAN — dung
+                // selector duy nhat `device::pick_sidecar_volume` (CH-1301),
+                // cung quy tac `plan_write`/`assess` da dung o tren.
                 if plan.intent == Intent::Sidecar {
-                    let vol = now
-                        .volumes
-                        .iter()
-                        .filter(|v| !v.mount.trim().is_empty())
-                        .max_by_key(|v| v.size_bytes);
-                    let Some(v) = vol else {
+                    let fw = plan
+                        .firmware
+                        .unwrap_or(crate::bootplan::Firmware::Uefi);
+                    let Some(v) = crate::device::pick_sidecar_volume(&now.volumes, fw)
+                    else {
                         return Err(WriteError::Refused(Refusal::NoMountedVolume));
                     };
                     ghi_ke = Some(v.mount.clone());
+                    // So phan vung ESP (1-based) cho `efibootmgr -p` (Linux);
+                    // `u32::MAX` = chua do duoc => 0 de executor tu choi.
+                    let part = if v.index == u32::MAX { 0 } else { v.index + 1 };
+                    if let Some(b) = boot_entry.as_mut() {
+                        if let WriteAction::BootEntry { partition, .. } = b {
+                            *partition = part;
+                        }
+                    }
                 }
             }
         }
@@ -359,13 +374,13 @@ mod tests {
     use crate::device::{plan_write, Device, Request, Volume};
 
     fn usb() -> Device {
-        Device {
+        Device { sector_size: 0, 
             id: "USB-AAAA".into(),
             path: r"\\.\PhysicalDrive2".into(),
             size_bytes: 32 * 1024 * 1024 * 1024,
             removable: true,
             system_disk: false,
-            volumes: vec![Volume {
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
                 mount: "E:\\".into(),
                 size_bytes: 30 * 1024 * 1024 * 1024,
             }],
@@ -373,13 +388,13 @@ mod tests {
     }
 
     fn sysdisk() -> Device {
-        Device {
+        Device { sector_size: 0, 
             id: "SYS-0001".into(),
             path: r"\\.\PhysicalDrive0".into(),
             size_bytes: 512 * 1024 * 1024 * 1024,
             removable: false,
             system_disk: true,
-            volumes: vec![Volume {
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
                 mount: "C:\\".into(),
                 size_bytes: 400 * 1024 * 1024 * 1024,
             }],

@@ -318,6 +318,12 @@ pub struct YeuCauOwned {
     /// `OD-176`: firmware dich. `Bios` => entry **bootsector** tren `{bootmgr}`
     /// (Legacy/MBR); `Uefi`/`None` => duong `OD-174`/`OD-175` nhu cu.
     pub firmware: Option<crate::bootplan::Firmware>,
+    /// Kích thước sector của thiết bị (`CH-1301`); `0` = chưa đo (512).
+    pub sector_size: u64,
+    /// Số thứ tự (1-based) của phân vùng ESP khi ghi ké trên **Linux**
+    /// (`CH-1301`) — `efibootmgr -p` cần đúng số này, không mặc định 1.
+    /// `0` = không áp dụng (Windows/WholeDevice).
+    pub sidecar_partition: u32,
 }
 
 impl YeuCauOwned {
@@ -335,6 +341,7 @@ impl YeuCauOwned {
             // Nhánh Legacy (MBR) chưa nối vào job — `None` ⇒ chỉ UEFI.
             core_img: self.core_img.as_deref(),
             boot_img_440: self.boot_img_440.as_deref(),
+            sector_size: self.sector_size,
         }
     }
 }
@@ -373,6 +380,22 @@ where
         if let Err(e) =
             tao_boot_entry_sau_khi_chep(mount, yc.boot_timeout_seconds, yc.arch, yc.firmware)
         {
+            store.dat_loi(&e);
+            return Err(WorkflowError::Loi(e));
+        }
+        // `CH-1301` (Linux): truoc day nhanh nay chep file xong thi bao xong,
+        // khong tao entry nao (Windows-only) — may Linux khong boot duoc entry.
+        // Gio tao that qua `executor`/efibootmgr voi so ESP da do.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = tao_boot_entry(
+            &yc.device,
+            mount,
+            yc.boot_timeout_seconds,
+            yc.arch,
+            yc.firmware,
+            yc.sidecar_partition,
+            store,
+        ) {
             store.dat_loi(&e);
             return Err(WorkflowError::Loi(e));
         }
@@ -429,6 +452,7 @@ fn tao_boot_entry(
     timeout_seconds: u32,
     arch: Option<crate::TargetArch>,
     firmware: Option<crate::bootplan::Firmware>,
+    _partition: u32,
     store: &JobStore,
 ) -> Result<(), String> {
     // `device_path` o day la DIEM GAN (Sidecar), khong phai `\.\PhysicalDriveN`.
@@ -447,6 +471,7 @@ fn tao_boot_entry(
             // `OD-176`: Legacy => entry `bootsector` tren `{bootmgr}`.
             firmware: firmware.unwrap_or(crate::bootplan::Firmware::Uefi),
             bootsector_path: crate::executor::LEGACY_BOOTSECTOR_PATH.to_string(),
+            partition: 0,
         }],
         payload_bytes: 0,
         warnings: Vec::new(),
@@ -459,6 +484,7 @@ fn tao_boot_entry(
             removable: false,
             system_disk: false,
             volumes: Vec::new(),
+            sector_size: 0,
         })
     };
     let run = |c: &[String]| -> Result<String, String> {
@@ -500,21 +526,24 @@ pub fn tao_boot_entry_sau_khi_chep(
         return Err("unsupported: cannot determine the media mount point — refusing a blind write".to_string());
     }
     let store = JobStore::moi(CheDo::GhiDia);
-    voi_cho_phep_boot_entry(|| tao_boot_entry(mount, timeout_seconds, arch, firmware, &store))
+    voi_cho_phep_boot_entry(|| tao_boot_entry(mount, timeout_seconds, arch, firmware, 0, &store))
 }
 
 /// Trên Linux, boot entry đi qua `efibootmgr` trong `executor` — cùng chốt.
 #[cfg(target_os = "linux")]
 fn tao_boot_entry(
+    device: &str,
     mount: &str,
     timeout_seconds: u32,
     arch: Option<crate::TargetArch>,
     firmware: Option<crate::bootplan::Firmware>,
+    partition: u32,
     store: &JobStore,
 ) -> Result<(), String> {
     let script = crate::writer::WriteScript {
         device_id: format!("sidecar:{mount}"),
-        device_path: mount.to_string(),
+        // Linux: `efibootmgr -d` can DUONG DAN DIA, khong phai diem gan.
+        device_path: device.to_string(),
         intent: crate::device::Intent::Sidecar,
         pre: Vec::new(),
         post: vec![crate::writer::WriteAction::BootEntry {
@@ -527,6 +556,7 @@ fn tao_boot_entry(
             // `OD-176`: Legacy => entry `bootsector` tren `{bootmgr}`.
             firmware: firmware.unwrap_or(crate::bootplan::Firmware::Uefi),
             bootsector_path: crate::executor::LEGACY_BOOTSECTOR_PATH.to_string(),
+            partition,
         }],
         payload_bytes: 0,
         warnings: Vec::new(),
@@ -534,11 +564,12 @@ fn tao_boot_entry(
     let probe = || {
         Some(crate::device::Device {
             id: format!("sidecar:{mount}"),
-            path: mount.to_string(),
+            path: device.to_string(),
             size_bytes: 0,
             removable: false,
             system_disk: false,
             volumes: Vec::new(),
+            sector_size: 0,
         })
     };
     let run = |c: &[String]| -> Result<String, String> {
@@ -559,6 +590,21 @@ fn tao_boot_entry(
     crate::executor::execute(&script, &probe, &run, &write, false)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// `CH-1301`: duong CLI Linux (`build-media --disk` ghi ke) tao entry qua
+/// `efibootmgr` voi so phan vung ESP that; khong biet so => executor tu choi.
+#[cfg(target_os = "linux")]
+pub fn tao_boot_entry_linux_sau_khi_chep(
+    device: &str,
+    mount: &str,
+    timeout_seconds: u32,
+    arch: Option<crate::TargetArch>,
+    firmware: Option<crate::bootplan::Firmware>,
+    partition: u32,
+) -> Result<(), String> {
+    let store = JobStore::moi(CheDo::GhiDia);
+    tao_boot_entry(device, mount, timeout_seconds, arch, firmware, partition, &store)
 }
 
 /// `OD-176`: ghi **file boot sector 512 byte** cho nhánh Legacy BIOS vào đúng
@@ -914,6 +960,8 @@ mod tests {
             boot_timeout_seconds: 3,
             arch: None,
             firmware: None,
+            sector_size: 512,
+            sidecar_partition: 0,
         }
     }
 

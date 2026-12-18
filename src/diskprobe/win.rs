@@ -32,9 +32,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceProperty, DISK_EXTENT, DRIVE_LAYOUT_INFORMATION_EX,
+    PropertyStandardQuery, StorageDeviceProperty, DISK_EXTENT, DISK_GEOMETRY_EX,
+    DRIVE_LAYOUT_INFORMATION_EX,
     DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_GET_RETRIEVAL_POINTERS, GET_LENGTH_INFORMATION,
-    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_STORAGE_QUERY_PROPERTY,
     PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, STARTING_VCN_INPUT_BUFFER,
     STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, VOLUME_DISK_EXTENTS,
 };
@@ -83,6 +85,34 @@ struct Layout {
     table: RawTable,
     table_id: Option<String>,
     partitions: Vec<RawPartition>,
+    /// `BytesPerSector` của layout IOCTL (`CH-1301`).
+    sector_size: u64,
+}
+
+/// Phân loại một entry GPT theo type GUID đã format (`CH-1301`).
+fn kind_of_gpt(guid: &str) -> crate::assess::PartKind {
+    use crate::assess::PartKind;
+    // GUID chuỗi uppercase dạng chuẩn từ `format_gpt_guid`.
+    match guid {
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => PartKind::Esp,
+        "21686148-6449-6E6F-744E-656564454649" => PartKind::BiosBoot,
+        "E3C9E316-0B5C-4DB8-817D-F92DFDFA7683" => PartKind::Msr,
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => PartKind::BasicData,
+        _ => PartKind::Other,
+    }
+}
+
+/// Phân loại một entry MBR theo mã type (`CH-1301`).
+fn kind_of_mbr(partition_type: u32, boot_indicator: u8) -> (crate::assess::PartKind, bool) {
+    use crate::assess::PartKind;
+    let active = boot_indicator != 0;
+    let kind = match partition_type & 0xFF {
+        0xEF => PartKind::Esp,
+        0x07 | 0x0B | 0x0C | 0x0E => PartKind::BasicData,
+        0x00 => PartKind::Unknown,
+        _ => PartKind::Other,
+    };
+    (kind, active)
 }
 
 /// Liệt kê mọi đĩa vật lý. Chỉ đọc.
@@ -97,14 +127,18 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
         let desc = query_storage_descriptor(handle);
         let size = query_length_info(handle).unwrap_or(0).max(0) as u64;
         let layout = query_drive_layout(handle).and_then(|b| parse_drive_layout(&b));
+        let geom_sector = query_sector_size(handle);
         unsafe { CloseHandle(handle) };
 
-        let (table, table_id, partitions) = match layout {
-            Some(l) => (l.table, l.table_id, l.partitions),
+        let (table, table_id, partitions, mut sector_size) = match layout {
+            Some(l) => (l.table, l.table_id, l.partitions, l.sector_size),
             // Không đọc nổi layout (đĩa RAW/không quyền) ⇒ coi là đĩa trắng, vẫn
             // giữ trong danh sách để người dùng thấy và chọn.
-            None => (RawTable::None, None, Vec::new()),
+            None => (RawTable::None, None, Vec::new(), 0),
         };
+        if sector_size == 0 {
+            sector_size = geom_sector;
+        }
         let removable = desc
             .as_ref()
             .map(|d| d.removable || d.bus_type == BusTypeUsb || d.bus_type == BusType1394)
@@ -131,6 +165,7 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
             vendor,
             model,
             volumes,
+            sector_size,
         });
     }
     Ok(out)
@@ -534,6 +569,29 @@ fn open_device_read(path: &str) -> HANDLE {
 }
 
 /// `IOCTL_DISK_GET_LENGTH_INFO` — tổng dung lượng byte; `None` khi lỗi.
+/// BytesPerSector qua `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` (`CH-1301`).
+fn query_sector_size(handle: HANDLE) -> u64 {
+    let mut geom = DISK_GEOMETRY_EX::default();
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            ptr::null(),
+            0,
+            ptr::addr_of_mut!(geom).cast(),
+            size_of::<DISK_GEOMETRY_EX>() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok != 0 && geom.Geometry.BytesPerSector > 0 {
+        geom.Geometry.BytesPerSector as u64
+    } else {
+        0
+    }
+}
+
 fn query_length_info(handle: HANDLE) -> Option<i64> {
     let mut length = GET_LENGTH_INFORMATION { Length: 0 };
     let mut returned = 0u32;
@@ -627,6 +685,8 @@ fn parse_drive_layout(bytes: &[u8]) -> Option<Layout> {
         _ => (RawTable::None, None),
     };
 
+    let is_gpt = style_raw == PARTITION_STYLE_GPT as u32;
+    let is_mbr = style_raw == PARTITION_STYLE_MBR as u32;
     let mut partitions = Vec::with_capacity(count);
     for index in 0..count {
         let entry = unsafe {
@@ -635,11 +695,25 @@ fn parse_drive_layout(bytes: &[u8]) -> Option<Layout> {
                     .cast::<PARTITION_INFORMATION_EX>(),
             )
         };
+        // `CH-1301`: đọc type thật để ghi ké không đoán ESP/active.
+        let (kind, active) = if is_gpt {
+            let g = format_gpt_guid(unsafe { &entry.Anonymous.Gpt.PartitionType });
+            (kind_of_gpt(&g), false)
+        } else if is_mbr {
+            kind_of_mbr(
+                unsafe { entry.Anonymous.Mbr.PartitionType } as u32,
+                unsafe { entry.Anonymous.Mbr.BootIndicator } as u8,
+            )
+        } else {
+            (crate::assess::PartKind::Unknown, false)
+        };
         partitions.push(RawPartition {
             offset: entry.StartingOffset.max(0) as u64,
             size: entry.PartitionLength.max(0) as u64,
             // `assess` cần `index` 0-based; `PartitionNumber` là 1-based.
             index: entry.PartitionNumber.saturating_sub(1),
+            kind,
+            active,
         });
     }
 
@@ -647,6 +721,9 @@ fn parse_drive_layout(bytes: &[u8]) -> Option<Layout> {
         table,
         table_id,
         partitions,
+        // `BytesPerSector` không nằm trong DRIVE_LAYOUT_INFORMATION_EX của
+        // windows-sys này — lấy riêng bằng GEOMETRY_EX ở `enumerate`.
+        sector_size: 0,
     })
 }
 

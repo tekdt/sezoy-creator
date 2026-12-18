@@ -87,6 +87,10 @@ pub struct YeuCauMedia<'a> {
     ///
     /// `None` ⇒ bước nhúng Legacy bị bỏ (không có mã boot thì BIOS không nạp).
     pub boot_img_440: Option<&'a [u8]>,
+    /// Kích thước sector vật lý/logic của thiết bị (`CH-1301`). `0` = không đo
+    /// được (đường test cũ) ⇒ coi như 512. Khác 512 ⇒ **từ chối** ở
+    /// `create_media`: toàn bộ phép tính LBA/GPT của module này neo ở 512.
+    pub sector_size: u64,
 }
 
 /// Kết quả một lần ghi — đủ để kiểm mà không phải mở lại thiết bị.
@@ -153,6 +157,17 @@ where
     check_request(yeu_require, &mut chay)?;
 
     let ss = SECTOR.bytes() as u64;
+    // `CH-1301`: đĩa sector 4K (Advanced Format) — GPT/LBA trong module neo ở
+    // 512. Đo được khác 512 phải dừng thẳng, không tính sai lặng lẽ.
+    if yeu_require.sector_size != 0 && yeu_require.sector_size != ss {
+        return Err(WorkflowError::GiaiDoanThatBai {
+            phase: GiaiDoan::KiemTraThietBi,
+            reason_do: format!(
+                "device sector size is {} B (this build supports 512 B only)",
+                yeu_require.sector_size
+            ),
+        });
+    }
     let n_sector = yeu_require.total_byte / ss;
 
     // ---------- 1. Kiểm thiết bị ----------
@@ -198,6 +213,7 @@ where
     let table = write_table(
         device,
         yeu_require.table,
+        yeu_require.determine_form_data,
         esp_lba,
         esp_n,
         data_lba,
@@ -592,9 +608,35 @@ fn nhung_grub_bios_gpt<D: Read + Write + Seek>(
 /// trên `\\.\PhysicalDriveN` (`os error 1`, `OD-151`). Người gọi đã biết độ dài
 /// thiết bị nên không cần dò lại; tự dựng header tránh hẳn lời gọi đó và cho
 /// phép ghi **qua** [`VungPhanVung`]/bộ đệm sector.
+/// Mã loại MBR cho phân vùng DATA theo filesystem (`CH-1301`) — trước đây luôn
+/// `0x07` kể cả khi DATA là ext4/HFS+ (Windows/Linux đọc sai loại).
+fn mbr_type_for_data(fs: DataFs) -> u8 {
+    match fs {
+        DataFs::Fat32 => table::mbr_type::FAT32_LBA,
+        DataFs::Ext4 => table::mbr_type::LINUX_FS,
+        DataFs::HfsPlus => table::mbr_type::MAC_HFS,
+        // RAW: chưa định dạng — giữ Basic Data trung tính như trước.
+        DataFs::Exfat | DataFs::Ntfs | DataFs::Apfs | DataFs::Raw => {
+            table::mbr_type::BASIC_DATA
+        }
+    }
+}
+
+/// GUID loại GPT cho phân vùng DATA theo filesystem (`CH-1301`).
+fn gpt_type_for_data(fs: DataFs) -> [u8; 16] {
+    match fs {
+        DataFs::Ext4 => table::gpt::LINUX_FS_TYPE,
+        DataFs::HfsPlus => table::gpt::HFS_TYPE,
+        DataFs::Fat32 | DataFs::Exfat | DataFs::Ntfs | DataFs::Apfs | DataFs::Raw => {
+            table::gpt::BASIC_DATA_TYPE
+        }
+    }
+}
+
 fn write_table<D: Read + Write + Seek>(
     d: &mut D,
     loai: TableKind,
+    data_fs: DataFs,
     esp_lba: u64,
     esp_n: u64,
     data_lba: u64,
@@ -619,7 +661,7 @@ fn write_table<D: Read + Write + Seek>(
             e1.lba = esp_lba as u32;
             e1.so = esp_n as u32;
             let mut e2 = MbrEntry::inside();
-            e2.loai = table::mbr_type::BASIC_DATA;
+            e2.loai = mbr_type_for_data(data_fs);
             e2.lba = data_lba as u32;
             e2.so = data_n as u32;
             let mbr = table::build_mbr(&[e1, e2]).map_err(|e| WorkflowError::GiaiDoanThatBai {
@@ -630,7 +672,17 @@ fn write_table<D: Read + Write + Seek>(
             d.write_all(&mbr).map_err(|e| error_io(g, e))?;
         }
         TableKind::Gpt => {
-            write_gpt(d, esp_lba, esp_n, data_lba, data_n, n_sector, bios_lba, bios_n)?;
+            write_gpt(
+                d,
+                data_fs,
+                esp_lba,
+                esp_n,
+                data_lba,
+                data_n,
+                n_sector,
+                bios_lba,
+                bios_n,
+            )?;
         }
     }
     Ok(loai)
@@ -642,6 +694,7 @@ fn write_table<D: Read + Write + Seek>(
 /// qua bộ đệm sector của người gọi.
 fn write_gpt<D: Read + Write + Seek>(
     d: &mut D,
+    data_fs: DataFs,
     esp_lba: u64,
     esp_n: u64,
     data_lba: u64,
@@ -687,7 +740,7 @@ fn write_gpt<D: Read + Write + Seek>(
     gpt::build_entry_into(
         &mut table,
         esp_slot + 1,
-        gpt::BASIC_DATA_TYPE,
+        gpt_type_for_data(data_fs),
         [0x33; 16],
         data_lba,
         data_lba + data_n - 1,
@@ -946,6 +999,7 @@ mod tests {
             file_boot: file,
             need_ky_tu: false,
             device_bi_de_assign_ky_tu: None,
+            sector_size: 512,
         }
     }
 
@@ -1088,6 +1142,49 @@ mod tests {
             "ESP phai mang boot sector FAT16 cua mkmedia"
         );
         assert_eq!(&disk.b[o + 54..o + 62], b"FAT16   ", "ESP phai la FAT16");
+    }
+
+    /// `CH-1301`: DATA ext4 tren MBR phai mang type Linux 0x83, khong phai
+    /// Basic Data 0x07 nhu truoc day (Windows/Linux doc sai loai).
+    #[test]
+    fn mbr_data_ext4_co_type_linux() {
+        let file: Vec<(String, Vec<u8>)> = vec![];
+        let mut disk = DiaGia::moi(256 * 1024 * 1024);
+        let mut y = yeu_require(&file);
+        y.determine_form_data = DataFs::Ext4;
+        create_media(&mut disk, &y, &mut KhongTheoDoi).unwrap();
+        let m = &disk.b[..512];
+        assert_eq!(m[446 + 16 + 4], crate::table::mbr_type::LINUX_FS);
+        assert_eq!(m[446 + 4], crate::table::mbr_type::ESP, "ESP giu nguyen");
+    }
+
+    /// `CH-1301`: DATA ext4 tren GPT phai mang GUID Linux filesystem.
+    #[test]
+    fn gpt_data_ext4_co_type_linux() {
+        use crate::table::gpt;
+        let file: Vec<(String, Vec<u8>)> = vec![];
+        let mut disk = DiaGia::moi(256 * 1024 * 1024);
+        let mut y = yeu_require(&file);
+        y.table = TableKind::Gpt;
+        y.determine_form_data = DataFs::Ext4;
+        create_media(&mut disk, &y, &mut KhongTheoDoi).unwrap();
+        // Khong co BIOS Boot: entry0 = ESP, entry1 = DATA.
+        let t = &disk.b[1024..1024 + 384];
+        assert_eq!(&t[0..16], &gpt::ESP_TYPE);
+        assert_eq!(&t[128..144], &gpt::LINUX_FS_TYPE, "DATA ext4 = Linux FS GUID");
+    }
+
+    /// `CH-1301`: dia sector 4K bi tu choi truoc khi ghi byte nao (toan bo
+    /// LBA/GPT neo o 512, tinh tiep se sai lech).
+    #[test]
+    fn sector_4k_bi_tu_choi_truoc_khi_ghi() {
+        let file: Vec<(String, Vec<u8>)> = vec![];
+        let mut disk = DiaGia::moi(256 * 1024 * 1024);
+        let mut y = yeu_require(&file);
+        y.sector_size = 4096;
+        let e = create_media(&mut disk, &y, &mut KhongTheoDoi).unwrap_err();
+        assert!(matches!(e, WorkflowError::GiaiDoanThatBai { .. }), "{e:?}");
+        assert_eq!(&disk.b[..512], vec![0u8; 512], "khong duoc ghi byte nao");
     }
 
     /// Thiết bị quá nhỏ bị từ chối **trước khi ghi**.
