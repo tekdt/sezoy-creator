@@ -70,10 +70,9 @@ use std::path::Path;
 use std::process::Command;
 
 /// GUID loại **BIOS Boot Partition** = `21686148-6449-6E6F-744E-656564454649`
-/// theo thứ tự byte trên đĩa.
-pub const BIOS_BOOT_TYPE: [u8; 16] = [
-    0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49,
-];
+/// theo thứ tự byte trên đĩa. `CH-1304`: dùng chung hằng với `table::gpt` để
+/// không còn hai bản sao lệch nhau (bản trong `table` từng lệch 3 byte).
+pub use crate::table::gpt::BIOS_BOOT_TYPE;
 
 /// Kích thước BIOS Boot Partition mặc định: **1 MiB**.
 ///
