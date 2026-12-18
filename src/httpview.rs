@@ -1365,7 +1365,7 @@ impl<B: AuthBackend> HttpView<B> {
             Ok(n) => n,
             Err(e) => return err_json(400, "media", &e),
         };
-        let file_boot: Vec<(String, Vec<u8>)> = noi_dung.files;
+        let mut file_boot: Vec<(String, Vec<u8>)> = noi_dung.files;
 
         // --- Cổng an toàn: plan_write + build_script + final_gate ---------
         let datafs = match v.get("datafs").and_then(Value::as_str) {
@@ -1393,6 +1393,61 @@ impl<B: AuthBackend> HttpView<B> {
             .filter(|s| !s.is_empty())
             .unwrap_or("SEZOY_DATA")
             .to_string();
+        // `CH-1303`: chế độ ghi suy ra từ KẾT LUẬN assess (đĩa hệ thống ⇒
+        // `Sidecar`), và phải biết TRƯỚC khi sinh core.img — sidecar dùng
+        // `sinh_legacy_sidecar` (tự dò phân vùng), không dùng prefix cứng
+        // `(hd0,2)` của media mới.
+        let intent = if dev.system_disk {
+            device::Intent::Sidecar
+        } else {
+            device::Intent::WholeDevice
+        };
+        // `CH-1253`: GUI truoc day khong co `--grub-toolkit` ⇒ MBR thieu 440
+        // byte boot code + core.img ⇒ BIOS khong boot duoc. Tu tim bo cong cu:
+        // duong `--grub-toolkit` (neu run.bat truyen) HOAC tu giai nen
+        // `grub-2.16-for-windows.zip` trong assets.
+        let toolkit = match self.grub_toolkit.clone() {
+            Some(p) if crate::assetsdir::toolkit_ready(&p) => Some(p),
+            _ => match crate::assetsdir::ensure_grub_toolkit(&dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("[serve] grub-toolkit: {e}");
+                    None
+                }
+            },
+        };
+        if toolkit.is_some() {
+            self.grub_toolkit = toolkit.clone();
+        }
+        // `CH-1303`: Sidecar ⇒ `sinh_legacy_sidecar` (core tự `search` ra
+        // `grub.cfg`, không phụ thuộc số thứ tự phân vùng). Media mới ⇒
+        // `sinh_legacy` với prefix theo bảng phân vùng đã đo PASS.
+        let (mut legacy_core, legacy_boot) = match toolkit.as_deref() {
+            Some(tk) if intent == device::Intent::Sidecar => {
+                match crate::mediabuild::sinh_legacy_sidecar(tk) {
+                    Some((c, b)) => (Some(c), Some(b)),
+                    None => (None, None),
+                }
+            }
+            Some(tk) => match crate::mediabuild::sinh_legacy(tk, table) {
+                Some((c, b)) => (Some(c), Some(b)),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        // Sidecar Legacy: `core.img` phải là **file thật** trên volume (khác
+        // media mới — nơi nó nằm trong MBR gap / BIOS Boot). Đẩy vào cây file
+        // TRƯỚC khi tính `payload_bytes` để cổng dung lượng thấy đúng.
+        if intent == device::Intent::Sidecar
+            && target.firmware == crate::bootplan::Firmware::Bios
+        {
+            if let Some(c) = legacy_core.take() {
+                file_boot.push((
+                    format!("/{}", crate::executor::LEGACY_CORE_IMG_NAME),
+                    c,
+                ));
+            }
+        }
         let payload_bytes: u64 = file_boot.iter().map(|(_, d)| d.len() as u64).sum();
         // `OD-171`: volume da gan la duong du lieu cua `Sidecar`. Truoc day cho
         // nay bi ep `Vec::new()` nen ghi ke khong bao gio chay duoc.
@@ -1423,11 +1478,6 @@ impl<B: AuthBackend> HttpView<B> {
         // Che do ghi suy ra tu KET LUAN assess, khong tu y tham so nguoi dung:
         // `Sidecar` la cach DUY NHAT assess cho phep tren dia he thong.
         // `Reformat` (dia thuong) => `WholeDevice`, y nhu truoc.
-        let intent = if dev.system_disk {
-            device::Intent::Sidecar
-        } else {
-            device::Intent::WholeDevice
-        };
         let plan = match device::plan_write(&device::Request {
             device: now.clone(),
             intent,
@@ -1458,33 +1508,25 @@ impl<B: AuthBackend> HttpView<B> {
         if let Err(e) = crate::writer::final_gate(&script, &now) {
             return err_json(409, "final_gate", &e.to_string());
         }
-
-        // `CH-1253`: GUI truoc day khong co `--grub-toolkit` ⇒ MBR thieu 440
-        // byte boot code + core.img ⇒ BIOS khong boot duoc. Tu tim bo cong cu:
-        // duong `--grub-toolkit` (neu run.bat truyen) HOAC tu giai nen
-        // `grub-2.16-for-windows.zip` trong assets.
-        let toolkit = match self.grub_toolkit.clone() {
-            Some(p) if crate::assetsdir::toolkit_ready(&p) => Some(p),
-            _ => match crate::assetsdir::ensure_grub_toolkit(&dir) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("[serve] grub-toolkit: {e}");
-                    None
-                }
-            },
-        };
-        if toolkit.is_some() {
-            self.grub_toolkit = toolkit.clone();
+        // `CH-1303`: Legacy sidecar mà thiếu `boot.img` (không có grub toolkit)
+        // thì `executor` sẽ từ chối entry **sau** khi đã chép file. Từ chối ở
+        // đây — trước khi ghi byte nào.
+        if intent == device::Intent::Sidecar
+            && target.firmware == crate::bootplan::Firmware::Bios
+            && legacy_boot.is_none()
+        {
+            return err_json(
+                409,
+                "legacy_toolkit",
+                "Legacy BIOS sidecar needs the GRUB toolkit (boot.img + core.img); \
+                 nothing was written",
+            );
         }
-        let (legacy_core, legacy_boot) = match toolkit.as_deref() {
-            Some(tk) => match crate::mediabuild::sinh_legacy(tk, table) {
-                Some((c, b)) => (Some(c), Some(b)),
-                None => (None, None),
-            },
-            None => (None, None),
-        };
+
         let yc = YeuCauOwned {
             device: dev.path.clone(),
+            // `CH-1303`: job kiểm lại thiết bị trước khi mở handle.
+            expected_id: Some(dev.id.clone()),
             total_byte: dev.size,
             table,
             determine_form_data: datafs,

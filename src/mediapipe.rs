@@ -186,13 +186,26 @@ where
         (0u64, 2048u64) // bios_lba=0 nghĩa là không có phân vùng BIOS Boot
     };
     let data_lba = esp_lba + esp_n;
-    // Chừa trọn sector cuối cho header dự phòng GPT.
+    // `CH-1303`: chừa đuôi đĩa theo ĐÚNG kích thước bảng dự phòng.
+    //
+    // GPT dùng 32 sector cho bảng entry dự phòng (LBA n-33..n-2) + 1 sector
+    // header dự phòng (LBA n-1) ⇒ DATA **phải** kết thúc ở `last_usable_lba`
+    // = n-34. Trước đây chỉ trừ 1 sector, nên phân vùng DATA phủ lên bảng dự
+    // phòng: NTFS/exFAT ghi backup boot sector ở cuối phân vùng sẽ xoá entry
+    // dự phòng và làm GPT không còn hợp lệ (`last_usable_lba` cũng bị vi phạm).
+    let tail = if yeu_require.table == TableKind::Gpt {
+        33u64
+    } else {
+        1u64
+    };
     let data_n =
         n_sector
-            .checked_sub(data_lba + 1)
+            .checked_sub(data_lba + tail)
             .ok_or_else(|| WorkflowError::GiaiDoanThatBai {
                 phase: GiaiDoan::KiemTraThietBi,
-                reason_do: format!("device {n_sector} sectors, not enough for ESP {esp_n} + DATA",),
+                reason_do: format!(
+                    "device {n_sector} sectors, not enough for ESP {esp_n} + DATA + {tail} tail sectors",
+                ),
             })?;
     let data_bytes = data_n * ss;
     chay.finish_phase()?;
@@ -264,7 +277,7 @@ where
         match yeu_require.table {
             TableKind::Mbr => nhung_grub_bios_mbr(device, core, boot440, ss)?,
             TableKind::Gpt if bios_lba != 0 => {
-                nhung_grub_bios_gpt(device, core, boot440, bios_lba, ss)?
+                nhung_grub_bios_gpt(device, core, boot440, bios_lba, bios_n, ss)?
             }
             _ => {}
         }
@@ -561,10 +574,22 @@ fn nhung_grub_bios_gpt<D: Read + Write + Seek>(
     core: &[u8],
     boot440: &[u8],
     bios_lba: u64,
+    bios_n: u64,
     ss: u64,
 ) -> Result<(), WorkflowError> {
     let g = GiaiDoan::NhungGrubBios;
     let core_sectors = (core.len() as u64).div_ceil(ss);
+    // `CH-1303`: `core.img` phải nằm TRỌN trong phân vùng BIOS Boot. Không có
+    // chốt này thì core lớn hơn 1 MiB sẽ tràn sang ESP (ngay sau BIOS Boot) và
+    // phá nội dung boot vừa ghi.
+    if core_sectors > bios_n {
+        return Err(WorkflowError::GiaiDoanThatBai {
+            phase: g,
+            reason_do: format!(
+                "core.img {core_sectors} sectors exceeds the BIOS Boot partition ({bios_n} sectors)"
+            ),
+        });
+    }
     // Blocklist: `start = bios_lba + 1`, `len = core_sectors` (đoạn còn lại).
     let mut core_pad = core.to_vec();
     core_pad.resize((core_sectors * ss) as usize, 0);
@@ -1213,6 +1238,42 @@ mod tests {
         let kq = create_media(&mut disk, &y, &mut KhongTheoDoi).unwrap();
         assert_eq!(kq.table, TableKind::Gpt);
         assert_eq!(&disk.b[512..520], b"EFI PART", "GPT header signature");
+    }
+
+    /// `CH-1303`: phân vùng DATA trên GPT **không** được phủ lên bảng dự phòng
+    /// (LBA n-33..n-2) hay header dự phòng (LBA n-1).
+    ///
+    /// Lỗi cũ: chỉ trừ 1 sector ⇒ DATA kéo tới LBA n-2. exFAT/NTFS ghi **backup
+    /// boot sector** ở sector cuối phân vùng ⇒ xoá đúng bảng entry dự phòng, và
+    /// `last_usable_lba` (n-34) bị vi phạm ⇒ GPT mất hiệu lực.
+    #[test]
+    fn gpt_data_khong_de_len_bang_du_phong() {
+        let n_sector = (256u64 * 1024 * 1024) / 512;
+        let mut disk = DiaGia::moi(256 * 1024 * 1024);
+        let mut y = yeu_require(&[]);
+        y.table = TableKind::Gpt;
+        // exFAT ghi backup boot sector ở sector cuối vùng — đúng ca thật.
+        y.determine_form_data = DataFs::Exfat;
+        let kq = create_media(&mut disk, &y, &mut KhongTheoDoi).unwrap();
+        let cuoi_data = kq.data_offset + kq.data_bytes;
+        // Kết thúc **exclusive** phải <= LBA bảng dự phòng (n-33) ⇒ sector cuối
+        // của DATA là n-34, đúng `last_usable_lba`.
+        assert!(
+            cuoi_data <= (n_sector - 33) * 512,
+            "DATA ends at {cuoi_data}, overlapping the backup GPT at {}",
+            (n_sector - 33) * 512
+        );
+        // Header dự phòng (sector cuối) vẫn còn nguyên.
+        let last = ((n_sector - 1) * 512) as usize;
+        assert_eq!(&disk.b[last..last + 8], b"EFI PART", "backup GPT header");
+        // Bảng entry dự phòng (32 sector ngay trước header) vẫn mang entry DATA.
+        let backup_table = ((n_sector - 33) * 512) as usize;
+        assert!(
+            disk.b[backup_table..backup_table + 128]
+                .iter()
+                .any(|b| *b != 0),
+            "backup GPT entry array was wiped"
+        );
     }
 
     /// Mọi giai đoạn đều được báo, tiến độ tăng đơn điệu tới 100.

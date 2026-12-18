@@ -471,6 +471,7 @@ mod tests {
         let bytes = 256u64 * 1024 * 1024;
         let img = temp_image("ok", bytes);
         let yc = crate::job::YeuCauOwned { sector_size: 512, sidecar_partition: 0, 
+            expected_id: None,
             device: img.display().to_string(),
             total_byte: bytes,
             table: crate::table::TableKind::Mbr,

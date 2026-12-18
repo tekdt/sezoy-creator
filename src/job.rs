@@ -22,7 +22,7 @@
 //!    `crate::mediapipe` (`create_media` không tự chọn thiết bị).
 
 use std::io::{Read, Seek, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -294,6 +294,9 @@ impl TheoDoi for JobTheoDoi<'_> {
 pub struct YeuCauOwned {
     pub device: String,
     pub total_byte: u64,
+    /// `CH-1303`: định danh ổn định của thiết bị (`Device.id`) lúc người dùng
+    /// xác nhận — job kiểm lại trước khi mở handle. `None` ⇒ bỏ qua (test).
+    pub expected_id: Option<String>,
     pub table: TableKind,
     pub determine_form_data: DataFs,
     pub label_data: String,
@@ -371,6 +374,28 @@ where
         if let Err(e) = chep_vao_volume(mount, &yc.file_boot, store) {
             store.dat_loi(&e);
             return Err(WorkflowError::Loi(e));
+        }
+        // `CH-1303`: Legacy BIOS sidecar cần **file boot sector 512 byte** trên
+        // đúng volume vừa chép — `bootmgr` chainload raw sector của file đó, và
+        // file đó nạp `core.img`. CLI đã làm bước này; GUI trước đây **thiếu**
+        // nên `executor` từ chối entry sau khi đã chép file (luồng hỏng). File
+        // phải dựng SAU khi `core.img` có mặt (nó cần LBA thật của core).
+        if yc.firmware == Some(crate::bootplan::Firmware::Bios) {
+            let Some(boot_code) = yc.boot_img_440.as_deref().filter(|b| b.len() >= 440) else {
+                let e = "legacy sidecar needs boot.img (grub toolkit) — \
+                         refusing to create a boot entry that points at no file"
+                    .to_string();
+                store.dat_loi(&e);
+                return Err(WorkflowError::Loi(e));
+            };
+            if let Err(e) = dat_bootsector_legacy(
+                mount,
+                &boot_code[..440],
+                crate::executor::LEGACY_BOOTSECTOR_PATH,
+            ) {
+                store.dat_loi(&e);
+                return Err(WorkflowError::Loi(e));
+            }
         }
         // `OD-173`: chep xong moi tao BOOT ENTRY — entry tro toi file vua chep.
         // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
@@ -685,7 +710,10 @@ pub fn dat_bootsector_legacy(mount: &str, boot_code: &[u8], rel: &str) -> Result
     // --- 2. File bootsector: dựng với LBA thật, ghi đè bản mồi ---
     let bootsector =
         crate::legacy::bootsector_cho_core_file(boot_code, lba_core).map_err(|e| e.to_string())?;
-    std::fs::write(&dst, &bootsector).map_err(|e| format!("write {name}: {e}"))?;
+    // `CH-1303`: ghi ké **chỉ thêm file** — không ghi đè một file trùng tên do
+    // người dùng đã có. `ghi_file_moi` là `create_new` (nguyên tử); trùng đúng
+    // nội dung thì coi như đã có, khác nội dung thì từ chối và giữ file cũ.
+    ghi_file_moi(&dst, &bootsector).map_err(|e| format!("boot sector {name}: {e}"))?;
     Ok(())
 }
 
@@ -702,12 +730,50 @@ pub fn dat_bootsector_legacy(_mount: &str, _boot_code: &[u8], _rel: &str) -> Res
     Err("a legacy BIOS boot sector is not supported on Linux yet".to_string())
 }
 
+/// Ghi **một file mới** — tuyệt đối không ghi đè file đã có (`CH-1302`/`CH-1303`).
+///
+/// Dùng `create_new` để chốt này **nguyên tử**: kiểm `exists()` rồi mới ghi vẫn
+/// còn khe đua giữa hai bước. File đã có với **đúng** nội dung (chạy lại) được
+/// coi là đã có ⇒ trả `Ok(false)`; khác nội dung ⇒ từ chối, giữ nguyên file cũ.
+fn ghi_file_moi(dst: &Path, data: &[u8]) -> Result<bool, String> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+    {
+        Ok(mut f) => {
+            f.write_all(data)
+                .map_err(|e| format!("write {}: {e}", dst.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("sync {}: {e}", dst.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let cur = std::fs::read(dst).map_err(|e| format!("read {}: {e}", dst.display()))?;
+            if cur == data {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "refusing to overwrite existing file {} (sidecar only adds new files; \
+                     delete it manually or pick another volume)",
+                    dst.display()
+                ))
+            }
+        }
+        Err(e) => Err(format!("write {}: {e}", dst.display())),
+    }
+}
+
 /// Chép cây file media vào **volume đã gắn** — đường ghi của `Sidecar`.
 ///
-/// Ba bất biến an toàn giữ ở đây thay vì tin tầng gọi:
+/// Bốn bất biến an toàn giữ ở đây thay vì tin tầng gọi:
 /// 1. **Không rỗng** — chép 0 file nghĩa là "ghi ké" không có gì để boot.
 /// 2. **Đường dẫn tuyệt đối, không `..`** — không cho file trốn khỏi volume.
 /// 3. **Không ghi ra ngoài** — ghép bằng `Path::join` rồi kiểm lại tiền tố.
+/// 4. **Không ghi đè** — hai lượt: lượt 1 kiểm **mọi** đích trước khi ghi byte
+///    đầu tiên; lượt 2 ghi bằng `create_new` (`ghi_file_moi`). Nếu một file đã
+///    có khác nội dung, dừng **trước** khi thêm bất kỳ file nào (không để volume
+///    ở trạng thái nửa vời).
 fn chep_vao_volume(
     mount: &str,
     files: &[(String, Vec<u8>)],
@@ -720,12 +786,9 @@ fn chep_vao_volume(
     if !root.is_dir() {
         return Err(format!("volume {mount} does not exist or is not mounted"));
     }
-    let total = files.len();
-    let mut da = 0usize;
+    // --- Lượt 1: kiểm hết trước khi chạm đĩa ---------------------------
+    let mut dich: Vec<(std::path::PathBuf, &[u8], bool)> = Vec::with_capacity(files.len());
     for (path, data) in files {
-        if store.bi_huy() {
-            return Err("cancelled".to_string());
-        }
         let rel = path.trim_start_matches('/');
         if rel.is_empty() || rel.split('/').any(|c| c == ".." || c == ".") {
             return Err(format!("invalid path: {path}"));
@@ -739,13 +802,10 @@ fn chep_vao_volume(
         // da co tren volume dich. Trung noi dung (chay lai) thi bo qua; khac
         // noi dung thi tu choi thang, giu nguyen file cu (vi du BOOTX64.EFI
         // san co cua he thong tren ESP).
+        let mut can_ghi = true;
         if dst.exists() {
             match std::fs::read(&dst) {
-                Ok(cur) if cur == *data => {
-                    da += 1;
-                    store.dat_tien_do_cay(da, total);
-                    continue;
-                }
+                Ok(cur) if cur == *data => can_ghi = false,
                 Ok(_) => {
                     return Err(format!(
                         "refusing to overwrite existing file {} (sidecar only adds new files; delete it manually or pick another volume)",
@@ -755,12 +815,94 @@ fn chep_vao_volume(
                 Err(e) => return Err(format!("read {}: {e}", dst.display())),
             }
         }
-        if let Some(dir) = dst.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        dich.push((dst, data.as_slice(), can_ghi));
+    }
+    // --- Lượt 2: ghi (create_new ⇒ không thể ghi đè) -------------------
+    let total = files.len();
+    for (da, (dst, data, can_ghi)) in dich.iter().enumerate() {
+        if store.bi_huy() {
+            return Err("cancelled".to_string());
         }
-        std::fs::write(&dst, data).map_err(|e| format!("write {}: {e}", dst.display()))?;
-        da += 1;
-        store.dat_tien_do_cay(da, total);
+        if *can_ghi {
+            if let Some(dir) = dst.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("create {}: {e}", dir.display()))?;
+            }
+            ghi_file_moi(dst, data)?;
+        }
+        store.dat_tien_do_cay(da + 1, total);
+    }
+    Ok(())
+}
+
+/// `CH-1303`: **chốt cuối** ngay trước khi mở handle/ghi — thiết bị tại đường
+/// dẫn phải vẫn là **đúng** thiết bị người dùng đã chọn lúc `plan_write`.
+///
+/// Cửa sổ giữa "người dùng chọn" và "job mở handle" có thể có người rút/cắm ổ:
+/// cùng đường dẫn `\\.\PhysicalDrive1` giờ là ổ khác ⇒ xoá nhầm dữ liệu. Đây là
+/// kiểm **lần hai** (lần đầu ở `plan_write`), không thay thế lần đầu.
+///
+/// * `WholeDevice`: id + dung lượng + sector phải khớp, và vẫn phải **tháo rời
+///   được** + **không phải đĩa hệ thống**.
+/// * `Sidecar`: đĩa phải còn đó và volume đích (`yc.mount`) phải thuộc đĩa này.
+fn verify_target(
+    device: &str,
+    expected_id: Option<&str>,
+    total_byte: u64,
+    sector: u64,
+    intent: crate::device::Intent,
+    mount: Option<&str>,
+) -> Result<(), String> {
+    // Không có định danh kỳ vọng ⇒ đây không phải đường sản phẩm (test ghi vào
+    // file ảnh). Đường sản phẩm **luôn** truyền `Some(dev.id)`.
+    let Some(id) = expected_id else {
+        return Ok(());
+    };
+    let snaps = crate::diskprobe::list_snapshots()
+        .map_err(|e| format!("cannot re-read devices before writing: {e}"))?;
+    let now = snaps
+        .iter()
+        .find(|d| d.path == device)
+        .ok_or_else(|| format!("device {device} is no longer present — refusing to write"))?;
+    if now.id != id {
+        return Err(format!(
+            "device {device} changed identity before writing ({id} -> {}) — refusing",
+            now.id
+        ));
+    }
+    if intent == crate::device::Intent::WholeDevice {
+        if now.system_disk {
+            return Err(format!(
+                "device {device} is now the RUNNING SYSTEM DISK — refusing to format"
+            ));
+        }
+        if !now.removable {
+            return Err(format!(
+                "device {device} is not removable — refusing to format a fixed disk"
+            ));
+        }
+        if now.size != total_byte {
+            return Err(format!(
+                "device {device} size changed before writing ({total_byte} -> {}) — refusing",
+                now.size
+            ));
+        }
+        if now.sector_size != 0 && sector != 0 && now.sector_size != sector {
+            return Err(format!(
+                "device {device} sector size changed before writing ({sector} -> {}) — refusing",
+                now.sector_size
+            ));
+        }
+    } else {
+        let Some(m) = mount else {
+            return Err("sidecar write has no target volume — refusing".to_string());
+        };
+        let norm = |s: &str| s.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !now.mounted.iter().any(|v| norm(&v.mount) == norm(m)) {
+            return Err(format!(
+                "volume {m} is not mounted on {device} anymore — refusing to write files elsewhere"
+            ));
+        }
     }
     Ok(())
 }
@@ -782,6 +924,20 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
         eprintln!("[job] write start: {}", yc.device);
         if store.bi_huy() {
             store.dat_huy();
+            return;
+        }
+        // `CH-1303`: kiểm lại thiết bị NGAY trước khi mở handle (chống đổi ổ
+        // giữa lúc chọn và lúc ghi). Không khớp ⇒ dừng, chưa mở/ghi gì.
+        if let Err(e) = verify_target(
+            &yc.device,
+            yc.expected_id.as_deref(),
+            yc.total_byte,
+            yc.sector_size,
+            yc.intent,
+            yc.mount.as_deref(),
+        ) {
+            eprintln!("[job] {e}");
+            store.dat_loi(&e);
             return;
         }
         // `CH-1302` (owner): ghi ke **tuyet doi khong cham phan vung nao** —
@@ -975,6 +1131,7 @@ mod tests {
     fn yeu_cau(device: &str, total_byte: u64) -> YeuCauOwned {
         YeuCauOwned {
             device: device.to_string(),
+            expected_id: None,
             total_byte,
             table: TableKind::Mbr,
             determine_form_data: DataFs::Fat32,
@@ -1001,6 +1158,44 @@ mod tests {
         let p = std::env::temp_dir().join(format!("sezoy-job-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         p
+    }
+
+    /// `CH-1303`: ghi ké chỉ **thêm** file — `ghi_file_moi` không bao giờ ghi
+    /// đè; trùng nội dung thì bỏ qua, khác nội dung thì từ chối và giữ file cũ.
+    #[test]
+    fn ghi_file_moi_khong_ghi_de() {
+        let dir = tmp_dir("ghi-file-moi");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.txt");
+        assert!(ghi_file_moi(&p, b"x").unwrap(), "lần đầu phải ghi");
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        assert!(!ghi_file_moi(&p, b"x").unwrap(), "trùng nội dung ⇒ bỏ qua");
+        let e = ghi_file_moi(&p, b"y").unwrap_err();
+        assert!(e.contains("refusing to overwrite"), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"x", "phải giữ nguyên file cũ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `CH-1303`: kiểm **hết** đích trước khi ghi ⇒ gặp file trùng tên ở giữa
+    /// thì các file trước **chưa** bị ghi (volume không nửa vời).
+    #[test]
+    fn chep_vao_volume_tu_choi_truoc_khi_ghi_file_nao() {
+        let dir = tmp_dir("sidecar-precheck");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), b"old").unwrap();
+        let s = JobStore::moi(CheDo::GhiDia);
+        let files = vec![
+            ("/a.txt".to_string(), b"new-a".to_vec()),
+            ("/b.txt".to_string(), b"new-b".to_vec()),
+        ];
+        let e = chep_vao_volume(&dir.to_string_lossy(), &files, &s).unwrap_err();
+        assert!(e.contains("refusing to overwrite"), "{e}");
+        assert!(
+            !dir.join("a.txt").exists(),
+            "a.txt không được ghi khi b.txt xung đột"
+        );
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1548,8 +1548,12 @@ fn cmd_ghi_dia(
     //    (`sinh_legacy_sidecar`).
     //  * Media/USB — phân vùng 1 là ESP FAT đã biết ⇒ prefix cứng đủ tin
     //    (`sinh_legacy`).
-    let (core_img, boot_img_440) = match (table, a.grub_toolkit.as_deref()) {
-        (sezoy_creator::table::TableKind::Mbr, Some(dir)) if sidecar => {
+    let (core_img, boot_img_440) = match a.grub_toolkit.as_deref() {
+        // `CH-1303`: sidecar dùng `sinh_legacy_sidecar` cho **mọi** bảng phân
+        // vùng — core tự `search` ra `grub.cfg`, không phụ thuộc số thứ tự phân
+        // vùng (trước đây GPT+sidecar rơi vào nhánh `sinh_legacy` với prefix
+        // `(hd0,2)` ⇒ trỏ sai phân vùng).
+        Some(dir) if sidecar => {
             match sezoy_creator::mediabuild::sinh_legacy_sidecar(std::path::Path::new(dir)) {
                 Some((c, b)) => {
                     println!("legacy     core.img {} B + boot.img 440 B (sidecar, free-form partition) from {dir}", c.len());
@@ -1561,7 +1565,7 @@ fn cmd_ghi_dia(
                 }
             }
         }
-        (sezoy_creator::table::TableKind::Mbr, Some(dir)) => {
+        Some(dir) => {
             match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
                 Some((c, b)) => {
                     println!(
@@ -1576,26 +1580,7 @@ fn cmd_ghi_dia(
                 }
             }
         }
-        // LỖI THẬT (OD-179, ô 4 GPT+BIOS): nhánh Legacy GPT trước đây rơi vào
-        // `_ => (None,None)` ⇒ media GPT+BIOS KHÔNG có core.img ⇒ BIOS báo
-        // "Operating System not found". `sinh_legacy` ĐÃ hỗ trợ GPT (prefix
-        // `(hd0,2)/boot/grub`, chèn vào BIOS Boot partition qua mediapipe).
-        (sezoy_creator::table::TableKind::Gpt, Some(dir)) => {
-            match sezoy_creator::mediabuild::sinh_legacy(std::path::Path::new(dir), table) {
-                Some((c, b)) => {
-                    println!(
-                        "legacy     core.img {} B + boot.img 440 B from {dir} (GPT)",
-                        c.len()
-                    );
-                    (Some(c), Some(b))
-                }
-                None => {
-                    eprintln!("[build-media] WARNING: cannot generate core.img for GPT (grub-mkimage/modules missing) — skipping Legacy branch");
-                    (None, None)
-                }
-            }
-        }
-        _ => (None, None),
+        None => (None, None),
     };
     // `OD-176`: nhánh Sidecar Legacy — `bootmgr` BIOS chainload file boot sector
     // trên volume active, và mã boot đó nạp `core.img` **từ volume**. Vì vậy
@@ -1648,7 +1633,46 @@ fn cmd_ghi_dia(
                 vol.mount.clone()
             }
         };
-        let mut n = 0usize;
+        // `CH-1303`: `--vol` phải là volume **của đĩa đích**. Không kiểm thì
+        // `--disk 1 --vol D:` sẽ chép file + tạo boot entry sang ổ của đĩa khác.
+        // So khớp theo điểm gắn của volume do enumerator trả về cho `dev`.
+        let m_norm = mount.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        let belongs = dev.mounted.iter().any(|v| {
+            let vm = v.mount.trim_end_matches(['\\', '/']);
+            !vm.is_empty() && vm.to_ascii_lowercase() == m_norm
+        });
+        if !belongs {
+            eprintln!(
+                "[build-media] volume {mount} is not a mounted volume on {} — refusing (nothing was written)",
+                dev.path
+            );
+            return ExitCode::from(2);
+        }
+        // `CH-1303`: Legacy BIOS sidecar cần **file boot sector** (dựng từ
+        // `boot.img` 440 B + LBA thật của `core.img`). Thiếu toolkit ⇒ `executor`
+        // từ chối entry **sau** khi đã chép file. Kiểm TRƯỚC khi ghi.
+        if target.firmware == sezoy_creator::bootplan::Firmware::Bios && cfg!(target_os = "linux") {
+            eprintln!(
+                "[build-media] a legacy BIOS sidecar boot entry is not supported on Linux yet — nothing was written"
+            );
+            return ExitCode::from(2);
+        }
+        let boot_code = if target.firmware == sezoy_creator::bootplan::Firmware::Bios {
+            match legacy_boot_code(a) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("[build-media] legacy sidecar: {e} — nothing was written");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            None
+        };
+        // `CH-1303`: hai lượt — kiểm **mọi** đích trước khi ghi byte đầu, rồi
+        // ghi bằng `create_new` (không thể ghi đè). Trước đây ghi ngay trong
+        // lượt kiểm ⇒ gặp file trùng tên ở giữa thì các file trước đã ghi rồi.
+        let mut ke_hoach: Vec<(std::path::PathBuf, &[u8], bool)> =
+            Vec::with_capacity(file_boot.len());
         for (path, data) in &file_boot {
             let rel = path.trim_start_matches('/');
             if rel.is_empty() || rel.split('/').any(|c| c == ".." || c == ".") {
@@ -1659,12 +1683,10 @@ fn cmd_ghi_dia(
                 std::path::Path::new(&mount).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
             // `CH-1302` (owner): CLI ghi ke cung chi nap them file — khong ghi
             // de file da co khac noi dung tren volume dich.
+            let mut can_ghi = true;
             if dst.exists() {
                 match std::fs::read(&dst) {
-                    Ok(cur) if cur == *data => {
-                        n += 1;
-                        continue;
-                    }
+                    Ok(cur) if cur == *data => can_ghi = false,
                     Ok(_) => {
                         eprintln!(
                             "[build-media] refusing to overwrite existing file {} (sidecar only adds new files)",
@@ -1678,15 +1700,34 @@ fn cmd_ghi_dia(
                     }
                 }
             }
-            if let Some(dir) = dst.parent() {
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    eprintln!("[build-media] cannot create {}: {e}", dir.display());
-                    return ExitCode::from(1);
+            ke_hoach.push((dst, data.as_slice(), can_ghi));
+        }
+        let mut n = 0usize;
+        for (dst, data, can_ghi) in &ke_hoach {
+            if *can_ghi {
+                if let Some(dir) = dst.parent() {
+                    if let Err(e) = std::fs::create_dir_all(dir) {
+                        eprintln!("[build-media] cannot create {}: {e}", dir.display());
+                        return ExitCode::from(1);
+                    }
                 }
-            }
-            if let Err(e) = std::fs::write(&dst, data) {
-                eprintln!("[build-media] cannot write {}: {e}", dst.display());
-                return ExitCode::from(1);
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dst)
+                {
+                    Ok(mut f) => {
+                        if let Err(e) = std::io::Write::write_all(&mut f, data) {
+                            eprintln!("[build-media] cannot write {}: {e}", dst.display());
+                            return ExitCode::from(1);
+                        }
+                        let _ = f.sync_all();
+                    }
+                    Err(e) => {
+                        eprintln!("[build-media] cannot write {}: {e}", dst.display());
+                        return ExitCode::from(1);
+                    }
+                }
             }
             n += 1;
         }
@@ -1697,7 +1738,7 @@ fn cmd_ghi_dia(
         // `OD-176`: Legacy BIOS cần thêm **file boot sector 512 byte** trên
         // đúng volume đã chép trước khi tạo entry — entry trỏ file không có
         // là mục menu chết. `executor` cũng kiểm lại (không tin tầng gọi).
-        if let Ok(boot_code) = legacy_boot_code(a) {
+        if let Some(boot_code) = boot_code {
             match sezoy_creator::job::dat_bootsector_legacy(
                 &mount,
                 &boot_code,
