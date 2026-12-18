@@ -735,6 +735,26 @@ fn chep_vao_volume(
         if !dst.starts_with(root) {
             return Err(format!("path escapes the volume: {path}"));
         }
+        // `CH-1302` (owner): ghi ke chi **nap them** file — khong ghi de file
+        // da co tren volume dich. Trung noi dung (chay lai) thi bo qua; khac
+        // noi dung thi tu choi thang, giu nguyen file cu (vi du BOOTX64.EFI
+        // san co cua he thong tren ESP).
+        if dst.exists() {
+            match std::fs::read(&dst) {
+                Ok(cur) if cur == *data => {
+                    da += 1;
+                    store.dat_tien_do_cay(da, total);
+                    continue;
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to overwrite existing file {} (sidecar only adds new files; delete it manually or pick another volume)",
+                        dst.display()
+                    ));
+                }
+                Err(e) => return Err(format!("read {}: {e}", dst.display())),
+            }
+        }
         if let Some(dir) = dst.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
@@ -762,6 +782,18 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
         eprintln!("[job] write start: {}", yc.device);
         if store.bi_huy() {
             store.dat_huy();
+            return;
+        }
+        // `CH-1302` (owner): ghi ke **tuyet doi khong cham phan vung nao** —
+        // khong lock/dismount volume, khong mo raw handle cua dia. Nhanh
+        // `Sidecar` cua `chay_ghi_dia` chi chep file vao diem gan + tao boot
+        // entry, khong dung tham so `device`; truyen Cursor rong cho du chu ky.
+        // (Truoc day buck nay khoa/dismount khoi volume cua dia he thong va mo
+        // raw read-write ke ca khi ghi ke — dong vao trang thai mount cua cac
+        // phan vung khac tren cung dia.)
+        if yc.intent == crate::device::Intent::Sidecar {
+            let mut tam = std::io::Cursor::new(Vec::<u8>::new());
+            let _ = chay_ghi_dia(&store, &mut tam, &yc);
             return;
         }
         // `OD-177` ap cho ca duong job nen (GUI): Windows giu volume cua USB
@@ -1224,6 +1256,45 @@ mod tests {
             b"cfg"
         );
         assert!(store.snapshot().trang_thai.ket_thuc());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `CH-1302` (owner): ghi ke khong duoc ghi de file da co tren volume
+    /// dich — chi nap them file moi. Trung noi dung (chay lai) thi chap nhan.
+    #[test]
+    fn sidecar_khong_ghi_de_file_da_co() {
+        let base = tmp_dir("sidecar-nooverwrite");
+        let mount = base.join("vol");
+        let dst = mount.join("EFI/BOOT/BOOTX64.EFI");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, b"bootloader-cu-cua-he-thong").unwrap();
+
+        let store = JobStore::moi(CheDo::GhiDia);
+        let mut yc = yeu_cau("x", 4096);
+        yc.intent = crate::device::Intent::Sidecar;
+        yc.mount = Some(mount.display().to_string());
+        yc.file_boot = vec![("/EFI/BOOT/BOOTX64.EFI".to_string(), b"grub-sezoy".to_vec())];
+        let mut gia = DiaGia::moi(4096);
+        let e = chay_ghi_dia(&store, &mut gia, &yc).unwrap_err();
+        assert!(
+            e.to_string().contains("refusing to overwrite"),
+            "phai tu choi ghi de ro rang: {e}"
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"bootloader-cu-cua-he-thong",
+            "file cu phai nguyen ven"
+        );
+
+        // Chay lai dung noi dung thi khong loi.
+        yc.file_boot = vec![(
+            "/EFI/BOOT/BOOTX64.EFI".to_string(),
+            b"bootloader-cu-cua-he-thong".to_vec(),
+        )];
+        let store2 = JobStore::moi(CheDo::GhiDia);
+        let files: Vec<(String, Vec<u8>)> = yc.file_boot.clone();
+        chep_vao_volume(&mount.display().to_string(), &files, &store2).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"bootloader-cu-cua-he-thong");
         let _ = std::fs::remove_dir_all(&base);
     }
 

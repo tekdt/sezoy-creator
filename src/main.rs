@@ -1657,6 +1657,27 @@ fn cmd_ghi_dia(
             }
             let dst =
                 std::path::Path::new(&mount).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            // `CH-1302` (owner): CLI ghi ke cung chi nap them file — khong ghi
+            // de file da co khac noi dung tren volume dich.
+            if dst.exists() {
+                match std::fs::read(&dst) {
+                    Ok(cur) if cur == *data => {
+                        n += 1;
+                        continue;
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "[build-media] refusing to overwrite existing file {} (sidecar only adds new files)",
+                            dst.display()
+                        );
+                        return ExitCode::from(2);
+                    }
+                    Err(e) => {
+                        eprintln!("[build-media] cannot read {}: {e}", dst.display());
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             if let Some(dir) = dst.parent() {
                 if let Err(e) = std::fs::create_dir_all(dir) {
                     eprintln!("[build-media] cannot create {}: {e}", dir.display());
