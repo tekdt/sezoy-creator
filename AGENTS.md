@@ -21,3 +21,12 @@ git config --global credential.https://github.com.username tekdt
 - Build production dùng official build path (`build.bat`), không `cargo build` trực tiếp
   để deploy.
 - Mọi phản hồi cho owner bằng tiếng Việt (giữ thuật ngữ kỹ thuật tiếng Anh).
+
+## FTP hosting — thông tin đăng nhập ở file chỉ định, cấm thử đăng nhập lặp lại
+
+- Khi làm việc với FTP của hosting, đọc tài khoản đăng nhập FTP ở **cuối file**
+  `D:\Github\MoiTruongLaoDongTH\TekDTSimple\hosting_site_info.txt` (file nằm ngoài repo này)
+  — không đoán, không dùng thông tin từ phiên trước.
+- **Tuyệt đối không thử đăng nhập lặp lại nhiều lần**: hosting đã từng khóa IP của máy này vì
+  các phiên trước thử quá nhiều lần. Sai mật khẩu phải **báo ngay cho owner**, dừng lại, không dò tiếp.
+- Không ghi thông tin đăng nhập vào `AGENTS.md`, log, commit hay báo cáo.
