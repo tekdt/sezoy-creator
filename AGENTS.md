@@ -28,5 +28,5 @@ git config --global credential.https://github.com.username tekdt
   `D:\Github\MoiTruongLaoDongTH\TekDTSimple\hosting_site_info.txt` (file nằm ngoài repo này)
   — không đoán, không dùng thông tin từ phiên trước.
 - **Tuyệt đối không thử đăng nhập lặp lại nhiều lần**: hosting đã từng khóa IP của máy này vì
-  các phiên trước thử quá nhiều lần. Sai mật khẩu phải **báo ngay cho owner**, dừng lại, không dò tiếp.
+  các phiên trước thử quá nhiều lần (owner đã liên hệ nhà cung cấp mở khóa; hiện FTP trực tiếp từ IP này tới hosting đã thông, không cần đi đường vòng). Sai mật khẩu phải **báo ngay cho owner**, dừng lại, không dò tiếp.
 - Không ghi thông tin đăng nhập vào `AGENTS.md`, log, commit hay báo cáo.
