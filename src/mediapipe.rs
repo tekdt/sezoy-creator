@@ -286,7 +286,12 @@ where
     let mut report_ky_tu = String::new();
     if yeu_require.need_ky_tu {
         if let Some(dd) = yeu_require.device_bi_de_assign_ky_tu {
-            report_ky_tu = assign_ky_tu_for_data(dd, yeu_require.determine_form_data == DataFs::Raw);
+            report_ky_tu = assign_ky_tu_for_data(
+                dd,
+                yeu_require.determine_form_data == DataFs::Raw,
+                esp_lba * ss,
+                data_lba * ss,
+            );
         }
     }
     chay.finish_phase()?;
@@ -305,6 +310,25 @@ where
     })
 }
 
+/// Phân loại một volume theo offset byte đầu của nó (`CH-1299`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoaiVolume {
+    Esp,
+    Data,
+    Khac,
+}
+
+/// Nhận diện ESP/DATA theo **offset thật** trên đĩa (thay thứ tự liệt kê volume).
+fn phan_loai_volume(offset: u64, esp_offset: u64, data_offset: u64) -> LoaiVolume {
+    if offset == esp_offset {
+        LoaiVolume::Esp
+    } else if offset == data_offset {
+        LoaiVolume::Data
+    } else {
+        LoaiVolume::Khac
+    }
+}
+
 /// Gán ký tự cho **phân vùng DATA**, gỡ ký tự của ESP.
 ///
 /// ## Quy tắc (owner, `OD-151`)
@@ -313,14 +337,22 @@ where
 /// * DATA **được** có ký tự, nhưng **chờ kernel tự gán trước**; chỉ tự gán khi
 ///   quá hạn.
 ///
-/// ## Không có API đọc nhãn volume trong Rust thuần
+/// ## Nhận diện ESP/DATA theo offset (`CH-1299`)
 ///
-/// Cách phân biệt ESP và DATA: **thứ tự trong `volume_tren_dia`** phản ánh thứ
-/// tự phân vùng trên đĩa (ESP là phân vùng #1, DATA là #2). Dùng thứ tự thay vì
-/// gọi `Get-Volume` của PowerShell — đúng yêu cầu "không gọi chương trình
-/// ngoài" (`OD-147`).
+/// Trước đây phân biệt bằng **thứ tự liệt kê volume** (`vols[0]` = ESP) — thứ tự
+/// của `FindFirstVolumeW` không được đảm bảo theo offset, và từ khi layout GPT
+/// có phân vùng BIOS Boot ở slot 0 thì ESP không còn chắc chắn đứng đầu danh
+/// sách: ESP bị xử lý như DATA và được gán ký tự. Nay đối chiếu **offset byte
+/// đầu extent** của volume với offset ESP/DATA đã tạo; volume khác (BIOS Boot)
+/// bỏ qua hoàn toàn. DATA xử lý trước, ESP gỡ ký tự **sau cùng** và thử lại
+/// tới hạn chờ để kernel không gán lại sau khi gỡ.
 #[cfg(windows)]
-fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
+fn assign_ky_tu_for_data(
+    device: &str,
+    data_raw: bool,
+    esp_offset: u64,
+    data_offset: u64,
+) -> String {
     use crate::drivemount;
     use crate::volumelock;
 
@@ -333,7 +365,7 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
         None => return format!("path is not a PhysicalDrive: {device}"),
     };
 
-    let vols = match volumelock::volumes_on_disk(so) {
+    let vols = match volumelock::volumes_on_disk_with_offset(so) {
         Ok(v) => v,
         Err(e) => return format!("liet ke volume: {e}"),
     };
@@ -342,30 +374,58 @@ fn assign_ky_tu_for_data(device: &str, data_raw: bool) -> String {
     }
 
     let mut write_subject = Vec::new();
-    for (i, v) in vols.iter().enumerate() {
-        let is_esp = i == 0 && vols.len() > 1;
-        if is_esp {
-            // ESP: gỡ mọi ký tự đã bị kernel gán.
-            if let Some(kt) = drivemount::drive_letter_of(v) {
-                match drivemount::remove_drive_letter(v) {
-                    Ok(n) => write_subject.push(format!("ESP: go {kt}: ({n} diem)")),
-                    Err(e) => write_subject.push(format!("ESP: remove {kt}: failed ({e})")),
-                }
-            }
-            continue;
+    // DATA trước: chờ kernel tự gán, chỉ tự gán khi quá hạn.
+    for (v, off) in &vols {
+        if phan_loai_volume(*off, esp_offset, data_offset) == LoaiVolume::Data {
+            let kq = drivemount::ensure_drive_letter(v, drivemount::CHO_TOI_DA);
+            write_subject.push(format!(
+                "DATA{}: {kq}",
+                if data_raw { " (RAW, not formatted)" } else { "" }
+            ));
         }
-        // DATA: chờ kernel trước, chỉ gán khi quá hạn.
-        let kq = drivemount::ensure_drive_letter(v, drivemount::CHO_TOI_DA);
-        write_subject.push(format!(
-            "DATA{}: {kq}",
-            if data_raw { " (RAW, not formatted)" } else { "" }
-        ));
+    }
+    // ESP sau cùng: gỡ mọi ký tự kernel đã gán, thử lại tới hạn chờ — gỡ trong
+    // lúc kernel còn đang rescan có thể bị gán lại ngay sau đó.
+    for (v, off) in &vols {
+        if phan_loai_volume(*off, esp_offset, data_offset) == LoaiVolume::Esp {
+            write_subject.push(go_ky_tu_esp(v));
+        }
     }
     write_subject.join("; ")
 }
 
+/// Gỡ ký tự của ESP, thử lại tới hạn `CHO_TOI_DA` (`CH-1299`).
+#[cfg(windows)]
+fn go_ky_tu_esp(volume: &str) -> String {
+    use crate::drivemount;
+
+    let deadline = std::time::Instant::now() + drivemount::CHO_TOI_DA;
+    loop {
+        match drivemount::drive_letter_of(volume) {
+            None => return "ESP: khong co ky tu".into(),
+            Some(kt) => match drivemount::remove_drive_letter(volume) {
+                Ok(n) => {
+                    if drivemount::drive_letter_of(volume).is_none() {
+                        return format!("ESP: go {kt}: ({n} diem)");
+                    }
+                }
+                Err(e) => {
+                    if std::time::Instant::now() >= deadline {
+                        return format!("ESP: remove {kt}: failed ({e})");
+                    }
+                }
+            },
+        }
+        if std::time::Instant::now() >= deadline {
+            let con = drivemount::drive_letter_of(volume);
+            return format!("ESP: van con ky tu {con:?} sau khi go (can kiem tra lai)");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 #[cfg(not(windows))]
-fn assign_ky_tu_for_data(_device_bi: &str, _data_raw: bool) -> String {
+fn assign_ky_tu_for_data(_device_bi: &str, _data_raw: bool, _esp_offset: u64, _data_offset: u64) -> String {
     // Linux/macOS: kernel tu gan theo `/etc/fstab`/`udisks`; khong co API
     // tuong duong va khong can.
     "not needed on this platform".into()
@@ -620,6 +680,10 @@ fn write_gpt<D: Read + Write + Seek>(
         esp_lba + esp_n - 1,
         "SEZOY_BOOT",
     );
+    // `CH-1299`: cờ "không ký tự ổ" cho ESP ngay từ khi tạo bảng — automount của
+    // Windows không gán ký tự cho phân vùng này trên bất kỳ máy nào.
+    table[esp_slot * 128 + 48..esp_slot * 128 + 56]
+        .copy_from_slice(&gpt::ESP_ATTRIBUTES_NO_DRIVE_LETTER.to_le_bytes());
     gpt::build_entry_into(
         &mut table,
         esp_slot + 1,
@@ -885,6 +949,18 @@ mod tests {
         }
     }
 
+    /// `CH-1299`: phân loại volume theo offset — BIOS Boot ở slot 0 không bao giờ
+    /// bị nhầm thành ESP (lỗi cũ: ESP bị gán ký tự như DATA).
+    #[test]
+    fn phan_loai_volume_theo_offset() {
+        let esp = 4096 * 512;
+        let data = esp + 64 * 1024 * 1024;
+        assert_eq!(super::phan_loai_volume(2048 * 512, esp, data), super::LoaiVolume::Khac);
+        assert_eq!(super::phan_loai_volume(esp, esp, data), super::LoaiVolume::Esp);
+        assert_eq!(super::phan_loai_volume(data, esp, data), super::LoaiVolume::Data);
+        assert_eq!(super::phan_loai_volume(0, esp, data), super::LoaiVolume::Khac);
+    }
+
     #[test]
     fn gpt_legacy_embed_adds_bios_boot_partition() {
         use crate::table::gpt;
@@ -912,6 +988,17 @@ mod tests {
         assert_eq!(u64::from_le_bytes(t[32..40].try_into().unwrap()), 2048);
         assert_eq!(&t[128..144], &gpt::ESP_TYPE, "entry1 = ESP");
         assert_eq!(u64::from_le_bytes(t[128 + 32..128 + 40].try_into().unwrap()), 4096);
+        // `CH-1299`: ESP mang cờ GPT "không ký tự ổ" ngay từ khi tạo bảng.
+        assert_eq!(
+            u64::from_le_bytes(t[128 + 48..128 + 56].try_into().unwrap()),
+            gpt::ESP_ATTRIBUTES_NO_DRIVE_LETTER,
+            "ESP phai co thuoc tinh khong ky tu o"
+        );
+        assert_eq!(
+            u64::from_le_bytes(t[48..56].try_into().unwrap()),
+            0,
+            "BIOS Boot khong dat thuoc tinh ESP"
+        );
         // core.img bat dau tai phan vung BIOS Boot (LBA 2048 * 512).
         assert_eq!(img[2048 * 512], 0xAA, "core.img phai o BIOS Boot");
     }

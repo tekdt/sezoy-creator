@@ -241,6 +241,11 @@ pub mod gpt {
         0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
         0x3B,
     ];
+    /// Thuộc tính GPT của ESP: bit 63 = **không ký tự ổ** (`CH-1299`) — Windows
+    /// không automount gán ký tự cho phân vùng này trên mọi máy, firmware vẫn
+    /// đọc được. Áp cho entry ESP lúc tạo bảng.
+    pub const ESP_ATTRIBUTES_NO_DRIVE_LETTER: u64 = 0x8000_0000_0000_0000;
+
     /// GUID loại "Microsoft Basic Data" (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
     pub const BASIC_DATA_TYPE: [u8; 16] = [
         0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,

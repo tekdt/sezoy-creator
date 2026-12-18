@@ -221,6 +221,16 @@ pub fn lock_and_dismount(vol: &str) -> Result<VolumeDaKhoa, LockError> {
 /// Dùng `FindFirstVolumeW`/`FindNextVolumeW` + `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`
 /// để biết volume thuộc đĩa nào. **Không** dựa vào ký tự ổ.
 pub fn volumes_on_disk(so_disk: u32) -> Result<Vec<String>, LockError> {
+    Ok(volumes_on_disk_with_offset(so_disk)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Như [`volumes_on_disk`] nhưng kèm **offset byte đầu extent** trên đĩa đó
+/// (`CH-1299`) — để caller nhận diện ESP/DATA theo vị trí thật thay vì thứ tự
+/// liệt kê của `FindFirstVolumeW` (thứ tự đó không được đảm bảo theo offset).
+pub fn volumes_on_disk_with_offset(so_disk: u32) -> Result<Vec<(String, u64)>, LockError> {
     use windows_sys::Win32::Storage::FileSystem::{
         FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
     };
@@ -275,11 +285,11 @@ pub fn volumes_on_disk(so_disk: u32) -> Result<Vec<String>, LockError> {
                 CloseHandle(h);
             }
             if ok != 0 && out.number_of_disk_extents >= 1 {
-                let thuoc = out.extents[..out.number_of_disk_extents as usize]
+                if let Some(ext) = out.extents[..out.number_of_disk_extents as usize]
                     .iter()
-                    .any(|e| e.disk_number == so_disk);
-                if thuoc {
-                    out_list.push(name);
+                    .find(|e| e.disk_number == so_disk)
+                {
+                    out_list.push((name, ext.starting_offset.max(0) as u64));
                 }
             }
         }
