@@ -270,12 +270,30 @@ fn extract_zip_to(bytes: &[u8], dest: &Path) -> Result<(), String> {
             .by_index(i)
             .map_err(|e| format!("zip entry {i}: {e}"))?;
         let raw = f.name().replace('\\', "/");
+        // Chan truoc khi bo thanh phan goc: `/evil` se bi `split_once('/')`
+        // bien thanh `evil` (mat dau tuyet doi), va `C:/evil` lam `Path::join`
+        // bo qua thu muc dich.
+        if raw.starts_with('/') || raw.contains(':') {
+            return Err(format!("unsafe zip entry: {raw}"));
+        }
         // Zip ghim co thu muc goc `grub-2.16-for-windows/` => bo thanh phan dau.
-        let rel = raw.split_once('/').map(|(_, r)| r).unwrap_or("").to_string();
+        let mut rel = raw.split_once('/').map(|(_, r)| r).unwrap_or("").to_string();
+        // Directory entry ket thuc bang `/` (`grub-2.16-for-windows/themes/`).
+        // Neu giu dau `/` thi `split('/')` sinh segment rong cuoi va bi tu choi
+        // nhu duong dan thoat thu muc — do la ly do `unsafe zip entry` tren zip
+        // that (`CH-1293`). Bo dau phan cach cuoi truoc khi kiem.
+        while rel.ends_with('/') {
+            rel.pop();
+        }
         if rel.is_empty() {
             continue;
         }
-        if rel.starts_with('/') || rel.split('/').any(|p| p.is_empty() || p == "..") {
+        // Chan `..`, segment rong, duong dan tuyet doi va tien to o dia Windows
+        // (`C:/...`) — `Path::join` se bo `dest` neu gap duong dan tuyet doi.
+        if rel.starts_with('/')
+            || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+            || rel.contains(':')
+        {
             return Err(format!("unsafe zip entry: {raw}"));
         }
         // Windows nhan `/` lam dau phan cach nen `join` la du.
@@ -683,5 +701,59 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(ensure_grub_toolkit(&dir).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `CH-1293`: zip GRUB that su co entry thu muc ket thuc `/`. Truoc day
+    /// `split('/')` sinh segment rong cuoi ⇒ `ensure_grub_toolkit` luon loi
+    /// `unsafe zip entry: grub-2.16-for-windows/themes/` va MBR mat nhanh BIOS.
+    #[test]
+    fn ensure_grub_toolkit_accepts_directory_entries() {
+        let dir = std::env::temp_dir().join(format!("tk1293-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = make_zip(&[
+            ("grub-2.16-for-windows/", b""),
+            ("grub-2.16-for-windows/themes/", b""),
+            ("grub-2.16-for-windows/themes/starfield/", b""),
+            ("grub-2.16-for-windows/i386-pc/", b""),
+            ("grub-2.16-for-windows/grub-mkimage.exe", b"MK"),
+            ("grub-2.16-for-windows/i386-pc/boot.img", b"BOOTIMG"),
+        ]);
+        std::fs::write(dir.join("grub-2.16-for-windows.zip"), &zip).unwrap();
+        let got = ensure_grub_toolkit(&dir).unwrap().expect("co toolkit");
+        assert!(got.join("grub-mkimage.exe").is_file());
+        assert!(got.join("i386-pc").join("boot.img").is_file());
+        assert!(got.join("themes").join("starfield").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `CH-1293`: van tu choi `..`, segment rong, duong dan tuyet doi va o dia
+    /// Windows — chi noi long dau `/` cua entry thu muc, khong noi long chot an toan.
+    #[test]
+    fn extract_zip_rejects_unsafe_entries() {
+        for (i, bad) in [
+            "grub-2.16-for-windows/../evil.txt",
+            "grub-2.16-for-windows/./evil.txt",
+            "grub-2.16-for-windows//evil.txt",
+            "/evil.txt",
+            "grub-2.16-for-windows/C:/evil.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dest = std::env::temp_dir().join(format!(
+                "zip1293-bad-{}-{i}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dest);
+            let zip = make_zip(&[(bad, b"x")]);
+            let got = extract_zip_to(&zip, &dest);
+            assert!(got.is_err(), "phai tu choi entry {bad}: {got:?}");
+            assert!(
+                !dest.join("evil.txt").exists(),
+                "khong duoc ghi file ngoai {dest:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dest);
+        }
     }
 }

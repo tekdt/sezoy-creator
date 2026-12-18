@@ -706,6 +706,18 @@ fn chep_vao_volume(
 /// trước khi hàm này được gọi — hàm không tự kiểm lại.
 pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // `CH-1293`: job phai chuyen `queued -> running` NGAY khi luong bat dau.
+        // Truoc day `dat_dang_chay()` chi duoc goi trong `chay_ghi_dia`, sau
+        // `khoa_volume_cua_dia` (IOCTL lock/dismount + sleep 600ms) va
+        // `OpenOptions::open` — neu hai buoc do cham/treo thi GUI giu
+        // "Queued 0.0%" va nut Stop bi khoa. Danh dau running truoc, roi moi
+        // khoa volume/mo handle.
+        store.dat_dang_chay();
+        eprintln!("[job] write start: {}", yc.device);
+        if store.bi_huy() {
+            store.dat_huy();
+            return;
+        }
         // `OD-177` ap cho ca duong job nen (GUI): Windows giu volume cua USB
         // vua cam ⇒ mo handle `\\.\PhysicalDriveN` de ghi bi `Access is denied
         // (os error 5)` (do that: USB con phan vung dang mount). Khoa + dismount
@@ -714,6 +726,10 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
         // `build-media --disk` da lam dung tu dau — duong GUI truoc day thieu.
         #[cfg(windows)]
         let _khoa_volume = khoa_volume_cua_dia(&yc.device);
+        if store.bi_huy() {
+            store.dat_huy();
+            return;
+        }
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)

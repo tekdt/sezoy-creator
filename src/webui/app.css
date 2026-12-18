@@ -141,6 +141,10 @@ img.brand-mark { background: none; object-fit: contain; }
 .btn { font: inherit; font-weight: 600; padding: 8px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; transition: background var(--ease), border-color var(--ease), box-shadow var(--ease); }
 .btn:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
 .btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
+/* Khi job dang chay, moi input/select (tru #lang) bi khoa. */
+input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-allowed; }
+.acct-btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
+.dev:disabled { opacity: .5; cursor: not-allowed; }
 .btn-primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .btn-primary:hover:not(:disabled) { filter: brightness(1.05); }
 .btn-quiet { background: transparent; color: var(--muted); }

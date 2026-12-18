@@ -165,11 +165,12 @@
            trên máy này. Token đã bind với máy khác hiện "(bound)". -->
       <label class="field"><span data-i18n="child_token_label">Child token for this boot device</span>
         <select id="childsel"></select></label>
+      <p id="childmsg" class="msg msg-err" aria-live="polite"></p>
       <div class="actions actions--center">
         <button id="jstart" class="btn btn-primary" data-i18n="btn_job_start">Create boot media</button>
         <button id="jcancel" class="btn btn-quiet" data-i18n="btn_job_cancel" disabled>Cancel</button>
       </div>
-      <p id="jtext" class="muted"></p>
+      <p id="jtext" class="muted" aria-live="polite"></p>
       <progress id="jbar" class="bar" max="100" value="0"></progress>
       <pre id="jlog" class="log"></pre>
     </div>

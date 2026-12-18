@@ -579,10 +579,22 @@ impl<B: AuthBackend> HttpView<B> {
                 let _ = crate::childtokens::luu_token(k.as_ref(), entry);
             }
         }
+        // `CH-1293`: bao cho GUI biet token nao dung lai duoc tren MAY NAY.
+        // Token cu (cap truoc `CH-1249`) chi con hash phia SaaS, khong co
+        // secret trong kho may ⇒ khong the ghi media. Truoc day dropdown van
+        // liet ke va chi bao loi sau khi bam Create; gio danh dau tu dau de
+        // khong bat nguoi dung cho loi mu.
+        let khoa = crate::session::khoa_may();
+        let stored = crate::childtokens::doc_all(khoa.as_ref()).unwrap_or_default();
+        let current_id = self.engine.child_token_id().map(str::to_string);
         let arr: Vec<Value> = list
             .tokens
             .iter()
             .map(|t| {
+                let reusable = t.status != "revoked"
+                    && (t.token.is_some()
+                        || current_id.as_deref() == Some(t.id.as_str())
+                        || stored.iter().any(|e| e.id == t.id));
                 json!({
                     "id": t.id,
                     "label": t.label,
@@ -591,6 +603,7 @@ impl<B: AuthBackend> HttpView<B> {
                     "bound_at": t.bound_at,
                     "created_at": t.created_at,
                     "last_seen_at": t.last_seen_at,
+                    "reusable": reusable,
                 })
             })
             .collect();
@@ -1627,6 +1640,14 @@ fn app_js() -> String {
 }
 
 fn err_json(status: u16, code: &str, message: &str) -> HttpResponse {
+    // `CH-1293`: khong bao gio tra `message` rong. Truoc day mot so loi (vi du
+    // token cu khong co secret) co the hien `""` tren GUI; ma loi la nguon
+    // du phong on dinh de client dich va hien thi.
+    let message = if message.trim().is_empty() {
+        code
+    } else {
+        message
+    };
     HttpResponse::json(status, &json!({ "error": code, "message": message }))
 }
 
@@ -1930,6 +1951,18 @@ mod tests {
         assert_eq!(v.handle(&req("GET", "/etc/passwd", "")).status, 404);
         assert_eq!(v.handle(&req("GET", "/../../x", "")).status, 404);
         assert_eq!(v.handle(&req("DELETE", "/api/status", "")).status, 405);
+    }
+
+    /// `CH-1293`: loi API khong bao gio co `message` rong — GUI cu hien `""`
+    /// khi mot loi khong kem thong diep. Ma loi la fallback bat buoc.
+    #[test]
+    fn err_json_never_has_empty_message() {
+        let r = err_json(409, "child_token_unavailable", "");
+        let j = body_json(&r);
+        assert_eq!(j["error"], "child_token_unavailable");
+        assert_eq!(j["message"], "child_token_unavailable");
+        let raw = String::from_utf8_lossy(&r.body);
+        assert!(!raw.contains("\"message\":\"\""), "message rong: {raw}");
     }
 
     #[test]
@@ -2284,7 +2317,11 @@ mod tests {
         assert!(!h.contains("id=\"out\""), "khoi #out phai da bo");
         assert!(
             !js.contains("has_local_secret"),
-            "dropdown khong duoc vo hieu hoa token theo secret cuc bo"
+            "khong dung ten truong cu has_local_secret"
+        );
+        assert!(
+            js.contains("tok.reusable !== false"),
+            "dropdown danh dau token khong co secret la khong dung duoc"
         );
         assert!(
             js.contains("confirm1_usb") && js.contains("confirm2_hdd"),
@@ -3067,7 +3104,15 @@ mod tests {
         assert!(h.contains("id=\"jcancel\""), "thieu nut huy job");
         // `CH-1244`: chua chay job thi nut Huy phai disabled san trong HTML.
         assert!(h.contains("data-i18n=\"btn_job_cancel\" disabled"), "nut Huy chua disabled mac dinh");
-        assert!(js.contains("jc.disabled = !(job && job.state === 'running')"), "Huy chi sang khi job dang chay");
+        // `CH-1293`: nut Cancel doi thanh Stop va enable khi job `queued`/`running`;
+        // khoa moi dieu khien khac (tru Stop + doi ngon ngu).
+        assert!(js.contains("function jobActive"), "thieu jobActive");
+        assert!(js.contains("t('btn_job_stop')"), "thieu nhan Stop");
+        assert!(js.contains("setControlsLocked"), "thieu khoa dieu khien");
+        assert!(
+            js.contains("job.state === 'queued' || job.state === 'running'"),
+            "job queued phai duoc coi la dang chay"
+        );
         assert!(h.contains("id=\"jbar\""), "thieu thanh tien trinh");
         assert!(h.contains("id=\"jtext\""), "thieu text tien trinh");
         assert!(js.contains("/api/job/start"), "thieu loi goi start");
@@ -3150,6 +3195,15 @@ mod tests {
             "confirm2_hdd",
             "signout_forget_confirm",
             "err_child_token_unavailable",
+            // `CH-1293`: nhan Stop + thong bao token cu thieu secret + loi
+            // khong bao gio rong.
+            "btn_job_stop",
+            "job_starting",
+            "job_stopping",
+            "child_token_no_secret",
+            "child_token_some_unavailable",
+            "err_unknown",
+            "err_network",
         ] {
             for lang in ["en", "cn", "vi"] {
                 let v = i18n::locale_json(lang).unwrap();
@@ -3238,8 +3292,12 @@ mod tests {
         assert_eq!(j["child_tokens"][0]["id"], "cid1");
         assert_eq!(j["child_tokens"][0]["bound"], true);
         assert_eq!(j["child_tokens"][1]["bound"], false);
-        // `CH-1248`: khong con co has_local_secret de vo hieu hoa token.
+        // `CH-1248`: khong con co has_local_secret; `CH-1293`: co `reusable`
+        // (secret co trong kho may hoac SaaS tra kem ⇒ dung lai duoc; token cu
+        // chi con hash phia SaaS bi danh dau khong dung lai duoc).
         assert!(j["child_tokens"][0].get("has_local_secret").is_none());
+        assert_eq!(j["child_tokens"][0]["reusable"], true);
+        assert_eq!(j["child_tokens"][1]["reusable"], false);
         assert_eq!(j["quota"]["remaining"], 18);
         // Khong lo secret nao trong response (parent token + child secret
         // `CH-1249` deu khong xuong browser).

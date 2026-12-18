@@ -65,7 +65,7 @@ function wireAuth() {
     $('auth-msg').textContent = '';
     const [s, v] = await j('POST', path, payload);
     if (clearId && $(clearId)) $(clearId).value = '';
-    if (s >= 400) { $('auth-msg').textContent = errLine(s, v); return; }
+    if (isFail(s)) { $('auth-msg').textContent = errLine(s, v); return; }
     await refreshStatus();
   };
   $('facc') && ($('facc').onsubmit = ev => {
@@ -86,7 +86,7 @@ function wireAuth() {
 // Trang thai dung chung tu /api/status (khong lo token).
 async function refreshStatus() {
   const [s, v] = await j('GET', '/api/status');
-  if (s >= 400) return v;
+  if (isFail(s)) return v;
   authState = v.state || 'idle';
   $('state').textContent = t('state_' + authState) || authState || '…';
   $('state').className = 'pill ' + (authState === 'configured' ? 'ok' : authState === 'awaiting_approval' ? 'busy' : '');
@@ -109,31 +109,38 @@ function fillChildOptions(list, prev) {
     const o = document.createElement('option');
     o.value = val; o.textContent = text;
     sel.appendChild(o);
+    return o;
   };
   // Mac dinh: tao child token MOI cho lan ghi nay.
   mk('new', t('child_token_new'));
   list.forEach(tok => {
     if (tok.status === 'revoked') return;
-    // hien thi DAY DU moi child token cua parent token, khong
-    // vo hieu hoa token nao. Token tao o may khac van chon duoc; neu secret
-    // khong co o kho may nay thi job/start moi bao loi ro rang (SaaS chi
-    // giu hash, khong khoi phuc duoc secret da cap) — quyet dinh chon van
-    // thuoc ky thuat vien.
-    mk(tok.id, tok.id + (tok.label ? ' · ' + tok.label : '') + (tok.bound ? ' (' + t('child_bound') + ')' : ''));
+    // `reusable` do server tinh: co secret trong kho may (hoac SaaS tra kem)
+    // thi moi ghi media duoc. Token cu chi con hash phia SaaS phai bi danh
+    // dau NGAY trong dropdown thay vi de nguoi dung bam Create roi moi loi.
+    // Server cu khong co truong nay ⇒ coi nhu dung duoc (tuong thich nguoc).
+    const usable = tok.reusable !== false;
+    const text = tok.id + (tok.label ? ' · ' + tok.label : '')
+      + (tok.bound ? ' (' + t('child_bound') + ')' : '')
+      + (usable ? '' : ' · ' + t('child_token_no_secret'));
+    const o = mk(tok.id, text);
+    if (!usable) { o.disabled = true; o.dataset.unavailable = '1'; }
   });
-  const keep = [...sel.options].some(o => o.value === prev);
+  const keep = [...sel.options].find(o => o.value === prev && !o.disabled);
   sel.value = keep ? prev : 'new';
 }
 async function loadChildTokens() {
   const sel = $('childsel'); if (!sel) return;
   const prev = sel.value || 'new';
   const [s, v] = await j('GET', '/api/auth/child-tokens');
-  if (s >= 400) {
+  if (isFail(s)) {
     // KHONG nuot loi. Truoc day cho nay `return` im lang nen dropdown
     // rong ma khong ai biet vi sao; nguoi dung chi thay nut Tao bao
     // "Unexpected state. Refresh and try again." (409 `wrong_state` khi engine
     // thieu parent token). Hien dung ma loi de biet can dang nhap lai.
     fillChildOptions(childTokensLoaded, prev);
+    const msg = errLine(s, v);
+    if ($('childmsg')) $('childmsg').textContent = msg;
     show(s, v);
     return;
   }
@@ -143,6 +150,15 @@ async function loadChildTokens() {
     $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0;
   }
   fillChildOptions(childTokensLoaded, prev);
+  // Bao so token KHONG dung lai duoc tren may nay (thieu secret) ngay tren
+  // buoc 4, khong de chi hien sau khi bam Create.
+  const unavailable = childTokensLoaded.filter(t => t.status !== 'revoked' && t.reusable === false).length;
+  const cm = $('childmsg');
+  if (cm) {
+    cm.textContent = unavailable
+      ? t('child_token_some_unavailable').replace('{n}', unavailable)
+      : '';
+  }
 }
 
 /* ---------- i18n ---------- */
@@ -159,12 +175,24 @@ function applyI18n(root) {
 async function j(method, path, body) {
   const opt = { method, headers: { ...H } };
   if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
-  const r = await fetch(path, opt);
+  let r;
+  try {
+    r = await fetch(path, opt);
+  } catch (e) {
+    // fetch reject (server tat/mat mang): tra loi co thong diep, KHONG de
+    // handler async nem loi roi bo trong #jtext.
+    return [0, { error: 'network', message: String((e && e.message) || e) }];
+  }
   let v = null; try { v = await r.json(); } catch (e) { }
-  return [r.status, v || {}];
+  // Response rong/khong phai JSON: van phai co mot cau loi doc duoc.
+  if (!v || typeof v !== 'object') {
+    v = { error: 'http', message: 'HTTP ' + r.status + (r.statusText ? ' ' + r.statusText : '') };
+  }
+  return [r.status, v];
 }
 // Loi API hien thi theo MA on dinh (`error`), dich bang khoa `err_<code>`
-// o tung LOCALES. Khong dich duoc thi dung `message` tieng Anh cua server.
+// o tung LOCALES. Khong dich duoc thi dung `message` tieng Anh cua server,
+// cuoi cung la cau "Unknown error." — khong bao gio tra chuoi rong.
 function errText(v) {
   const code = v && v.error;
   if (code) {
@@ -173,16 +201,19 @@ function errText(v) {
     const b = (I18N.en && I18N.en.translations) || {};
     if (f[k] || b[k]) return t(k);
   }
-  return (v && (v.message || v.error)) || '';
+  const m = (v && (v.message || v.error)) || '';
+  return m || t('err_unknown');
 }
 function errLine(s, v) {
   const m = errText(v);
-  return t('err_prefix') + ' ' + s + (m ? ' ' + m : '');
+  return [t('err_prefix'), s > 0 ? String(s) : '', m].filter(Boolean).join(' ');
 }
+// Thanh cong la 2xx; status 0 = fetch reject (server tat/mat mang) cung la loi.
+function isFail(s) { return !(s >= 200 && s < 300); }
 function show(s, v) {
   // khong con khoi JSON tho (#out da bo khoi HTML cung nut doi
   // child token) — chi hien cau loi dich theo ma loi khi co loi.
-  if ($('err')) $('err').textContent = s >= 400 ? errLine(s, v) : '';
+  if ($('err')) $('err').textContent = isFail(s) ? errLine(s, v) : '';
 }
 
 /* ---------- state wizard ---------- */
@@ -265,6 +296,9 @@ function renderSteps() {
   nextBtn.hidden = S.step >= 4;
   // tong hop xac nhan
   if (S.step === 3) renderSummary();
+  // Dang chay job thi moi dieu khien (tru Stop + doi ngon ngu) phai bi khoa;
+  // renderSteps co the chay lai luc doi ngon ngu nen phai ap lai khoa o day.
+  setControlsLocked(jobActive(lastJob));
   void done;
 }
 
@@ -362,7 +396,7 @@ async function loadDevices() {
   const list = $('devlist'); if (!list) return;
   list.innerHTML = '';
   S.devices = v.devices || [];
-  if (s >= 400 || S.devices.length === 0) { $('devsum').textContent = t('devices_empty'); return; }
+  if (isFail(s) || S.devices.length === 0) { $('devsum').textContent = t('devices_empty'); return; }
   $('devsum').textContent = t('devices_count').replace('{n}', S.devices.length);
   S.devices.forEach(d => {
     // chi chan khi assess ket luan Impossible. Dia he thong co
@@ -378,7 +412,7 @@ async function loadDevices() {
     btn.addEventListener('click', async () => {
       if (blocked) { $('devdetail').textContent = t('verdict_impossible'); return; }
       const [st, sv] = await j('POST', '/api/device/select', { id: d.id });
-      if (st >= 400) { $('devdetail').textContent = errLine(st, sv); return; }
+      if (isFail(st)) { $('devdetail').textContent = errLine(st, sv); return; }
       S.selectedId = d.id;
       S.selected = sv.selected || d;
       invalidateConfirm();
@@ -398,7 +432,7 @@ async function loadDevices() {
 // lan UEFI, ca SB Bat lan Tat — grub.cfg re nhanh luc chay).
 async function loadMediaTargets() {
   const [s, v] = await j('GET', '/api/media/targets');
-  if (s >= 400) { $('mmsg').textContent = t('err_prefix') + ' ' + s; return; }
+  if (isFail(s)) { $('mmsg').textContent = errLine(s, v); return; }
   S.targets = v.targets || [];
   S.assetsDir = v.assets_dir || null;
   // Khong co assets-dir => bao DUNG mot dong (owner: thong bao ra roi "serve was
@@ -452,7 +486,7 @@ async function checkAssets() {
     // Cung nghia voi `--allow-unpinned` cua CLI; ket qua LUON duoc bao ra duoi
     // dang `unpinned_used` de khong ai tuong file do da duoc kiem hash.
     const [s, v] = await j('GET', '/api/media/assets?target=' + encodeURIComponent(target) + '&allow_unpinned=1&fetch=1');
-    if (s >= 400) {
+    if (isFail(s)) {
       S.mediaOk = false; renderSteps();
       assetState = (v.error === 'assets_dir_not_set') ? { kind: 'no_dir' } : { kind: 'error', text: errLine(s, v) };
       paintAssetMsg();
@@ -555,12 +589,50 @@ function wireStep3() {
 const jbar = () => $('jbar'), jtext = () => $('jtext'), jlog = () => $('jlog');
 let lastJob = null, jTimer = null;
 function jobPct(p) { p = Number(p); return isFinite(p) ? Math.max(0, Math.min(100, p)) : 0; }
+// Job con hieu luc khi server chua ket thuc. `queued` PHAI duoc coi la dang
+// chay: `start_write_job` khoa volume/mo handle truoc khi ghi tien do, va
+// truoc day UI dung poll ngay o `queued` ⇒ man hinh dung "Queued 0.0%".
+function jobActive(job) {
+  return !!job && (job.state === 'queued' || job.state === 'running');
+}
+// Khoa moi input/button trong #main, tru nut Stop (#jcancel); #lang nam
+// ngoai #main nen van doi ngon ngu duoc. Luu trang thai disabled cu de tra lai
+// dung (Back bi disable o buoc 1, Next bi disable khi buoc chua xong...).
+function setControlsLocked(lock) {
+  const m = $('main');
+  if (m) m.querySelectorAll('button, input, select, textarea').forEach(el => {
+    if (el.id === 'jcancel') return;
+    if (lock) {
+      if (el.dataset.lockPrev === undefined) el.dataset.lockPrev = el.disabled ? '1' : '0';
+      el.disabled = true;
+    } else if (el.dataset.lockPrev !== undefined) {
+      el.disabled = el.dataset.lockPrev === '1';
+      delete el.dataset.lockPrev;
+    }
+  });
+  // Menu Account cung la thao tac: dong va khoa khi dang ghi dia.
+  const acct = $('acct-toggle');
+  if (acct) {
+    if (lock) {
+      acct.disabled = true;
+      if ($('acct-panel')) $('acct-panel').hidden = true;
+      acct.setAttribute('aria-expanded', 'false');
+    } else {
+      acct.disabled = false;
+    }
+  }
+}
 function renderJob() {
   if (!jtext()) return;
   const job = lastJob;
-  // chua chay job (hoac da xong/loi) thi khong co gi de huy.
+  const active = jobActive(job);
   const jc = $('jcancel');
-  if (jc) jc.disabled = !(job && job.state === 'running');
+  if (jc) {
+    jc.disabled = !active;
+    // Khi da bam Create thi nut Cancel doi thanh Stop (yeu cau owner).
+    jc.textContent = active ? t('btn_job_stop') : t('btn_job_cancel');
+  }
+  setControlsLocked(active);
   if (!job) { jtext().textContent = t('job_no_job'); jbar().value = 0; jlog().textContent = ''; return; }
   const st = t('job_stage_' + job.stage), rs = t('job_state_' + job.state);
   jtext().textContent = st + ': ' + rs + ' ' + jobPct(job.progress).toFixed(1) + '%' + (job.detail ? (', ' + job.detail) : '');
@@ -569,49 +641,101 @@ function renderJob() {
   // buoc 4 "done" khi job xong => 4 xanh
   const st4 = document.querySelector('.step[data-step="4"]');
   if (st4) {
-    if (lastJob && lastJob.state === 'done') st4.dataset.state = 'done';
-    else if (lastJob && lastJob.state === 'running') st4.dataset.state = 'active';
+    if (job.state === 'done') st4.dataset.state = 'done';
+    else if (active) st4.dataset.state = 'active';
   }
 }
 function stopJobPoll() { if (jTimer) { clearTimeout(jTimer); jTimer = null; } }
 function startJobPoll() { stopJobPoll(); pollJob(); }
 async function pollJob() {
   let s = 0, txt = '';
-  try { const r = await fetch('/api/job/stream', { headers: H, cache: 'no-store' }); s = r.status; txt = await r.text(); } catch (e) { return; }
-  if (s >= 400) { if (jtext()) jtext().textContent = t('err_prefix') + ' ' + s; return; }
+  try {
+    const r = await fetch('/api/job/stream', { headers: H, cache: 'no-store' });
+    s = r.status; txt = await r.text();
+  } catch (e) {
+    // Loi tam thoi: van con job => thu lai, va bao ro thay vi dung im lang.
+    if (jtext()) jtext().textContent = errLine(0, { error: 'network', message: String((e && e.message) || e) });
+    if (jobActive(lastJob)) jTimer = setTimeout(pollJob, 1000);
+    return;
+  }
+  if (s >= 400) {
+    if (jtext()) jtext().textContent = t('err_prefix') + ' ' + s;
+    if (jobActive(lastJob)) jTimer = setTimeout(pollJob, 1000);
+    return;
+  }
   let v = null;
   txt.split('\n').forEach(l => { if (l.indexOf('data:') === 0) { try { v = JSON.parse(l.slice(5).trim()); } catch (e) { } } });
-  if (v) { lastJob = v.job || null; renderJob(); }
-  if (!lastJob || lastJob.state !== 'running') { stopJobPoll(); return; }
+  if (!v) { if (jobActive(lastJob)) jTimer = setTimeout(pollJob, 1000); return; }
+  lastJob = v.job || null;
+  renderJob();
+  // `queued` cung phai poll tiep (xem jobActive).
+  if (!jobActive(lastJob)) { stopJobPoll(); return; }
   jTimer = setTimeout(pollJob, 500);
+}
+// Tra nut ve trang thai "chua chay" sau khi job/start bi tu choi.
+function restoreJobButtons() {
+  const jc = $('jcancel');
+  if (jc) { jc.disabled = true; jc.textContent = t('btn_job_cancel'); }
+  setControlsLocked(false);
 }
 function wireStep4() {
   $('jstart') && ($('jstart').onclick = async () => {
     // Media da arch: target suy ra tu arch (UEFI+SB; grub.cfg re nhanh luc chay).
     const target = targetFor(S.arch) || '';
     const isSys = !!(S.selected && S.selected.system_disk);
-    // USB (removable) LA dich GHI THAT. Truoc day chi dia he thong
-    // moi di `ghi-dia`; moi dia khac (ke ca USB) roi vao `cay-file` nen nut
-    // "Create boot media" chi dung cay thu muc trong out-dir (`.run-out`) va
-    // KHONG cham vao USB — dung loi owner bao. Tu day: da chon dia ghi duoc
-    // (`removable` hoac dia he thong) ⇒ `ghi-dia`; `cay-file` chi con la duong
-    // an toan khi khong co dia nao (khong the tới buoc 4).
     const writeDisk = !!(S.selected && (S.selected.removable || isSys));
-    const [s, v] = await j('POST', '/api/job/start', {
-    // Dia he thong: `ghi-dia` che do Sidecar (ghi ke + boot entry); USB:
-    // `ghi-dia` che do WholeDevice (tao bang phan vung + ESP + DATA).
-    mode: writeDisk ? 'ghi-dia' : 'cay-file', target: target,
-    confirmations: (($('cf1') && $('cf1').checked) ? 1 : 0) + (($('cf2') && $('cf2').checked) ? 1 : 0),
-    allow_system_disk_sidecar: isSys,
-    table: S.table, datafs: S.datafs, label: S.label,
-    boot_timeout: Number(($('btimeout') || {}).value) || 3,
-    // "new" (mac dinh) hoac id token cu do ky thuat vien chon.
-    child_choice: (($('childsel') || {}).value) || 'new',
+    // Token dang chon ma server bao khong co secret ⇒ bao ngay, khong gui
+    // job/start de roi hien loi sau khi da khoa UI.
+    const sel = $('childsel');
+    const chosen = sel && sel.selectedOptions && sel.selectedOptions[0];
+    if (chosen && chosen.disabled) {
+      jtext().textContent = t('err_child_token_unavailable');
+      return;
+    }
+    // Khoa ngay khi bam: Create disable, Cancel -> Stop enable. Neu request
+    // loi thi mo lai o nhanh >=400/catch.
+    setControlsLocked(true);
+    const jc = $('jcancel');
+    if (jc) { jc.disabled = false; jc.textContent = t('btn_job_stop'); }
+    if (jtext()) jtext().textContent = t('job_starting');
+    try {
+      const [s, v] = await j('POST', '/api/job/start', {
+        // Dia he thong: `ghi-dia` che do Sidecar (ghi ke + boot entry); USB:
+        // `ghi-dia` che do WholeDevice (tao bang phan vung + ESP + DATA).
+        mode: writeDisk ? 'ghi-dia' : 'cay-file', target: target,
+        confirmations: (($('cf1') && $('cf1').checked) ? 1 : 0) + (($('cf2') && $('cf2').checked) ? 1 : 0),
+        allow_system_disk_sidecar: isSys,
+        table: S.table, datafs: S.datafs, label: S.label,
+        boot_timeout: Number(($('btimeout') || {}).value) || 3,
+        // "new" (mac dinh) hoac id token cu do ky thuat vien chon.
+        child_choice: (($('childsel') || {}).value) || 'new',
+      });
+      if (isFail(s)) {
+        jtext().textContent = errLine(s, v);
+        restoreJobButtons();
+        return;
+      }
+      lastJob = v.job || null; renderJob(); startJobPoll(); void loadChildTokens();
+    } catch (e) {
+      jtext().textContent = errLine(0, { error: 'network', message: String((e && e.message) || e) });
+      restoreJobButtons();
+    }
   });
-    if (s >= 400) { jtext().textContent = errLine(s, v); return; }
-    lastJob = v.job || null; renderJob(); startJobPoll(); void loadChildTokens();
+  $('jcancel') && ($('jcancel').onclick = async () => {
+    if (!jobActive(lastJob)) return;
+    const jc = $('jcancel');
+    if (jc) jc.disabled = true;
+    if (jtext()) jtext().textContent = t('job_stopping');
+    try {
+      const [s, v] = await j('POST', '/api/job/cancel');
+      if (isFail(s)) jtext().textContent = errLine(s, v);
+      else lastJob = v.job || lastJob;
+    } catch (e) {
+      jtext().textContent = errLine(0, { error: 'network', message: String((e && e.message) || e) });
+    }
+    renderJob();
+    if (jobActive(lastJob)) startJobPoll();
   });
-  $('jcancel') && ($('jcancel').onclick = async () => { const [s, v] = await j('POST', '/api/job/cancel'); if (s < 400) { lastJob = v.job || null; renderJob(); } });
 }
 
 /* ---------- tai khoan (trong details) ---------- */
@@ -650,7 +774,7 @@ function wireAccount() {
       forget = window.confirm(t('signout_forget_confirm'));
     }
     const [s, v] = await j('POST', '/api/auth/signout', { forget_save: forget });
-    if (s >= 400) { show(s, v); return; }
+    if (isFail(s)) { show(s, v); return; }
     try { location.reload(); } catch (e) { }
   });
   refresh();
