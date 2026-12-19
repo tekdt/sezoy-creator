@@ -1278,6 +1278,11 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    // `CH-1308`: sidecar trên đĩa hệ thống của host Linux dùng thư mục EFI
+    // riêng trong `lap` — phải biết trước khi lắp layout (đích ghi đĩa thật
+    // nằm ở bước 8, layout sinh ở bước 5 này).
+    let sidecar_linux = cfg!(target_os = "linux")
+        && a.disk.as_deref().is_some_and(|d| disk_is_system_disk(d));
     let yc = sezoy_creator::mediabuild::YeuCauNoiDung {
         target,
         assets: &adir,
@@ -1286,6 +1291,7 @@ fn cmd_build_media(args: &[String]) -> ExitCode {
         auth: auth_for_media,
         lkrn_path: "/boot/ipxe.lkrn".to_string(),
         esp_img_path: None,
+        sidecar_linux,
     };
     let mut layout = match sezoy_creator::mediabuild::lap_as_layout(&yc) {
         Ok(l) => l,
@@ -1439,6 +1445,27 @@ fn legacy_boot_code(a: &MediaArgs) -> Result<Vec<u8>, String> {
 /// Tái dùng đúng đường GUI dùng (`mediapipe::create_media`), để hai lối ghi
 /// hành xử như nhau. Cổng an toàn: `--confirm` bắt buộc; thiết bị phải
 /// `removable`, không phải đĩa hệ thống.
+/// `CH-1308`: đĩa đích có phải đĩa hệ thống không (để `lap` chọn thư mục
+/// EFI riêng cho sidecar Linux). Cùng phép khớp tên đĩa với `cmd_ghi_dia`;
+/// lỗi liệt kê ⇒ `false` (đường ghi đĩa thật vẫn tự kiểm và từ chối sau đó).
+fn disk_is_system_disk(disk: &str) -> bool {
+    let Ok(snaps) = sezoy_creator::diskprobe::list_snapshots() else {
+        return false;
+    };
+    snaps.iter().any(|s| {
+        let khop = s.path == disk
+            || disk
+                .parse::<u32>()
+                .ok()
+                .map(|n| {
+                    s.path.contains(&format!("PhysicalDrive{n}"))
+                        || s.path.ends_with(&format!("sd{}", (b'a' + n as u8) as char))
+                })
+                .unwrap_or(false);
+        khop && s.system_disk
+    })
+}
+
 fn cmd_ghi_dia(
     a: &MediaArgs,
     disk: &str,

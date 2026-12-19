@@ -1209,6 +1209,7 @@ impl<B: AuthBackend> HttpView<B> {
                 auth,
                 lkrn_path: "/boot/ipxe.lkrn".to_string(),
                 esp_img_path: None,
+                sidecar_linux: false,
             };
             let layout = crate::mediabuild::lap_as_layout(&yc).map_err(|e| e.to_string())?;
             Ok(layout.files)
@@ -1349,6 +1350,9 @@ impl<B: AuthBackend> HttpView<B> {
         // Cây module GRUB2: đọc từ assets dir (một nguồn với `start_cay`), không
         // phụ thuộc `--grub-toolkit` (GUI `serve` không có cờ đó).
         let extra = grub_modules_from_assets(&adir);
+        // `CH-1308`: sidecar trên host Linux dùng thư mục EFI riêng (xem
+        // `mediabuild::lap`). Intent ở dưới suy cùng điều kiện `system_disk`.
+        let sidecar_linux = dev.system_disk && cfg!(target_os = "linux");
         let yc = crate::mediabuild::YeuCauNoiDung {
             // `OD-189`: dùng ĐÚNG target người dùng chọn, không khoá cứng đa năng.
             target,
@@ -1360,6 +1364,7 @@ impl<B: AuthBackend> HttpView<B> {
             // `--iso`/asset dir; nếu thiếu, nhánh BIOS sẽ báo lỗi lúc chạy.
             lkrn_path: "/boot/ipxe.lkrn".to_string(),
             esp_img_path: None,
+            sidecar_linux,
         };
         let noi_dung = match crate::mediabuild::lap(&yc) {
             Ok(n) => n,

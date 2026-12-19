@@ -617,6 +617,19 @@ pub fn boot_entry_efi_path(arch: crate::TargetArch) -> String {
     format!(r"\EFI\BOOT\{}", arch.efi_boot_name())
 }
 
+/// Thư mục EFI **riêng** cho sidecar trên host Linux (`CH-1308`).
+///
+/// Ghi đè `\EFI\BOOT\BOOT<arch>.EFI` trên ESP của Linux đang chạy là phá
+/// boot fallback của distro (owner chốt: "phía Linux mà ghi đè là mất boot
+/// linux"). Entry `efibootmgr` vì vậy trỏ thẳng vào thư mục riêng này — đo
+/// VM Alpine: GRUB core nạp từ đây tự tìm `grub.cfg` cùng thư mục.
+pub const SIDECAR_EFI_DIR: &str = r"\EFI\SEZOY";
+
+/// Đường dẫn EFI của entry **sidecar Linux** theo kiến trúc đích (`CH-1308`).
+pub fn boot_entry_efi_path_sidecar(arch: crate::TargetArch) -> String {
+    format!(r"{SIDECAR_EFI_DIR}\{}", arch.efi_boot_name())
+}
+
 /// Tên hiển thị của entry Creator trong menu boot Windows (`OD-174`).
 pub const BOOT_ENTRY_DESCRIPTION: &str = "SEZOY Bootstrap";
 
@@ -1117,6 +1130,29 @@ mod tests {
         // Bat bien cu giu nguyen: chi dung '\', khong '/'.
         for a in [TargetArch::X86_64, TargetArch::I386, TargetArch::Aarch64] {
             assert!(!boot_entry_efi_path(a).contains('/'));
+        }
+    }
+
+    /// `CH-1308`: entry sidecar Linux trỏ thư mục riêng `/EFI/SEZOY` theo
+    /// kiến trúc — không bao giờ vào fallback `/EFI/BOOT` của distro.
+    #[test]
+    fn boot_entry_efi_path_sidecar_uses_private_dir() {
+        use crate::TargetArch;
+        assert_eq!(
+            boot_entry_efi_path_sidecar(TargetArch::X86_64),
+            r"\EFI\SEZOY\BOOTX64.EFI"
+        );
+        assert_eq!(
+            boot_entry_efi_path_sidecar(TargetArch::I386),
+            r"\EFI\SEZOY\BOOTIA32.EFI"
+        );
+        assert_eq!(
+            boot_entry_efi_path_sidecar(TargetArch::Aarch64),
+            r"\EFI\SEZOY\BOOTAA64.EFI"
+        );
+        for a in [TargetArch::X86_64, TargetArch::I386, TargetArch::Aarch64] {
+            assert!(!boot_entry_efi_path_sidecar(a).contains('/'));
+            assert!(!boot_entry_efi_path_sidecar(a).contains("BOOT\\"));
         }
     }
 

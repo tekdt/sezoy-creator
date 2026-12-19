@@ -44,6 +44,11 @@ pub struct YeuCauNoiDung<'a> {
     /// Đường `esp.img` **trên media** (nhánh UEFI `loopback` tới nó). Nếu nội
     /// dung ESP đã có `IPXE.EFI` trực tiếp, để `None` và dùng đường trực tiếp.
     pub esp_img_path: Option<String>,
+    /// `CH-1308`: ghi ké UEFI lên **ESP của Linux đang chạy** — đặt toàn bộ
+    /// file vào thư mục riêng `/EFI/SEZOY` (entry trỏ vào đó), không đụng
+    /// `/EFI/BOOT` (fallback của distro) hay `/EFI/ubuntu` (prefix nhúng).
+    /// Caller chỉ đặt `true` khi intent=`Sidecar` và host là Linux.
+    pub sidecar_linux: bool,
 }
 
 /// Nội dung đã lắp: danh sách file ESP + `boot.img` (cho MBR gap).
@@ -60,24 +65,45 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut push = |p: String, d: Vec<u8>| files.push((p, d));
 
+    // `CH-1308`: thư mục EFI đích trên ESP. Sidecar Linux phải vào thư mục
+    // RIÊNG `/EFI/SEZOY` — ghi đè `/EFI/BOOT/BOOT<arch>.EFI` là phá boot
+    // fallback của distro (owner chốt 2027-01-11). Nhánh nosb đã đo trên VM
+    // Alpine: GRUB core nạp từ `/EFI/SEZOY/BOOTX64.EFI` tự tìm
+    // `/EFI/SEZOY/grub.cfg`. SB bật thì shim nạp core với prefix nhúng
+    // `/EFI/ubuntu` ⇒ thư mục riêng không tới được ⇒ từ chối thẳng thay vì
+    // ghi đè file của distro.
+    let efi_dir: &str = if yc.sidecar_linux {
+        if plan.shim_for_grub == bootplan::ShimNeed::Required {
+            return Err(
+                "Secure Boot sidecar on a Linux ESP is not supported: the signed GRUB core \
+                 looks for grub.cfg under its embedded /EFI/ubuntu prefix, so a private \
+                 /EFI/SEZOY directory would never be reached — use the nosb target or WholeDevice"
+                    .into(),
+            );
+        }
+        "/EFI/SEZOY"
+    } else {
+        "/EFI/BOOT"
+    };
+
     // --- 1. Asset bắt buộc theo phương án (shim/grub/ipxe) ---
     for kind in crate::assets::required_for(&plan, yc.target.arch) {
         if let Some(bytes) = (yc.assets.reader())(kind) {
             let dest = match kind {
                 crate::assets::AssetKind::GrubShim => {
-                    format!("/EFI/BOOT/{}", yc.target.arch.efi_boot_name())
+                    format!("{efi_dir}/{}", yc.target.arch.efi_boot_name())
                 }
                 crate::assets::AssetKind::GrubCore => match plan.grub {
-                    bootplan::GrubFlavor::X86_64Efi => "/EFI/BOOT/grubx64.efi".into(),
-                    bootplan::GrubFlavor::I386Efi => "/EFI/BOOT/grubia32.efi".into(),
-                    bootplan::GrubFlavor::Arm64Efi => "/EFI/BOOT/grubaa64.efi".into(),
+                    bootplan::GrubFlavor::X86_64Efi => format!("{efi_dir}/grubx64.efi"),
+                    bootplan::GrubFlavor::I386Efi => format!("{efi_dir}/grubia32.efi"),
+                    bootplan::GrubFlavor::Arm64Efi => format!("{efi_dir}/grubaa64.efi"),
                     bootplan::GrubFlavor::I386Pc => continue,
                 },
                 crate::assets::AssetKind::IpxeShim | crate::assets::AssetKind::IpxeShimAa64 => {
-                    "/EFI/BOOT/shim_ipxe.efi".into()
+                    format!("{efi_dir}/shim_ipxe.efi")
                 }
                 crate::assets::AssetKind::IpxeBinary | crate::assets::AssetKind::IpxeBinaryAa64 => {
-                    "/EFI/BOOT/IPXE.EFI".into()
+                    format!("{efi_dir}/IPXE.EFI")
                 }
                 _ => continue,
             };
@@ -91,7 +117,7 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
                 && plan.shim_for_grub == bootplan::ShimNeed::NotNeeded
                 && plan.grub != bootplan::GrubFlavor::I386Pc;
             let copy_to =
-                boot_name.then(|| format!("/EFI/BOOT/{}", yc.target.arch.efi_boot_name()));
+                boot_name.then(|| format!("{efi_dir}/{}", yc.target.arch.efi_boot_name()));
             push(dest, bytes.clone());
             if let Some(b) = copy_to {
                 push(b, bytes);
@@ -105,13 +131,13 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
     // phải là **shim** (ký) khi SB Bật, `IPXE.EFI` trần khi SB Tắt: cả hai nằm
     // cùng `/EFI/BOOT/`. `render_dual` chain đúng đường dẫn được đưa.
     let efi_file = if plan.shim_for_ipxe == bootplan::ShimNeed::Required {
-        "/EFI/BOOT/shim_ipxe.efi"
+        format!("{efi_dir}/shim_ipxe.efi")
     } else {
-        "/EFI/BOOT/IPXE.EFI"
+        format!("{efi_dir}/IPXE.EFI")
     };
     let cfg = match &yc.esp_img_path {
         Some(esp) => grubcfg::render_universal(&plan, esp, &yc.lkrn_path)?,
-        None => grubcfg::render_dual(&plan, efi_file, &yc.lkrn_path)?,
+        None => grubcfg::render_dual(&plan, &efi_file, &yc.lkrn_path)?,
     };
     push("/boot/grub/grub.cfg".into(), cfg.into_bytes());
 
@@ -124,7 +150,13 @@ pub fn lap(yc: &YeuCauNoiDung<'_>) -> Result<NoiDung, String> {
     // vào prompt `grub>`. Ghi thêm điểm vào ở `/EFI/BOOT/grub.cfg` cho nhánh
     // KHÔNG shim. Nhánh CÓ shim (`uefi-sb`) giữ nguyên `/EFI/ubuntu` (shim nạp
     // GRUB2 với `prefix=/EFI/ubuntu`, bootplan.rs:226).
-    if let Some(prefix) = plan.grub_prefix {
+    // `CH-1308`: sidecar Linux chỉ đặt cầu nối trong thư mục riêng — core
+    // nosb tìm `grub.cfg` ở thư mục chứa chính nó (đo VM). Ghi thêm ở
+    // `/EFI/ubuntu` hay `/EFI/BOOT` là đụng file của distro.
+    if yc.sidecar_linux && plan.grub_prefix.is_some() {
+        let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
+        push(format!("{efi_dir}/grub.cfg"), entry.into_bytes());
+    } else if let Some(prefix) = plan.grub_prefix {
         let entry = grubcfg::render_prefix_entry(grubcfg::LOOPBACK_CFG);
         push(format!("{prefix}/grub.cfg"), entry.clone().into_bytes());
         // `OD-188`: điểm vào phải có ở **MỌI** nhánh UEFI, không chỉ nhánh
@@ -322,6 +354,7 @@ mod tests {
             auth: None,
             lkrn_path: "/boot/ipxe.lkrn".into(),
             esp_img_path: None,
+            sidecar_linux: false,
         };
         let nd = lap(&yc).unwrap();
         let find = |p: &str| {
@@ -340,6 +373,98 @@ mod tests {
             Some(core.as_slice())
         );
         let _ = AssetKind::GrubCore;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `CH-1308`: sidecar Linux nosb đặt **mọi** file EFI vào `/EFI/SEZOY` —
+    /// không đụng `/EFI/BOOT` (fallback của distro) hay `/EFI/ubuntu`
+    /// (prefix nhúng của GRUB core Canonical).
+    #[test]
+    fn sidecar_linux_uses_private_efi_dir() {
+        let dir = std::env::temp_dir().join(format!("mb1308-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = b"CORE".to_vec();
+        let ipxe = b"IPXE".to_vec();
+        std::fs::write(dir.join("grubx64.efi"), &core).unwrap();
+        std::fs::write(dir.join("ipxe.efi"), &ipxe).unwrap();
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-nosb").unwrap();
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: Vec::new(),
+            extra: Vec::new(),
+            auth: None,
+            lkrn_path: "/boot/ipxe.lkrn".into(),
+            esp_img_path: None,
+            sidecar_linux: true,
+        };
+        let nd = lap(&yc).unwrap();
+        let find = |p: &str| {
+            nd.files
+                .iter()
+                .find(|(k, _)| k == p)
+                .map(|(_, d)| d.clone())
+        };
+        assert_eq!(
+            find("/EFI/SEZOY/BOOTX64.EFI").as_deref(),
+            Some(core.as_slice()),
+            "GRUB core phai nam o thu muc rieng de entry tro vao"
+        );
+        assert_eq!(find("/EFI/SEZOY/grubx64.efi").as_deref(), Some(core.as_slice()));
+        assert_eq!(find("/EFI/SEZOY/IPXE.EFI").as_deref(), Some(ipxe.as_slice()));
+        assert!(
+            find("/EFI/SEZOY/grub.cfg").is_some(),
+            "cau noi phai nam cung thu muc voi core (core tu tim theo thu muc chua no)"
+        );
+        for (p, _) in &nd.files {
+            assert!(
+                !p.starts_with("/EFI/BOOT"),
+                "sidecar Linux khong duoc ghi vao fallback cua distro: {p}"
+            );
+            assert!(
+                !p.starts_with("/EFI/ubuntu"),
+                "sidecar Linux khong duoc ghi vao prefix nhung cua distro: {p}"
+            );
+        }
+        let main_cfg = find("/boot/grub/grub.cfg").expect("thieu grub.cfg chinh");
+        let main_cfg = String::from_utf8_lossy(&main_cfg);
+        assert!(
+            main_cfg.contains("/EFI/SEZOY/IPXE.EFI"),
+            "grub.cfg chinh phai chainload IPXE trong thu muc rieng:\n{main_cfg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `CH-1308`: sidecar Linux + Secure Boot bật bị **từ chối** — shim nạp
+    /// core với prefix nhúng `/EFI/ubuntu` nên thư mục riêng không tới được;
+    /// ghi đè `/EFI/BOOT` thay vào đó là phá boot của distro.
+    #[test]
+    fn sidecar_linux_secure_boot_is_refused() {
+        let dir = std::env::temp_dir().join(format!("mb1308sb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("grubx64.efi"), b"CORE").unwrap();
+        std::fs::write(dir.join("ipxe.efi"), b"IPXE").unwrap();
+        let assets = AssetDir::new(&dir);
+        let target = crate::assetsdir::parse_target("x86_64-uefi-sb").unwrap();
+        let yc = YeuCauNoiDung {
+            target,
+            assets: &assets,
+            isos: Vec::new(),
+            extra: Vec::new(),
+            auth: None,
+            lkrn_path: "/boot/ipxe.lkrn".into(),
+            esp_img_path: None,
+            sidecar_linux: true,
+        };
+        let err = match lap(&yc) {
+            Ok(_) => panic!("sidecar Linux + Secure Boot phai bi tu choi"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("Secure Boot sidecar on a Linux ESP is not supported"),
+            "phai tu choi ro rang, duoc: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -373,6 +498,7 @@ mod tests {
             auth: None,
             lkrn_path: "/boot/ipxe.lkrn".into(),
             esp_img_path: None,
+            sidecar_linux: false,
         };
         let nd = lap(&yc).unwrap();
         let lkrn = nd.files.iter().find(|(k, _)| k == "/boot/ipxe.lkrn");
@@ -403,6 +529,7 @@ mod tests {
             auth: None,
             lkrn_path: "/boot/ipxe.lkrn".into(),
             esp_img_path: None,
+            sidecar_linux: false,
         };
         let nd = lap(&yc).unwrap();
         assert!(nd.files.iter().all(|(k, _)| k != "/boot/ipxe.lkrn"));
@@ -438,6 +565,7 @@ mod tests {
             auth,
             lkrn_path: "/boot/ipxe.lkrn".to_string(),
             esp_img_path: None,
+            sidecar_linux: false,
         };
         let nd = lap(&yc).unwrap();
         let names: Vec<&str> = nd.files.iter().map(|(p, _)| p.as_str()).collect();
@@ -483,6 +611,7 @@ mod tests {
             auth: None,
             lkrn_path: "/boot/ipxe.lkrn".to_string(),
             esp_img_path: None,
+            sidecar_linux: false,
         };
         let nd = lap(&yc).unwrap();
         assert!(

@@ -575,8 +575,18 @@ fn tao_boot_entry(
             disk_number: 0,
             path: String::new(),
             timeout_seconds,
+            // `CH-1308`: sidecar Linux trỏ vào thư mục riêng `/EFI/SEZOY` —
+            // không ghi đè fallback `\EFI\BOOT\BOOT<arch>.EFI` của distro.
             efi_path: arch
-                .map(crate::executor::boot_entry_efi_path)
+                .map(|a| {
+                    if firmware.unwrap_or(crate::bootplan::Firmware::Uefi)
+                        == crate::bootplan::Firmware::Uefi
+                    {
+                        crate::executor::boot_entry_efi_path_sidecar(a)
+                    } else {
+                        crate::executor::boot_entry_efi_path(a)
+                    }
+                })
                 .unwrap_or_default(),
             // `OD-176`: Legacy => entry `bootsector` tren `{bootmgr}`.
             firmware: firmware.unwrap_or(crate::bootplan::Firmware::Uefi),
