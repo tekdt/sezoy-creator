@@ -37,7 +37,7 @@ bash run.sh ex mediapipe-test /tmp/x.img 128 --gpt --fs exfat
 
 ```bat
 build.bat [--backend zig|wsl|auto] [--windows-only] [--linux-only]
-          [--no-deb] [--dist <thư-mục>]
+          [--win-arch amd64|i386|arm64] [--no-deb] [--dist <thư-mục>]
 ```
 
 Script **tự kiểm và tự cài** mọi thứ còn thiếu: `rustup`/`cargo`, các rust
@@ -50,6 +50,9 @@ toolset MSVC ARM64 (qua VS Installer) và LLVM/`clang` (qua `winget`).
   chỉ là vỏ chứa — binary đích là musl tĩnh nên sản phẩm không phụ thuộc
   glibc của host nào.
 - `--windows-only` / `--linux-only`: chỉ build một nửa.
+- `--win-arch amd64|i386|arm64`: chỉ build **một** `.exe` theo kiến trúc đó
+  (toolset MSVC ARM64 và clang chỉ được kiểm/cài khi đích arm64 nằm trong
+  danh sách). Không truyền thì build đủ 3 `.exe` như cũ.
 - `--no-deb`: bỏ bước đóng gói `.deb`.
 
 ## 2. Linux / WSL — `build.sh`
@@ -115,30 +118,36 @@ chỉ khác quy ước tên gọi của Windows và Debian.
 
 ## 7. Worker build tự động (GitHub Actions)
 
-File `.github/workflows/build-worker.yml` build đủ 9 sản phẩm ngay trên repo, không
-cần máy cá nhân:
+File `.github/workflows/build-worker.yml` build ngay trên repo, không cần máy
+cá nhân. Lượt chạy tay có dropdown **product** để chọn đúng sản phẩm cần lấy:
 
-- **Job `windows`** (`windows-latest`): tự cài LLVM/clang và toolset MSVC ARM64
-  nếu thiếu, rồi chạy `build.bat --windows-only` ra 3 file `.exe`.
-- **Job `linux`** (`ubuntu-latest`): chạy `build.sh` ra 3 binary Linux musl tĩnh
-  cộng 3 gói `.deb`; `verify_static` trong script chặn binary link nhầm glibc.
-- Mỗi job đẩy bộ sản phẩm của mình lên tab **Actions** của repo (artifact
-  `creator-windows`, `creator-linux`, giữ 30 ngày).
+| `product` | Build |
+|---|---|
+| `all` (mặc định) | Đủ 9 sản phẩm như cũ |
+| `windows-amd64` / `windows-i386` / `windows-arm64` | Một `.exe` qua `build.bat --windows-only --win-arch <arch>` |
+| `linux-amd64` / `linux-i386` / `linux-arm64` | Một binary musl qua `build.sh --no-deb --targets "<arch>"` |
+| `deb-amd64` / `deb-i386` / `deb-arm64` | Một `.deb` qua `build.sh --targets "<arch>"` (binary đi kèm dùng để đóng gói, nhưng chỉ `.deb` được tải lên artifact) |
 
-Có hai cách chạy:
+Job không cần thiết bị bỏ qua hẳn: chọn một sản phẩm Windows thì job `linux`
+không chạy và ngược lại. Bước cài LLVM/clang và toolset MSVC ARM64 chỉ chạy
+khi đích arm64 (`.exe`) nằm trong lượt build. Sản phẩm lẻ nằm trong artifact
+`creator-windows` / `creator-linux` / `creator-deb` (giữ 30 ngày) để tải về
+kiểm thử.
 
-1. **Chạy tay (không phát hành release):** vào tab **Actions**, chọn **Build
-   worker**, bấm **Run workflow**, để trống ô `release_tag`. Kết quả là artifact
-   để tải về kiểm thử. Đây là cách dùng khi chưa muốn phát hành.
-2. **Phát hành release:** đẩy tag `vX.Y.Z` (ví dụ `git tag v0.1.0 && git push
-   origin v0.1.0`) hoặc bấm **Run workflow** và điền `release_tag` đúng bằng
-   `vX.Y.Z`. Job `release` kiểm đủ 9 sản phẩm, tạo `SHA256SUMS.txt`, rồi tạo
-   (hoặc cập nhật) GitHub Release với tên trùng khít tag.
+Cách chạy: vào tab **Actions**, chọn **Build worker**, bấm **Run workflow**,
+chọn **product**. Workflow chỉ chạy tay (`workflow_dispatch`), không có
+trigger theo tag, và **tuyệt đối không** tạo tag hay phát hành GitHub Release.
+Mục đích của worker là để người dùng tự build lấy một sản phẩm rồi tải
+artifact về.
+
+Phát hành chính thức là việc của owner repo: owner tự build đủ 9 sản phẩm
+bằng `build.bat` / `build.sh` trên máy của mình, kiểm tra file trong `dist/`
+(kèm `SHA256SUMS.txt` tự sinh từ các file đó), rồi đăng GitHub Release bằng
+tay. Tag của release phải là `vX.Y.Z` và khớp `version` trong `Cargo.toml`;
+không có bước tự động nào sửa số phiên bản hay tạo release thay owner.
 
 Lưu ý:
 
-- Tag/release phải là `vX.Y.Z` và khớp `version` trong `Cargo.toml`; workflow
-  không tự sửa số phiên bản.
-- Release chỉ dùng `secrets.GITHUB_TOKEN` có sẵn của Actions, không cần thêm
-  secret nào trong repo.
+- Quyền của workflow giữ ở mức `contents: read`; nó không có cách nào ghi
+  vào repo hay tạo release.
 - Mỗi lần chạy một nhóm `build-worker-<ref>`, không huỷ lần đang chạy dở.

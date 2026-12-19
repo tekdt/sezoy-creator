@@ -16,7 +16,7 @@ REM    sezoy-creator_<version>_{amd64,i386,arm64}.deb (cai tren moi ho Debian)
 REM
 REM  Cu phap:
 REM    build.bat [--backend zig^|wsl^|auto] [--windows-only] [--linux-only]
-REM              [--no-deb] [--dist <thu-muc>]
+REM              [--win-arch amd64^|i386^|arm64] [--no-deb] [--dist <thu-muc>]
 REM ===========================================================================
 setlocal EnableExtensions EnableDelayedExpansion
 set "WSL_UTF8=1"
@@ -38,6 +38,7 @@ if /I "%~1"=="--windows-only" ( set "DO_LINUX=0" & shift & goto parse )
 if /I "%~1"=="--linux-only"   ( set "DO_WIN=0" & shift & goto parse )
 if /I "%~1"=="--no-deb"       ( set "DO_DEB=0" & shift & goto parse )
 if /I "%~1"=="--dist"         ( set "DIST=%~2" & shift & shift & goto parse )
+if /I "%~1"=="--win-arch"     ( set "WIN_ARCH=%~2" & shift & shift & goto parse )
 echo [build] tham so la: %~1 & shift & goto parse
 :end_parse
 
@@ -121,17 +122,37 @@ REM ===========================================================================
 :build_win
 echo.
 echo [build] === Windows targets ===
+REM --win-arch: chi build mot kien truc (.exe) thay vi ca 3. Khong truyen
+REM thi build ca amd64/i386/arm64 nhu cu. Toolset ARM64 + clang chi can
+REM khi dich arm64 nam trong danh sach.
+set "WANT_AMD64=1"
+set "WANT_I386=1"
+set "WANT_ARM64=1"
+if defined WIN_ARCH (
+  set "WANT_AMD64=0"
+  set "WANT_I386=0"
+  set "WANT_ARM64=0"
+  if /I "%WIN_ARCH%"=="amd64" set "WANT_AMD64=1"
+  if /I "%WIN_ARCH%"=="i386"  set "WANT_I386=1"
+  if /I "%WIN_ARCH%"=="arm64" set "WANT_ARM64=1"
+)
 REM `ring` bien dich phan C nen can cl.exe cho ca 3 dich; ARM64 la thuong thieu.
-call :ensure_arm64_tools
+if "%WANT_ARM64%"=="1" call :ensure_arm64_tools
 REM `ring` bat buoc dung clang cho aarch64-pc-windows-msvc.
-call :ensure_clang
+if "%WANT_ARM64%"=="1" call :ensure_clang
 set "WIN_RC=0"
-for %%T in (i686-pc-windows-msvc x86_64-pc-windows-msvc) do (
-  call :win_one %%T
+if "%WANT_I386%"=="1" (
+  call :win_one i686-pc-windows-msvc
   if errorlevel 1 set "WIN_RC=1"
 )
-call :win_arm64
-if errorlevel 1 set "WIN_RC=1"
+if "%WANT_AMD64%"=="1" (
+  call :win_one x86_64-pc-windows-msvc
+  if errorlevel 1 set "WIN_RC=1"
+)
+if "%WANT_ARM64%"=="1" (
+  call :win_arm64
+  if errorlevel 1 set "WIN_RC=1"
+)
 exit /b !WIN_RC!
 
 :win_one
