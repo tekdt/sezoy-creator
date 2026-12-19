@@ -1380,16 +1380,34 @@ impl<B: AuthBackend> HttpView<B> {
             },
             None => DataFs::Fat32,
         };
-        let table = match v
-            .get("table")
-            .and_then(Value::as_str)
-            .unwrap_or("mbr")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "gpt" => TableKind::Gpt,
-            "mbr" => TableKind::Mbr,
-            other => return err_json(400, "bad_table", &format!("Unknown table: {other}")),
+        // `CH-1310`: ghi ké lên đĩa hệ thống tự nhận diện cấu trúc — trường
+        // `table` gửi lên bị bỏ qua hoàn toàn (kể cả giá trị sai) để không
+        // kích hoạt cổng chống ghi sai cấu trúc. USB/box (WholeDevice) vẫn
+        // cho chọn GPT/MBR như cũ; các cổng an toàn bên dưới giữ nguyên.
+        let table = if dev.system_disk {
+            match dev.table {
+                assess::TableKind::Mbr => TableKind::Mbr,
+                assess::TableKind::Gpt { .. } => TableKind::Gpt,
+                assess::TableKind::None => {
+                    return err_json(
+                        409,
+                        "not_selectable",
+                        "system disk has no detectable partition table",
+                    );
+                }
+            }
+        } else {
+            match v
+                .get("table")
+                .and_then(Value::as_str)
+                .unwrap_or("mbr")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "gpt" => TableKind::Gpt,
+                "mbr" => TableKind::Mbr,
+                other => return err_json(400, "bad_table", &format!("Unknown table: {other}")),
+            }
         };
         let label = v
             .get("label")
@@ -1626,6 +1644,13 @@ fn device_view(d: &DeviceSnapshot) -> Value {
         // `OD-171`: che do ghi ma dia nay se dung — `sidecar` nghia la ghi ke
         // vao `sidecar_mount` (dia he thong), `whole_device` la format.
         "write_mode": if d.system_disk { "sidecar" } else { "whole_device" },
+        // `CH-1310`: cấu trúc hiện hữu của đĩa — GUI ghi ké (đĩa hệ thống)
+        // chỉ hiện đúng giá trị này, không cho chọn.
+        "table_kind": match d.table {
+            assess::TableKind::Mbr => "mbr",
+            assess::TableKind::Gpt { .. } => "gpt",
+            assess::TableKind::None => "none",
+        },
         "sidecar_mount": assess::best_sidecar_volume(d).map(|v| v.mount.clone()),
     })
 }
@@ -2336,6 +2361,20 @@ mod tests {
     }
 
     #[test]
+    /// `CH-1310`: đĩa hệ thống (sidecar) tự nhận diện cấu trúc — HTML có chỗ
+    /// hiện lựa chọn duy nhất và JS khóa radio theo `table_kind` đã nhận diện.
+    #[test]
+    fn index_html_locks_table_choice_for_system_disk() {
+        let h = index_html();
+        let js = app_js();
+        assert!(h.contains("id=\"tableFieldset\""), "thieu fieldset cau truc");
+        assert!(h.contains("id=\"tableDetected\""), "thieu nhan cau truc da nhan dien");
+        assert!(js.contains("syncTableChoice"), "thieu logic khoa lua chon cau truc");
+        assert!(js.contains("d.table_kind"), "JS phai doc table_kind tu server");
+        assert!(js.contains("r.disabled = true"), "radio cau truc phai bi khoa khi sidecar");
+    }
+
+    #[test]
     fn index_html_has_quota_progress_bar() {
         let h = index_html();
         let js = app_js();
@@ -2533,6 +2572,9 @@ mod tests {
         assert_eq!(j["devices"][1]["selectable"], false);
         assert_eq!(j["devices"][1]["formattable"], false);
         assert_eq!(j["devices"][1]["refusal"], "system_disk");
+        // `CH-1310`: loai bang hien huu di kem de GUI khoa lua chon khi sidecar.
+        assert_eq!(j["devices"][0]["table_kind"], "gpt");
+        assert_eq!(j["devices"][1]["table_kind"], "gpt");
         assert_eq!(j["selected"], Value::Null);
         // Không lộ token.
         assert!(!r.body.windows(4).any(|w| w == b"ptid"));
@@ -3019,6 +3061,42 @@ mod tests {
     /// xac nhan TUONG MINH; thieu co (ke ca khi `selected` bi dat tay) van
     /// bi tu choi dung nhu truoc; co co thi di tiep qua cong nay (test nay
     /// dung o cong tiep theo: thieu target ⇒ 400, khong spawn).
+    #[test]
+    /// `CH-1310`: ghi ké lên đĩa hệ thống tự nhận diện cấu trúc — trường
+    /// `table` gửi lên (kể cả rác) bị bỏ qua, không còn `bad_table`.
+    #[test]
+    fn job_start_sidecar_ignores_submitted_table() {
+        let mut sys = snap(
+            "sda",
+            true,
+            TableKind::Gpt { entries: 128 },
+            vec![ExistingPartition {
+                offset: 0,
+                size: 512 * 1024 * 1024,
+                index: 0,
+                kind: crate::assess::PartKind::Esp,
+                active: false,
+            }],
+        );
+        sys.mounted = vec![MountedVolume {
+            offset: 0,
+            mount: r"S:\\".into(),
+            free_bytes: 512 * 1024 * 1024,
+            label: String::new(),
+        }];
+        let mut v = view_with(StaticSource(vec![sys]));
+        v.selected = Some("sda".into());
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"ghi-dia","confirmations":2,"allow_system_disk_sidecar":true,"table":"banana"}"#,
+        ));
+        // Qua duoc cong cau truc (khong phai bad_table), dung o cong target.
+        assert_eq!(r.status, 400);
+        assert_eq!(body_json(&r)["error"], "missing_target");
+        assert!(v.flow.snapshot().is_none(), "khong duoc spawn job");
+    }
+
     #[test]
     fn job_start_system_disk_needs_explicit_allow_flag() {
         // `CH-1307`: UEFI chi ghi ke len ESP (FAT) — fixture phai co ESP.

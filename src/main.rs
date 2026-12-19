@@ -1543,6 +1543,14 @@ fn cmd_ghi_dia(
         );
         return ExitCode::from(2);
     }
+    // `CH-1310`: ghi ké lên đĩa hệ thống tự nhận diện cấu trúc — `--table`
+    // chỉ có nghĩa khi định dạng toàn đĩa (USB/box gắn ngoài). Truyền vào
+    // ở nhánh này bị từ chối tường minh trước mọi lần ghi; các cổng chống
+    // ghi sai cấu trúc bên dưới giữ nguyên.
+    if sidecar && a.table.is_some() {
+        eprintln!("[build-media] --table is not supported for sidecar writes (system disk): the partition table is detected automatically — omit --table");
+        return ExitCode::from(2);
+    }
     let table = match a
         .table
         .as_deref()

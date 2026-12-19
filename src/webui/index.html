@@ -116,10 +116,11 @@
          nhiều arch nằm chung một ESP; grub.cfg tự rẽ nhánh lúc chạy) -->
     <div class="pane" id="s2" role="group" hidden>
       <div class="grid-form">
-        <fieldset class="field seg">
+        <fieldset class="field seg" id="tableFieldset">
           <legend data-i18n="table_title">Partition table</legend>
           <label class="seg-item"><input type="radio" name="table" value="mbr" checked> MBR <span class="muted">(Legacy + UEFI)</span></label>
           <label class="seg-item"><input type="radio" name="table" value="gpt"> GPT <span class="muted">(Legacy + UEFI)</span></label>
+          <span id="tableDetected" class="muted" hidden></span>
         </fieldset>
         <label class="field"><span data-i18n="fs_title">DATA filesystem</span>
           <select id="datafs">

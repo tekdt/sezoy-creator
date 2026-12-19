@@ -256,6 +256,24 @@ function stepUnlocked(n) {
 
 // khong con tu nhay buoc — nut Next (chi sang khi buoc hien tai
 // done) la duong tien duy nhat; renderSteps chi ve lai trang thai.
+// Dia he thong (sidecar) tu nhan dien cau truc — chi hien mot
+// lựa chọn duy nhất (khóa radio, hiện nhãn đã nhận diện); USB/box gắn
+// ngoài (whole_device) vẫn cho chọn GPT/MBR vì định dạng toàn đĩa.
+function syncTableChoice() {
+  const fs = $('tableFieldset');
+  if (!fs) return;
+  const det = $('tableDetected');
+  const d = S.selected;
+  if (d && d.system_disk) {
+    const kind = d.table_kind === 'gpt' ? 'gpt' : 'mbr';
+    S.table = kind;
+    fs.querySelectorAll('input[name=table]').forEach(r => { r.checked = r.value === kind; r.disabled = true; });
+    if (det) { det.hidden = false; det.textContent = kind.toUpperCase(); }
+  } else {
+    fs.querySelectorAll('input[name=table]').forEach(r => { r.disabled = false; });
+    if (det) det.hidden = true;
+  }
+}
 function renderSteps() {
   const items = [...document.querySelectorAll('.step')];
   items.forEach(li => {
@@ -289,6 +307,7 @@ function renderSteps() {
   // USB tu boot, khong co gi de cho ⇒ an ca truong lan chu thich.
   const tr = $('timeout-row');
   if (tr) tr.hidden = !!(S.selected && S.selected.removable);
+  syncTableChoice();
   $('back').disabled = S.step <= 1;
   const nextBtn = $('next');
   const canNext = S.step < 4 && stepDone(S.step);
