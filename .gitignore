@@ -10,3 +10,4 @@ private_key*
 # Asset tai ve (ghim hash) — khong commit (CH-1239)
 /assets/
 /.run-out
+AGENTS.md
