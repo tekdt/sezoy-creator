@@ -1847,8 +1847,14 @@ fn cmd_ghi_dia(
                             Err(e) => eprintln!("[build-media] lock {v}: {e:?}"),
                         }
                     }
-                    // Cho Windows nha volume truoc khi mo handle tho.
-                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    // `CH-1309`: chờ điều kiện thật (volume không còn ký tự
+                    // ổ) thay vì ngủ mù 600ms.
+                    if !sezoy_creator::volumelock::wait_volumes_released(
+                        n,
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        eprintln!("[build-media] volumes still releasing after 5s — continuing");
+                    }
                     std::mem::forget(giu);
                 }
                 Ok(_) => {}

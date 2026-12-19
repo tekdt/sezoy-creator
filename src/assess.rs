@@ -299,7 +299,12 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
         // `Sidecar` (ghi ké) là đường DUY NHẤT hợp lệ trên đĩa hệ thống
         // (`OD-128`). Điều kiện thật là có volume ĐÃ GẮN còn đủ chỗ
         // (`OD-171`) — không phải `free_in_largest`, vốn chỉ là con số tổng.
-        if let Some(v) = best_sidecar_volume(dev) {
+        // `CH-1309`: verdict phai chap nhan ca hai duong — UEFI (ESP) hoac
+        // BIOS (active/volume da gan). Truoc day chi xet UEFI nen dia MBR
+        // luon Impossible du target BIOS co duong ghi ke hop le.
+        if let Some(v) = best_sidecar_volume_fw(dev, crate::bootplan::Firmware::Uefi)
+            .or_else(|| best_sidecar_volume_fw(dev, crate::bootplan::Firmware::Bios))
+        {
             detail.push(format!(
                 "Sidecar write to {} ({:.1} MB free) — NO format, NO partition deletion.",
                 v.mount,
@@ -700,6 +705,48 @@ mod tests {
         assert_eq!(
             best_sidecar_volume(&d).map(|v| v.mount.as_str()),
             Some(r"S:\\")
+        );
+    }
+
+    /// `CH-1309`: đĩa hệ thống MBR — active là System Reserved không gắn
+    /// letter, `C:` đã gắn nhưng không active — vẫn phải có đường BIOS
+    /// (đo trên VM Win BIOS/MBR: trước đây `assess` luôn Impossible).
+    #[test]
+    fn system_disk_mbr_bios_sidecar_via_mounted_volume() {
+        let d = DeviceSnapshot {
+            system_disk: true,
+            table: TableKind::Mbr,
+            partitions: vec![
+                ExistingPartition {
+                    kind: PartKind::BasicData,
+                    active: true,
+                    offset: 1 << 20,
+                    size: 500 << 20,
+                    index: 0,
+                },
+                ExistingPartition {
+                    kind: PartKind::BasicData,
+                    active: false,
+                    offset: (501 << 20),
+                    size: 40_000 << 20,
+                    index: 1,
+                },
+            ],
+            mounted: vec![MountedVolume {
+                offset: 501 << 20,
+                mount: "C:\\".into(),
+                free_bytes: 20_000_000_000,
+                label: "Windows".into(),
+            }],
+            ..blank()
+        };
+        let a = assess(&d);
+        assert_eq!(a.verdict, Verdict::NonDestructive, "{:?}", a.detail);
+        assert_eq!(a.options, vec![Option_::Sidecar]);
+        assert_eq!(
+            best_sidecar_volume_fw(&d, crate::bootplan::Firmware::Bios)
+                .map(|v| v.mount.as_str()),
+            Some("C:\\")
         );
     }
 

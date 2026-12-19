@@ -228,7 +228,10 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
     s.push_str("    search --no-floppy --set=root --file ");
     s.push_str(LOOPBACK_CFG);
     s.push('\n');
-    s.push_str("    if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
+    s.push_str("    if [ -z \"$root\" ]; then\n");
+    s.push_str("        echo \"SEZOY: cannot find the boot partition (search failed)\"\n");
+    s.push_str("        sleep 10\n");
+    s.push_str("    fi\n");
     s.push_str("# Legacy BIOS: iPXE as a Linux kernel, script passed as initrd.\n");
     s.push_str("    insmod linux16\n");
     s.push_str("    linux16 ");
@@ -340,7 +343,10 @@ pub fn render_universal(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<St
     s.push_str("    search --no-floppy --set=root --file ");
     s.push_str(LOOPBACK_CFG);
     s.push('\n');
-    s.push_str("    if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
+    s.push_str("    if [ -z \"$root\" ]; then\n");
+    s.push_str("        echo \"SEZOY: cannot find the boot partition (search failed)\"\n");
+    s.push_str("        sleep 10\n");
+    s.push_str("    fi\n");
     s.push_str("    insmod linux16\n");
     s.push_str("    linux16 ");
     s.push_str(lkrn);

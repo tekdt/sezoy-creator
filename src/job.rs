@@ -1015,8 +1015,11 @@ fn khoa_volume_cua_dia(device: &str) -> Vec<crate::volumelock::VolumeDaKhoa> {
         }
     }
     if !giu.is_empty() {
-        // Cho Windows nha volume truoc khi mo handle tho.
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        // `CH-1309`: chờ điều kiện thật (volume không còn ký tự ổ) thay vì
+        // ngủ mù 600ms — máy nhanh về sớm, máy chậm không bị cắt giữa chừng.
+        if !crate::volumelock::wait_volumes_released(n, std::time::Duration::from_secs(5)) {
+            eprintln!("[job] volumes of PhysicalDrive{n} still releasing after 5s — continuing");
+        }
     }
     giu
 }

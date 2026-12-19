@@ -304,6 +304,31 @@ pub fn volumes_on_disk_with_offset(so_disk: u32) -> Result<Vec<(String, u64)>, L
     Ok(out_list)
 }
 
+/// `CH-1309`: chờ **điều kiện thật** — mọi volume của đĩa đã không còn ký tự
+/// ổ (dismount hoàn tất) — thay cho `sleep(600ms)` mù trước đây. Hạn
+/// `timeout` chỉ là chốt chặn cuối: máy xử lý sớm thì về sớm, máy chậm vẫn
+/// chờ đủ tới khi điều kiện đúng. Trả `false` khi hết hạn mà chưa xong —
+/// caller ghi cảnh báo và đi tiếp (giống hành vi sau 600ms cố định trước).
+pub fn wait_volumes_released(disk: u32, timeout: std::time::Duration) -> bool {
+    use std::time::Instant;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let released = match volumes_on_disk(disk) {
+            Ok(vols) => vols
+                .iter()
+                .all(|v| crate::drivemount::drive_letter_of(v).is_none()),
+            Err(_) => false,
+        };
+        if released {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100).min(timeout));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +378,18 @@ mod tests {
         assert!(tot.starts_with(r"\\?\Volume{"), "{tot}");
         let sai = "E:\\";
         assert!(!sai.starts_with(r"\\?\Volume{"), "ky tu o KHONG duoc build");
+    }
+
+    /// `CH-1309`: hạn 0 trên đĩa không tồn tại trả `false` ngay, không treo —
+    /// vòng chờ phải tôn trọng deadline thay vì ngủ mù.
+    #[test]
+    fn wait_released_zero_timeout_khong_treo() {
+        let t = std::time::Instant::now();
+        let r = wait_volumes_released(99, std::time::Duration::ZERO);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "mat {:?}", t.elapsed());
+        // Dia 99 khong co volume nao tha ra => dieu kien "moi volume deu nha"
+        // dung hinh thuc (tap rong) hoac false khi lien ket loi — ca hai deu
+        // khong duoc treo; chi kiem thoi gian o day.
+        let _ = r;
     }
 }

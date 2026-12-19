@@ -73,8 +73,11 @@ impl Volume {
 ///
 /// Luật theo firmware đích + nền host:
 ///
-/// * **Legacy BIOS**: volume trên phân vùng **active** (`0x80`, chỉ MBR).
-///   GPT không có active ⇒ không có ứng viên ⇒ từ chối, không đoán theo dung lượng.
+/// * **Legacy BIOS**: ưu tiên volume trên phân vùng **active** (`0x80`, chỉ
+///   MBR). Không có active nào **đã gắn** (Windows hiện đại: active là System
+///   Reserved không letter) ⇒ rơi xuống mọi volume đã gắn, trống nhất thắng —
+///   entry bootsector của BCD nạp thẳng từ volume chỉ định, không cần cờ
+///   active (`CH-1309`, đo trên VM Win BIOS/MBR).
 /// * **UEFI (Linux và Windows)**: volume trên phân vùng **ESP** (GPT ESP GUID /
 ///   MBR `0xEF`). Firmware UEFI chỉ đọc được FAT, nên chép EFI loader lên NTFS
 ///   (`C:`) rồi trỏ entry firmware vào đó sẽ hỏng (`0xc000007b`, đo ở `CH-1306`).
@@ -87,7 +90,11 @@ pub fn pick_sidecar_volume(
     let mounted: Vec<&Volume> = vols.iter().filter(|v| !v.mount.trim().is_empty()).collect();
     let cand: Vec<&Volume> = match firmware {
         crate::bootplan::Firmware::Bios => {
-            mounted.into_iter().filter(|v| v.active).collect()
+            // `CH-1309`: active đã gắn thắng tuyệt đối; không có cái nào đã
+            // gắn thì mọi volume đã gắn đều là ứng viên (trống nhất thắng ở
+            // bước `max_by_key` bên dưới).
+            let actives: Vec<&Volume> = mounted.iter().filter(|v| v.active).copied().collect();
+            if actives.is_empty() { mounted } else { actives }
         }
         crate::bootplan::Firmware::Uefi => mounted
             .into_iter()
@@ -794,8 +801,9 @@ mod tests {
         assert_eq!(got.mount, "C:\\", "BIOS phai chon phan vung active");
     }
 
-    /// `CH-1301`: GPT khong co active => BIOS khong co ung vien (tu choi,
-    /// khong doan theo dung luong).
+    /// `CH-1309`: khong co active da gan (GPT, hoac Windows hien dai voi
+    /// System Reserved khong letter) => BIOS roi xuong volume da gan con
+    /// trong nhat, khong con tu choi nhu `CH-1301` truoc day.
     #[test]
     fn pick_sidecar_bios_gpt_khong_co_active() {
         use crate::assess::PartKind;
@@ -808,7 +816,8 @@ mod tests {
             active: false,
             index: 0,
         }];
-        assert!(super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).is_none());
+        let got = super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).unwrap();
+        assert_eq!(got.mount, "C:\\", "khong co active da gan => chon volume da gan");
     }
 
     /// `CH-1307`: UEFI phai chon **ESP** trên moi nen, ke ca Windows — volume
@@ -840,7 +849,11 @@ mod tests {
         let got =
             super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Uefi).unwrap();
         assert_eq!(got.mount, "S:\\", "UEFI phai chon ESP, khong chon NTFS lon hon");
-        assert!(super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).is_none());
+        // `CH-1309`: BIOS khong co active da gan => fallback volume da gan
+        // trong nhat (C: 900MB), khong con None nhu truoc.
+        let got_bios =
+            super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).unwrap();
+        assert_eq!(got_bios.mount, "C:\\");
     }
 
     /// `CH-1301`: dia sector 4K bi tu choi ghi toan dia truoc khi ghi byte nao.
