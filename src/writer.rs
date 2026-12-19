@@ -380,7 +380,8 @@ mod tests {
             size_bytes: 32 * 1024 * 1024 * 1024,
             removable: true,
             system_disk: false,
-            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
+            // `CH-1307`: sidecar UEFI ghi len ESP (FAT).
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: true, index: 0,
                 mount: "E:\\".into(),
                 size_bytes: 30 * 1024 * 1024 * 1024,
             }],
@@ -388,14 +389,14 @@ mod tests {
     }
 
     fn sysdisk() -> Device {
-        Device { sector_size: 0, 
+        Device { sector_size: 0,
             id: "SYS-0001".into(),
             path: r"\\.\PhysicalDrive0".into(),
             size_bytes: 512 * 1024 * 1024 * 1024,
             removable: false,
             system_disk: true,
-            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
-                mount: "C:\\".into(),
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: true, index: 0,
+                mount: "S:\\".into(),
                 size_bytes: 400 * 1024 * 1024 * 1024,
             }],
         }

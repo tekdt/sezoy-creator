@@ -62,6 +62,7 @@ const VOLUME_GUID_CHARS: usize = 64;
 const LAYOUT_ENTRY_BYTES: usize = size_of::<PARTITION_INFORMATION_EX>();
 
 /// Một mảnh volume → phân vùng (chỉ cần disk + offset).
+#[derive(Clone)]
 struct Extent {
     /// `"C:"` (chữ hoa, kèm dấu `:`).
     letter: String,
@@ -146,17 +147,29 @@ pub fn enumerate() -> Result<Vec<RawDisk>, String> {
         let serial = desc.as_ref().and_then(|d| d.serial.clone());
         let vendor = desc.as_ref().and_then(|d| d.vendor.clone());
         let model = desc.as_ref().and_then(|d| d.model.clone());
-        let free = free_in_largest(n, &partitions, &extents);
+        let system_disk = system == Some(n);
+        // `CH-1307`: ESP của Windows thường **không có ký tự ổ** nên
+        // `volume_extents()` (chỉ `GetLogicalDrives`) không thấy nó. Firmware
+        // UEFI chỉ đọc FAT, nên ghi ké lên `C:` (NTFS) rồi trỏ entry firmware
+        // vào đó hỏng `0xc000007b`. Với **đĩa hệ thống** — đường `Sidecar` duy
+        // nhất — mount tạm mọi ESP theo GPT type/offset để selector thấy nó.
+        // Không mount ESP của đĩa khác: enumerate không được gán ký tự hàng
+        // loạt cho phân vùng boot của mọi ổ trong máy.
+        let mut disk_extents = extents.clone();
+        if system_disk {
+            disk_extents.extend(mount_missing_esp_letters(n, &partitions, &extents));
+        }
+        let free = free_in_largest(n, &partitions, &disk_extents);
         // `OD-171`: ghép volume đã gắn vào phân vùng theo (disk, offset) —
         // cùng khoá `free_in_largest` dùng, nên hai bên không thể lệch.
-        let volumes = mounted_volumes(n, &partitions, &extents);
+        let volumes = mounted_volumes(n, &partitions, &disk_extents);
 
         out.push(RawDisk {
             name: format!("PhysicalDrive{n}"),
             path: format!(r"\\.\PhysicalDrive{n}"),
             size,
             removable,
-            system: system == Some(n),
+            system: system_disk,
             table,
             partitions,
             free_in_largest: free,
@@ -261,6 +274,60 @@ fn mounted_volumes(disk: u32, parts: &[RawPartition], extents: &[Extent]) -> Vec
             offset: p.offset,
             free_bytes: free,
             label: String::new(), // nhãn cần `GetVolumeInformationW`; bỏ tới khi cần
+        });
+    }
+    out
+}
+
+/// `CH-1307`: mount tạm các phân vùng **ESP** chưa có ký tự ổ trên `disk`.
+///
+/// Vì sao không dựa vào `GetLogicalDrives`: Windows không gán ký tự cho ESP của
+/// đĩa hệ thống (đúng thiết kế — người dùng không cần thấy phân vùng boot). Nhưng
+/// firmware UEFI chỉ đọc FAT, nên đường ghi ké bắt buộc phải chép EFI loader vào
+/// ESP. Hàm này đối chiếu **offset byte** của volume (`FindFirstVolumeW` +
+/// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`) với `RawPartition.kind == Esp` rồi
+/// dùng [`crate::drivemount::ensure_drive_letter`] để lấy ký tự.
+///
+/// Chỉ trả `Extent` cho volume mount được; ESP không mount được bị bỏ qua (không
+/// đoán ký tự) ⇒ selector sẽ báo `NoMountedVolume` thay vì ghi nhầm chỗ.
+fn mount_missing_esp_letters(
+    disk: u32,
+    parts: &[RawPartition],
+    extents: &[Extent],
+) -> Vec<Extent> {
+    use crate::assess::PartKind;
+    use crate::drivemount::{ensure_drive_letter, KyTuKetQua, CHO_TOI_DA};
+
+    let missing: Vec<&RawPartition> = parts
+        .iter()
+        .filter(|p| p.kind == PartKind::Esp)
+        .filter(|p| {
+            !extents
+                .iter()
+                .any(|e| e.disk == disk && e.offset == p.offset)
+        })
+        .collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    // Liệt kê volume theo GUID (không qua ký tự) để lấy tên volume của ESP.
+    let volumes = match crate::volumelock::volumes_on_disk_with_offset(disk) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for p in missing {
+        let Some((name, _)) = volumes.iter().find(|(_, offset)| *offset == p.offset) else {
+            continue;
+        };
+        let letter = match ensure_drive_letter(name, CHO_TOI_DA) {
+            KyTuKetQua::KernelTuGan(c) | KyTuKetQua::TaDaGan(c) => c,
+            _ => continue,
+        };
+        out.push(Extent {
+            letter: format!("{letter}:"),
+            disk,
+            offset: p.offset,
         });
     }
     out

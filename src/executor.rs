@@ -364,11 +364,29 @@ fn exec_action(
                     ));
                 }
                 rep.steps.push(format!(
-                    "UEFI boot entry via efibootmgr on disk {disk_number} partition {partition}"
+                    "UEFI boot entry via efibootmgr on disk {disk_number} partition {partition} (new entry last, OS stays default)"
                 ));
                 if dry_run {
                     return Ok(());
                 }
+                // `CH-1307`: `efibootmgr -c` **prepend** entry mới vào
+                // BootOrder ⇒ firmware uu tien Creator hon OS. Windows dat
+                // entry `/addlast`; Linux phai tuong duong: doc BootOrder, tao
+                // entry, roi `efibootmgr -o <cu>,<moi>`.
+                //
+                // `efibootmgr` co the exit 0 du khong co `efivarfs` ⇒ phai
+                // kiem `/sys/firmware/efi/efivars` TRUOC va doi chieu entry
+                // moi co thuc su xuat hien sau khi tao.
+                if !std::path::Path::new("/sys/firmware/efi/efivars").exists() {
+                    return Err(ExecError::Unsupported(
+                        "efivarfs is not mounted — cannot write a UEFI boot entry".to_string(),
+                    ));
+                }
+                let query = vec!["efibootmgr".to_string()];
+                let before = run(&query).map_err(|s| ExecError::CommandFailed {
+                    command: query.join(" "),
+                    status: s,
+                })?;
                 let cmd = vec![
                     "efibootmgr".to_string(),
                     "-c".to_string(),
@@ -381,10 +399,33 @@ fn exec_action(
                     "-l".to_string(),
                     efi.clone(),
                 ];
-                return run(&cmd).map(|_| ()).map_err(|s| ExecError::CommandFailed {
+                run(&cmd).map_err(|s| ExecError::CommandFailed {
                     command: cmd.join(" "),
                     status: s,
-                });
+                })?;
+                let after = run(&query).map_err(|s| ExecError::CommandFailed {
+                    command: query.join(" "),
+                    status: s,
+                })?;
+                // `efibootmgr -c` prepend entry mới. Nếu firmware không tự
+                // thêm nó vào BootOrder thì phải thêm — nhưng luôn ở CUỐI.
+                if let Some(order) = plan_boot_order_update(&before, &after, "SEZOY")
+                    .map_err(|status| ExecError::CommandFailed {
+                        command: cmd.join(" "),
+                        status,
+                    })?
+                {
+                    let set_order = vec![
+                        "efibootmgr".to_string(),
+                        "-o".to_string(),
+                        order,
+                    ];
+                    run(&set_order).map_err(|s| ExecError::CommandFailed {
+                        command: set_order.join(" "),
+                        status: s,
+                    })?;
+                }
+                return Ok(());
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -579,6 +620,117 @@ pub fn boot_entry_efi_path(arch: crate::TargetArch) -> String {
 /// Tên hiển thị của entry Creator trong menu boot Windows (`OD-174`).
 pub const BOOT_ENTRY_DESCRIPTION: &str = "SEZOY Bootstrap";
 
+/// Đọc dòng `BootOrder:` do `efibootmgr` in ra (`0005,0000,0004`).
+///
+/// `CH-1307`: cần thứ tự **hiện có** trước khi tạo entry để đặt entry mới ở
+/// cuối, giữ nguyên entry mặc định của hệ điều hành (Windows `/addlast`).
+/// `None` khi output không có dòng này — caller phải coi là lỗi, không đoán.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_boot_order(output: &str) -> Option<Vec<String>> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("BootOrder:"))?;
+    let rest = line.trim_start_matches("BootOrder:").trim();
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        rest.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .collect(),
+    )
+}
+
+/// Mã `Boot####` ở đầu một dòng của `efibootmgr` (`Boot0005* SEZOY ...`).
+///
+/// Bỏ qua `BootOrder:`/`BootCurrent:` vì ký tự sau `Boot` không phải hex.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_boot_id(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("Boot")?;
+    let id: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    (id.len() == 4).then(|| id.to_ascii_uppercase())
+}
+
+/// Mọi mã `Boot####` xuất hiện trong output (cả dòng entry lẫn BootOrder).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_all_boot_ids(output: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(id) = parse_boot_id(line) {
+            ids.push(id);
+            continue;
+        }
+        if let Some(order) = parse_boot_order(line) {
+            ids.extend(order);
+        }
+    }
+    ids
+}
+
+/// Các entry có nhãn `label` (`Boot0005* SEZOY ...`) do `efibootmgr` liệt kê.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn boot_ids_for_label(output: &str, label: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let id = parse_boot_id(line)?;
+            line.contains(label).then_some(id)
+        })
+        .collect()
+}
+
+/// Chuyển `id` xuống **cuối** thứ tự, giữ nguyên thứ tự các entry còn lại.
+///
+/// Trả `None` khi `id` không có trong `order` — caller phải dừng, không tự thêm
+/// một mã lạ vào BootOrder (firmware có thể đánh số khác).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn move_boot_entry_last(order: &[String], id: &str) -> Option<Vec<String>> {
+    let want = id.to_ascii_uppercase();
+    if !order.iter().any(|x| x.eq_ignore_ascii_case(&want)) {
+        return None;
+    }
+    let mut out: Vec<String> = order
+        .iter()
+        .filter(|x| !x.eq_ignore_ascii_case(&want))
+        .cloned()
+        .collect();
+    out.push(want);
+    Some(out)
+}
+
+/// Quyết định thao tác BootOrder sau khi `efibootmgr -c` tạo entry mới.
+///
+/// Trả `Ok(Some("0000,0004,0005"))` khi phải gọi `efibootmgr -o <order>`,
+/// `Ok(None)` khi entry mới đã ở cuối sẵn, `Err` khi không xác định được entry
+/// mới hoặc không có dòng `BootOrder:` (không đoán, không tự bịa mã).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn plan_boot_order_update(before: &str, after: &str, label: &str) -> Result<Option<String>, String> {
+    let old_ids = parse_all_boot_ids(before);
+    let new_id = boot_ids_for_label(after, label)
+        .into_iter()
+        .find(|id| !old_ids.iter().any(|old| old.eq_ignore_ascii_case(id)))
+        .ok_or_else(|| {
+            format!("efibootmgr did not add a new {label} entry (efivarfs not writable?)")
+        })?;
+    let after_order = parse_boot_order(after).ok_or_else(|| {
+        "efibootmgr printed no BootOrder line".to_string()
+    })?;
+    let mut with_new = after_order.clone();
+    if !with_new.iter().any(|x| x.eq_ignore_ascii_case(&new_id)) {
+        with_new.push(new_id.clone());
+    }
+    let reordered = move_boot_entry_last(&with_new, &new_id)
+        .ok_or_else(|| format!("cannot move Boot{new_id} to the end of BootOrder"))?;
+    Ok((reordered != after_order).then(|| reordered.join(",")))
+}
+
 /// `OD-176`: đường dẫn **file boot sector** trên volume active cho máy Legacy
 /// BIOS (MBR, Win10 x32...).
 ///
@@ -670,7 +822,9 @@ mod tests {
             size_bytes: 32 * 1024 * 1024 * 1024,
             removable: true,
             system_disk: false,
-            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::BasicData, active: true, index: 0, 
+            // `CH-1307`: sidecar UEFI ghi len ESP; active de nhanh BIOS van
+            // chon duoc volume nay.
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: true, index: 0,
                 mount: "E:\\".into(),
                 size_bytes: 30 * 1024 * 1024 * 1024,
             }],
@@ -678,16 +832,16 @@ mod tests {
     }
 
     fn sysdisk() -> Device {
-        Device { sector_size: 0, 
+        Device { sector_size: 0,
             id: "SYS-0001".into(),
             path: r"\\.\PhysicalDrive0".into(),
             size_bytes: 512 * 1024 * 1024 * 1024,
             removable: false,
             system_disk: true,
-            // Phan vung he thong C: tren MBR la active + Basic Data — fixture
-            // phai mang type that de selector BIOS (CH-1301) chon dung.
-            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::BasicData, active: true, index: 0, 
-                mount: "C:\\".into(),
+            // `CH-1301`: fixture mang type that de selector BIOS (active) chon
+            // dung. `CH-1307`: sidecar UEFI chi chon ESP.
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: true, index: 0,
+                mount: "S:\\".into(),
                 size_bytes: 400 * 1024 * 1024 * 1024,
             }],
         }
@@ -1287,5 +1441,109 @@ mod tests {
             LEGACY_BOOTSECTOR_PATH.ends_with(".bin"),
             "phai la file rieng de rollback bang del: {LEGACY_BOOTSECTOR_PATH}"
         );
+    }
+
+    // ---------------- CH-1307: thứ tự BootOrder của efibootmgr ----------------
+
+    const EFIBOOTMGR_OUT: &str = "\
+BootCurrent: 0000
+Timeout: 1 seconds
+BootOrder: 0005,0000,0004
+Boot0000* Windows Boot Manager\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
+Boot0004* UEFI: Built-in EFI Shell\tVenMedia(bbb)
+Boot0005* SEZOY\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\BOOT\\BOOTX64.EFI)
+";
+
+    #[test]
+    fn parse_boot_order_reads_and_normalizes_ids() {
+        let order = parse_boot_order(EFIBOOTMGR_OUT).expect("phai doc duoc BootOrder");
+        assert_eq!(order, vec!["0005", "0000", "0004"]);
+        assert_eq!(parse_boot_order("Timeout: 1\n"), None);
+        assert_eq!(
+            parse_boot_order("BootOrder: \n").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn boot_ids_for_label_ignores_bootorder_and_other_entries() {
+        let ids = boot_ids_for_label(EFIBOOTMGR_OUT, "SEZOY");
+        assert_eq!(ids, vec!["0005"]);
+    }
+
+    #[test]
+    fn move_boot_entry_last_preserves_the_os_default() {
+        let order = vec![
+            "0005".to_string(),
+            "0000".to_string(),
+            "0004".to_string(),
+        ];
+        let got = move_boot_entry_last(&order, "0005").unwrap();
+        assert_eq!(got, vec!["0000", "0004", "0005"]);
+        assert_eq!(got.first().map(String::as_str), Some("0000"));
+        assert_eq!(move_boot_entry_last(&order, "FFFF"), None);
+    }
+
+    #[test]
+    fn parse_all_boot_ids_finds_entries_and_order() {
+        let ids = parse_all_boot_ids(EFIBOOTMGR_OUT);
+        for want in ["0000", "0004", "0005"] {
+            assert!(ids.iter().any(|x| x == want), "thieu {want}: {ids:?}");
+        }
+    }
+
+    const EFIBOOTMGR_BEFORE: &str = "\
+BootCurrent: 0000
+Timeout: 1 seconds
+BootOrder: 0000,0004
+Boot0000* Windows Boot Manager\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
+Boot0004* UEFI: Built-in EFI Shell\tVenMedia(bbb)
+";
+
+    #[test]
+    fn plan_boot_order_update_moves_a_prepended_entry_to_the_end() {
+        // `efibootmgr -c` prepend 0005; OS default 0000 phai con dau.
+        let got = plan_boot_order_update(EFIBOOTMGR_BEFORE, EFIBOOTMGR_OUT, "SEZOY")
+            .expect("phai tinh duoc order");
+        assert_eq!(got.as_deref(), Some("0000,0004,0005"));
+    }
+
+    #[test]
+    fn plan_boot_order_update_appends_when_firmware_omits_new_entry() {
+        let after = "\
+BootOrder: 0000,0004
+Boot0000* Windows Boot Manager\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
+Boot0004* UEFI: Built-in EFI Shell\tVenMedia(bbb)
+Boot0005* SEZOY\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\BOOT\\BOOTX64.EFI)
+";
+        let got = plan_boot_order_update(EFIBOOTMGR_BEFORE, after, "SEZOY").unwrap();
+        assert_eq!(got.as_deref(), Some("0000,0004,0005"));
+    }
+
+    #[test]
+    fn plan_boot_order_update_skips_reorder_when_new_entry_is_already_last() {
+        let after = "\
+BootOrder: 0000,0004,0005
+Boot0000* Windows Boot Manager\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
+Boot0004* UEFI: Built-in EFI Shell\tVenMedia(bbb)
+Boot0005* SEZOY\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\BOOT\\BOOTX64.EFI)
+";
+        let got = plan_boot_order_update(EFIBOOTMGR_BEFORE, after, "SEZOY").unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn plan_boot_order_update_rejects_missing_new_entry() {
+        // `efibootmgr -c` exit 0 nhung khong ghi duoc efivarfs => khong co
+        // entry moi; khong duoc im lang coi la thanh cong.
+        let err = plan_boot_order_update(EFIBOOTMGR_BEFORE, EFIBOOTMGR_BEFORE, "SEZOY")
+            .unwrap_err();
+        assert!(err.contains("did not add a new SEZOY entry"), "{err}");
+        // Co entry nhung thieu BootOrder => cung tu choi.
+        let no_order = "\
+Boot0005* SEZOY\tHD(1,GPT,aaaa,0x800,0x100000)/File(\\EFI\\BOOT\\BOOTX64.EFI)
+";
+        let err = plan_boot_order_update(EFIBOOTMGR_BEFORE, no_order, "SEZOY").unwrap_err();
+        assert!(err.contains("no BootOrder line"), "{err}");
     }
 }

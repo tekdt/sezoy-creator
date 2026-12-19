@@ -181,89 +181,68 @@ fn form_mount_manager(volume: &str) -> String {
     }
 }
 
-/// Ký tự ổ **hiện tại** của một volume, nếu có.
-///
-/// Hỏi Mount Manager: `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH` trả danh sách điểm
-/// gắn; điểm dạng `\??\X:` nghĩa là volume đang có ký tự `X:`.
-pub fn drive_letter_of(volume: &str) -> Option<char> {
-    let mm = MountManager::open().ok()?;
-    let dev = form_mount_manager(volume);
-    let b: Vec<u16> = dev.encode_utf16().collect();
-
-    let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
-    let mut q = Vec::with_capacity(8 + b.len() * 2);
-    push_u16(&mut q, 8);
-    push_u16(&mut q, (b.len() * 2) as u16);
-    push_u16(&mut q, 0);
-    push_u16(&mut q, 0);
-    for x in &b {
-        push_u16(&mut q, *x);
-    }
-
-    let mut out_buf = vec![0u8; 8 * 1024];
-    let n = mm.ioctl(IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH, &q, &mut out_buf).ok()?;
-    if (n as usize) < 8 {
-        return None;
-    }
-    let msz = u16::from_le_bytes([out_buf[0], out_buf[1]]) as usize;
-    if msz == 0 || 8 + msz > n as usize {
-        return None;
-    }
-    // MultiSz: chuoi wide, ket thuc bang `\0`; quet tim `\??\X:`.
-    let region: Vec<u16> = out_buf[8..8 + msz]
-        .as_chunks::<2>().0.iter()
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
-        .collect();
-    let s = String::from_utf16_lossy(&region);
+/// Lấy chữ cái ổ từ danh sách đường dẫn DO
+/// (`GetVolumePathNamesForVolumeNameW`: `E:\`, `F:\`, ... — MultiSz UTF-16).
+fn parse_volume_path_letter(paths: &[u16]) -> Option<char> {
+    let s = String::from_utf16_lossy(paths);
     for part in s.split('\0') {
-        let p = part.trim_end_matches(':');
-        if p.starts_with(r"\??\") && p.len() == 7 {
-            let c = p.chars().last()?;
-            if c.is_ascii_alphabetic() {
-                return Some(c.to_ascii_uppercase());
-            }
+        let p = part.trim_end_matches('\\');
+        let b = p.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return Some((b[0] as char).to_ascii_uppercase());
         }
     }
     None
 }
 
-/// Gán ký tự ổ cho một volume (`IOCTL_MOUNTMGR_CREATE_POINT`).
+/// Ký tự ổ **hiện tại** của một volume, nếu có.
 ///
-/// `MOUNTMGR_CREATE_POINT_INPUT` (offset tính theo **byte**):
-/// ```c
-/// USHORT SymbolicLinkNameOffset;  // = 12 vi header 12 byte
-/// USHORT SymbolicLinkNameLength;  // byte
-/// USHORT Reserved1;
-/// USHORT DeviceNameOffset;
-/// USHORT DeviceNameLength;
-/// USHORT Reserved2;
-/// WCHAR  SymbolicLinkNameAndDeviceName[];
-/// ```
+/// Hỏi kernel qua `GetVolumePathNamesForVolumeNameW` — cùng nguồn `mountvol`
+/// dùng. `CH-1307`: bản trước tự ghép `IOCTL_MOUNTMGR_QUERY_DOS_VOLUME_PATH`
+/// với layout sai (`MOUNTMGR_TARGET_NAME` 2 byte đầu bị thay bằng header 8/12
+/// byte) ⇒ luôn trả `None`; ESP không bao giờ được nhận ra.
+pub fn drive_letter_of(volume: &str) -> Option<char> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNamesForVolumeNameW;
+    let mut v = volume.trim_end_matches('\\').to_string();
+    v.push('\\');
+    let vol = wide(&v);
+    let mut size: u32 = 0;
+    unsafe {
+        GetVolumePathNamesForVolumeNameW(vol.as_ptr(), core::ptr::null_mut(), 0, &mut size);
+    }
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; size as usize + 2];
+    let mut got: u32 = 0;
+    let ok = unsafe {
+        GetVolumePathNamesForVolumeNameW(vol.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut got)
+    };
+    if ok == 0 || got == 0 {
+        return None;
+    }
+    let usable = (got as usize).min(buf.len());
+    parse_volume_path_letter(&buf[..usable])
+}
+
+/// Gán ký tự ổ cho một volume (`SetVolumeMountPointW`, cùng cơ chế `mountvol X: <volume>`).
+///
+/// `CH-1307`: bản trước gửi tay `IOCTL_MOUNTMGR_CREATE_POINT` với header 12
+/// byte sai (`MOUNTMGR_CREATE_POINT_INPUT` chỉ 8 byte) ⇒ `ERROR_INVALID_PARAMETER
+/// (87)`. ESP đĩa hệ thống **không** được kernel tự gán ký tự, nên đây là đường
+/// duy nhất để `enumerate` thấy ESP và chép loader lên đó.
 pub fn assign_drive_letter(volume: &str, drive_letter: char) -> Result<(), String> {
-    let mm = MountManager::open().map_err(|e| format!("MountPointManager error {e}"))?;
-    let diem = format!("\\??\\{}:", drive_letter.to_ascii_uppercase());
-    let dev = form_mount_manager(volume);
-
-    let a: Vec<u16> = diem.encode_utf16().collect();
-    let b: Vec<u16> = dev.encode_utf16().collect();
-
-    let push_u16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
-    let mut into = Vec::with_capacity(12 + (a.len() + b.len()) * 2);
-    push_u16(&mut into, 12);
-    push_u16(&mut into, (a.len() * 2) as u16);
-    push_u16(&mut into, 0);
-    push_u16(&mut into, (12 + a.len() * 2) as u16);
-    push_u16(&mut into, (b.len() * 2) as u16);
-    push_u16(&mut into, 0);
-    for x in &a {
-        push_u16(&mut into, *x);
+    use windows_sys::Win32::Storage::FileSystem::SetVolumeMountPointW;
+    let mount = format!("{}:\\", drive_letter.to_ascii_uppercase());
+    let mut v = volume.trim_end_matches('\\').to_string();
+    v.push('\\');
+    let m = wide(&mount);
+    let w = wide(&v);
+    let ok = unsafe { SetVolumeMountPointW(m.as_ptr(), w.as_ptr()) };
+    if ok == 0 {
+        let e = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        return Err(format!("SetVolumeMountPointW {mount} error {e}"));
     }
-    for x in &b {
-        push_u16(&mut into, *x);
-    }
-
-    mm.ioctl(IOCTL_MOUNTMGR_CREATE_POINT, &into, &mut [])
-        .map_err(|e| format!("CREATE_POINT error {e}"))?;
     Ok(())
 }
 
@@ -401,6 +380,13 @@ pub fn remove_drive_letter(volume: &str) -> Result<usize, String> {
 
 /// **Bảo đảm** phân vùng DATA có ký tự ổ — chờ kernel trước, chỉ gán khi quá hạn.
 ///
+/// Hai vòng poll theo điều kiện thật, hạn `cho_toi_da` chỉ là chốt chặn cuối
+/// chống treo vô hạn (không ngủ mù hết hạn rồi đoán xong):
+/// 1. chờ kernel tự gán (`drive_letter_of` khác `None`) — thấy thì xong;
+/// 2. hết hạn mới tự gán, rồi **kiểm chứng lại** volume đã hiện với ký tự
+///    vừa gán. Gán xong chưa chắc driver FAT đã mount; tin mã thành công
+///    rồi ghi ngay sẽ rơi vào lỗi "not enough space" im lặng ở tầng trên.
+///
 /// `cho_toi_da` cho phép test dùng hạn ngắn (ví dụ 0) để không phải chờ 4 giây.
 pub fn ensure_drive_letter(volume: &str, for_toi_da: Duration) -> KyTuKetQua {
     let start = Instant::now();
@@ -415,13 +401,28 @@ pub fn ensure_drive_letter(volume: &str, for_toi_da: Duration) -> KyTuKetQua {
         std::thread::sleep(NHIP_KIEM.min(for_toi_da));
     }
 
-    // Hết hạn — tự gán.
+    // Hết hạn — tự gán, rồi kiểm chứng điều kiện thật trước khi báo xong.
     let kt = match pick_drive_letter(used_drive_letters()) {
         Ok(c) => c,
         Err(e) => return e,
     };
     match assign_drive_letter(volume, kt) {
-        Ok(()) => KyTuKetQua::TaDaGan(kt),
+        Ok(()) => {
+            let start2 = Instant::now();
+            loop {
+                if let Some(c) = drive_letter_of(volume) {
+                    return KyTuKetQua::TaDaGan(c);
+                }
+                if start2.elapsed() >= for_toi_da {
+                    break;
+                }
+                std::thread::sleep(NHIP_KIEM.min(for_toi_da));
+            }
+            KyTuKetQua::Loi(format!(
+                "assigned {kt}: but volume did not appear within {}s",
+                for_toi_da.as_secs()
+            ))
+        }
         Err(m) => KyTuKetQua::Loi(m),
     }
 }
@@ -487,6 +488,29 @@ mod tests {
         );
         // Khong the la KernelTuGan vi volume khong ton tai.
         assert!(!matches!(r, KyTuKetQua::KernelTuGan(_)), "{r:?}");
+    }
+
+    /// `CH-1307`: đọc đúng MultiSz của `GetVolumePathNamesForVolumeNameW`
+    /// (`E:\` / `F:\`), không đọc `\??\X:` với `MultiSzLength` kiểu MountMgr.
+    #[test]
+    fn parse_volume_paths_finds_letter() {
+        let mut buf: Vec<u16> = Vec::new();
+        for p in ["E:\\", "F:\\"] {
+            buf.extend(p.encode_utf16());
+            buf.push(0);
+        }
+        buf.push(0);
+        assert_eq!(parse_volume_path_letter(&buf), Some('E'));
+        let mut only_f: Vec<u16> = Vec::new();
+        only_f.extend("f:\\".encode_utf16());
+        only_f.push(0);
+        assert_eq!(parse_volume_path_letter(&only_f), Some('F'));
+        // Đường dẫn gắn thư mục (không phải ổ đĩa) không được nhận nhầm.
+        let mut folder: Vec<u16> = Vec::new();
+        folder.extend("C:\\mnt\\esp".encode_utf16());
+        folder.push(0);
+        assert_eq!(parse_volume_path_letter(&folder), None);
+        assert_eq!(parse_volume_path_letter(&[]), None);
     }
 
     /// Hằng thời gian phải hợp lý: chờ kernel ít nhất 2 giây (Windows cần

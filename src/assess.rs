@@ -257,7 +257,7 @@ pub fn largest_free_run(dev: &DeviceSnapshot) -> u64 {
 /// Nối volume với phân vùng **theo offset** rồi ủy quyền cho selector duy nhất
 /// [`crate::device::pick_sidecar_volume`] — `assess`, HTTP và `writer` không thể
 /// chọn ba volume khác nhau nữa. `firmware` quyết định luật: BIOS ⇒ partition
-/// active; UEFI/Linux ⇒ ESP; UEFI/Windows ⇒ trống nhất (đường BCD đã đo).
+/// active; UEFI (Linux **và** Windows) ⇒ ESP (FAT, firmware đọc được).
 /// Kiểm dung lượng chính xác theo payload nằm ở `device::plan_write`.
 pub fn best_sidecar_volume_fw(
     dev: &DeviceSnapshot,
@@ -315,7 +315,7 @@ pub fn assess(dev: &DeviceSnapshot) -> Assessment {
         }
         detail.push(
             "No mounted volume matches the sidecar rules for the target firmware \
-             (UEFI: ESP on Linux / largest on Windows; BIOS: active MBR partition)."
+             (UEFI: ESP on Linux and Windows; BIOS: active MBR partition)."
                 .to_string(),
         );
         return Assessment {
@@ -679,11 +679,18 @@ mod tests {
         let d = DeviceSnapshot {
             system_disk: true,
             table: TableKind::Gpt { entries: 128 },
-            partitions: vec![part(1 << 20, 100 << 20, 0)],
-            mounted: vec![MountedVolume { offset: 0, 
-                mount: r"C:\\".into(),
+            // `CH-1307`: UEFI chi ghi ke len ESP (FAT) — fixture phai la ESP.
+            partitions: vec![ExistingPartition {
+                kind: PartKind::Esp,
+                active: false,
+                offset: 0,
+                size: 100 << 20,
+                index: 0,
+            }],
+            mounted: vec![MountedVolume { offset: 0,
+                mount: r"S:\\".into(),
                 free_bytes: 500 * 1024 * 1024,
-                label: "Windows".into(),
+                label: "ESP".into(),
             }],
             ..blank()
         };
@@ -692,7 +699,7 @@ mod tests {
         assert_eq!(a.options, vec![Option_::Sidecar]);
         assert_eq!(
             best_sidecar_volume(&d).map(|v| v.mount.as_str()),
-            Some(r"C:\\")
+            Some(r"S:\\")
         );
     }
 

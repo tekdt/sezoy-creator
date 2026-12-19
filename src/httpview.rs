@@ -2602,9 +2602,21 @@ mod tests {
     /// chan ghi ke nam o job-start (can co tuong minh), khong nam o luc chon.
     #[test]
     fn system_disk_with_sidecar_volume_is_selectable_from_the_gui() {
-        let mut sys = snap("sda", true, TableKind::Gpt { entries: 128 }, vec![]);
-        sys.mounted = vec![MountedVolume { offset: 0, 
-            mount: r"C:\\".into(),
+        // `CH-1307`: UEFI chi ghi ke len ESP (FAT) — fixture phai co ESP.
+        let mut sys = snap(
+            "sda",
+            true,
+            TableKind::Gpt { entries: 128 },
+            vec![ExistingPartition {
+                offset: 0,
+                size: 200 * 1024 * 1024,
+                index: 0,
+                kind: crate::assess::PartKind::Esp,
+                active: false,
+            }],
+        );
+        sys.mounted = vec![MountedVolume { offset: 0,
+            mount: r"S:\\".into(),
             free_bytes: 200 * 1024 * 1024,
             label: String::new(),
         }];
@@ -3004,9 +3016,21 @@ mod tests {
     /// dung o cong tiep theo: thieu target ⇒ 400, khong spawn).
     #[test]
     fn job_start_system_disk_needs_explicit_allow_flag() {
-        let mut sys = snap("sda", true, TableKind::Mbr, mbr_full());
-        sys.mounted = vec![MountedVolume { offset: 0, 
-            mount: r"C:\\".into(),
+        // `CH-1307`: UEFI chi ghi ke len ESP (FAT) — fixture phai co ESP.
+        let mut sys = snap(
+            "sda",
+            true,
+            TableKind::Mbr,
+            vec![ExistingPartition {
+                offset: 0,
+                size: 512 * 1024 * 1024,
+                index: 0,
+                kind: crate::assess::PartKind::Esp,
+                active: false,
+            }],
+        );
+        sys.mounted = vec![MountedVolume { offset: 0,
+            mount: r"S:\\".into(),
             free_bytes: 512 * 1024 * 1024,
             label: String::new(),
         }];

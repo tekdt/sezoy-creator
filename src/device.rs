@@ -75,12 +75,11 @@ impl Volume {
 ///
 /// * **Legacy BIOS**: volume trên phân vùng **active** (`0x80`, chỉ MBR).
 ///   GPT không có active ⇒ không có ứng viên ⇒ từ chối, không đoán theo dung lượng.
-/// * **UEFI trên Linux**: volume trên phân vùng **ESP** (GPT ESP GUID / MBR
-///   `0xEF`) — `efibootmgr` trỏ firmware thẳng vào file trên ESP (FAT).
-/// * **UEFI trên Windows**: đường BCD đã đo (`OD-174`) chép lên volume hệ thống
-///   rồi `{fwbootmgr}` entry trỏ qua BCD ⇒ chọn volume trống nhất. ESP Windows
-///   thường **không có ký tự ổ** nên không nằm trong danh sách này — ép chọn ESP
-///   sẽ làm hỏng đường đã đo. Hạn chế này ghi rõ ở đây, không lặng lẽ.
+/// * **UEFI (Linux và Windows)**: volume trên phân vùng **ESP** (GPT ESP GUID /
+///   MBR `0xEF`). Firmware UEFI chỉ đọc được FAT, nên chép EFI loader lên NTFS
+///   (`C:`) rồi trỏ entry firmware vào đó sẽ hỏng (`0xc000007b`, đo ở `CH-1306`).
+///   Windows enumerate phải tự mount ESP bằng type GPT để nó có mặt trong
+///   `vols` (`CH-1307`); selector không còn nhánh "trống nhất" trên Windows.
 pub fn pick_sidecar_volume(
     vols: &[Volume],
     firmware: crate::bootplan::Firmware,
@@ -90,16 +89,10 @@ pub fn pick_sidecar_volume(
         crate::bootplan::Firmware::Bios => {
             mounted.into_iter().filter(|v| v.active).collect()
         }
-        crate::bootplan::Firmware::Uefi => {
-            if cfg!(target_os = "linux") {
-                mounted
-                    .into_iter()
-                    .filter(|v| v.kind == crate::assess::PartKind::Esp)
-                    .collect()
-            } else {
-                mounted
-            }
-        }
+        crate::bootplan::Firmware::Uefi => mounted
+            .into_iter()
+            .filter(|v| v.kind == crate::assess::PartKind::Esp)
+            .collect(),
     };
     cand.into_iter().max_by_key(|v| v.effective_free())
 }
@@ -500,7 +493,8 @@ mod tests {
             size_bytes: 32 * 1024 * 1024 * 1024,
             removable: true,
             system_disk: false,
-            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
+            // `CH-1307`: sidecar UEFI ghi len ESP (FAT), khong phai BasicData.
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: false, index: u32::MAX,
                 mount: "E:\\".into(),
                 size_bytes: 30 * 1024 * 1024 * 1024,
             }],
@@ -508,14 +502,14 @@ mod tests {
     }
 
     fn system_disk() -> Device {
-        Device { sector_size: 0, 
+        Device { sector_size: 0,
             id: "5E201125".into(),
             path: r"\\.\PhysicalDrive0".into(),
             size_bytes: 512 * 1024 * 1024 * 1024,
             removable: false,
             system_disk: true,
-            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
-                mount: "C:\\".into(),
+            volumes: vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: false, index: u32::MAX,
+                mount: "S:\\".into(),
                 size_bytes: 400 * 1024 * 1024 * 1024,
             }],
         }
@@ -685,8 +679,8 @@ mod tests {
     #[test]
     fn sidecar_refuses_when_volume_too_small() {
         let mut d = system_disk();
-        d.volumes = vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Unknown, active: false, index: u32::MAX, 
-            mount: "C:\\".into(),
+        d.volumes = vec![Volume { free_bytes: 0, offset: 0, kind: crate::assess::PartKind::Esp, active: false, index: u32::MAX,
+            mount: "S:\\".into(),
             size_bytes: 1024 * 1024,
         }];
         // `CH-1301`: volume co gan nhung khong du cho (payload/nguong 64 MiB)
@@ -814,6 +808,38 @@ mod tests {
             active: false,
             index: 0,
         }];
+        assert!(super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).is_none());
+    }
+
+    /// `CH-1307`: UEFI phai chon **ESP** trên moi nen, ke ca Windows — volume
+    /// BasicData (C: NTFS) dung luong lon hon van bi bo qua vi firmware UEFI
+    /// khong doc duoc NTFS.
+    #[test]
+    fn pick_sidecar_uefi_always_requires_esp() {
+        use crate::assess::PartKind;
+        let vols = vec![
+            Volume {
+                mount: "C:\\".into(),
+                size_bytes: 900_000_000,
+                free_bytes: 900_000_000,
+                offset: 1_048_576,
+                kind: PartKind::BasicData,
+                active: false,
+                index: 1,
+            },
+            Volume {
+                mount: "S:\\".into(),
+                size_bytes: 100_000_000,
+                free_bytes: 80_000_000,
+                offset: 2_097_152,
+                kind: PartKind::Esp,
+                active: false,
+                index: 0,
+            },
+        ];
+        let got =
+            super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Uefi).unwrap();
+        assert_eq!(got.mount, "S:\\", "UEFI phai chon ESP, khong chon NTFS lon hon");
         assert!(super::pick_sidecar_volume(&vols, crate::bootplan::Firmware::Bios).is_none());
     }
 

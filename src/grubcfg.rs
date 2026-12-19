@@ -65,12 +65,24 @@ pub fn render(plan: &BootPlan, isos: &[&str]) -> Result<String, String> {
     s.push_str(&render_insmods(plan));
 
     // --- Phân giải phân vùng chứa file ---
-    s.push_str(
-        "\n# Locate the partition we booted from (do not assume a number).\n\
-         search --no-floppy --set=root --file ",
-    );
-    s.push_str(LOOPBACK_CFG);
-    s.push('\n');
+    //
+    // `CH-1307`: UEFI KHÔNG search theo tên file. GRUB core đã đặt `$root` =
+    // phân vùng chứa chính ảnh EFI vừa được firmware nạp (FAT/ESP). Search
+    // `/boot/grub/grub.cfg` có thể khớp `grub.cfg` của distro trên phân vùng
+    // ext4 khác rồi `source` nhầm file đó. BIOS vẫn cần search: core nằm ở MBR
+    // gap/BIOS Boot, `$root` có thể là cả đĩa chứ không phải phân vùng FAT.
+    if plan.ipxe == IpxeFlavor::Lkrn {
+        s.push_str("\n# Locate the FAT partition we booted from (BIOS core is not on it).\n");
+        s.push_str("search --no-floppy --set=root --file ");
+        s.push_str(LOOPBACK_CFG);
+        s.push('\n');
+    } else {
+        s.push_str(
+            "\n# UEFI: $root is the FAT partition that loaded this GRUB core.\n\
+             # Do not search by file name: a distro /boot/grub/grub.cfg elsewhere\n\
+             # can match first and be sourced instead of this media.\n",
+        );
+    }
 
     // --- Rẽ nhánh ---
     s.push_str("\nif [ \"$shim_lock\" = \"y\" ]; then\n");
@@ -193,22 +205,12 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
     s.push_str("# One config for BOTH Legacy BIOS and UEFI ($grub_platform).\n\n");
     s.push_str(&render_insmods(efi_plan));
 
-    // ⚠️ KHONG dung `search --file /boot/grub/grub.cfg`: voi GRUB2 standalone,
-    // chinh config nam trong memdisk => search khop memdisk => `$root` tro ve
-    // memdisk => mo file FAT bao "not found" (da do).
-    //
-    // `OD-188` — LỖI ĐO THẬT (VMware UEFI, media GPT/MBR tạo bởi Creator):
-    // `search --file /boot/ipxe.lkrn` báo `error: no such device` và **xoá
-    // `$root`** trên media **UEFI** (không có `ipxe.lkrn` — file đó chỉ dùng cho
-    // nhánh BIOS). `$root` rỗng ⇒ cả nhánh `efi` `chainloader /EFI/BOOT/IPXE.EFI`
-    // cũng hỏng. Vì `search` lỗi KHÔNG dừng script, sau đó `if [ -z "$root" ]`
-    // mới chạy — nhưng `search` đã in lỗi rồi iPXE cũ vẫn bị nạp.
-    // Sửa: dò theo `boot/grub/grub.cfg` (LUÔN có trên media, cả BIOS lẫn UEFI).
-    s.push_str("\n# Find the FAT partition from the disk we booted, not memdisk.\n");
-    s.push_str("search --no-floppy --set=root --file ");
-    s.push_str(LOOPBACK_CFG);
-    s.push('\n');
-    s.push_str("if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
+    // `CH-1307`: UEFI neo `$root` do GRUB core đặt (phân vùng chứa ảnh EFI),
+    // KHÔNG search `/boot/grub/grub.cfg`. Lý do: trên máy có Linux, search có
+    // thể khớp `grub.cfg` của distro trên ext4 rồi source nhầm. `OD-188` cũng
+    // đã đo search `--file /boot/ipxe.lkrn` in `no such device` và **xoá
+    // `$root`** trên media UEFI. BIOS vẫn search trong nhánh `pc` vì core nằm
+    // ở MBR gap/BIOS Boot, `$root` có thể là cả đĩa.
 
     // Nhanh BIOS: GRUB2 cua BIOS nap ipxe.lkrn bang linux16.
     //
@@ -222,6 +224,11 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
     // autoboot (DHCP roi "Nothing to boot"). KHONG build lai iPXE (owner cam:
     // mat hash ipxe.org cong bo + khong co SecureBoot).
     s.push_str("\nif [ \"$grub_platform\" = \"pc\" ]; then\n");
+    s.push_str("# Legacy BIOS: core sits in the MBR gap/BIOS Boot, find the FAT partition.\n");
+    s.push_str("    search --no-floppy --set=root --file ");
+    s.push_str(LOOPBACK_CFG);
+    s.push('\n');
+    s.push_str("    if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
     s.push_str("# Legacy BIOS: iPXE as a Linux kernel, script passed as initrd.\n");
     s.push_str("    insmod linux16\n");
     s.push_str("    linux16 ");
@@ -244,6 +251,14 @@ pub fn render_dual(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<String,
     // Caller quyet dinh `esp` la SHIM (SB Bat) hay `IPXE.EFI` tran (SB Tat) —
     // `grubcfg` chi chain dung duong dan duoc dua, khong tu doan.
     s.push_str("elif [ \"$grub_platform\" = \"efi\" ]; then\n");
+    // `CH-1307`: UEFI uses the FAT partition that loaded the GRUB core. Report
+    // clearly if the firmware did not supply one instead of silently sourcing
+    // another partition's grub.cfg.
+    s.push_str("    # UEFI: $root is the FAT partition that loaded this GRUB core.\n");
+    s.push_str("    if [ -z \"$root\" ]; then\n");
+    s.push_str("        echo \"SEZOY: GRUB core did not report its boot partition\"\n");
+    s.push_str("        sleep 10\n");
+    s.push_str("    fi\n");
     if esp.ends_with(".efi") || esp.ends_with(".EFI") {
         // `esp` la FILE PE (khong phai anh): chain truc tiep tu `$root`.
         s.push_str("# UEFI: chain the EFI loader directly (no FAT image to mount).\n");
@@ -309,11 +324,11 @@ pub fn render_universal(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<St
     s.push_str("# One config: Secure Boot state is chosen AT RUNTIME by $shim_lock.\n\n");
     s.push_str(&render_insmods(efi_plan));
 
-    s.push_str("\n# Find the FAT partition from the disk we booted, not memdisk.\n");
-    s.push_str("search --no-floppy --set=root --file ");
-    s.push_str(lkrn);
-    s.push('\n');
-    s.push_str("if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
+    // `CH-1307`: UEFI dùng `$root` của GRUB core (phân vùng chứa ảnh EFI), không
+    // search theo tên file — tránh source nhầm `grub.cfg` của distro. BIOS vẫn
+    // search vì core nằm ngoài phân vùng FAT.
+    s.push_str("\n# UEFI: $root is the FAT partition that loaded this GRUB core.\n");
+    s.push_str("# BIOS: the core is in the MBR gap/BIOS Boot, so search below.\n");
 
     // --- Legacy BIOS: không có Secure Boot, nạp ipxe.lkrn bằng linux16 ---
     // `OD-177`: iPXE nhận script qua **initrd**, không tự dò file (xem
@@ -321,6 +336,11 @@ pub fn render_universal(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<St
     // `initrd16` ⇒ iPXE nạp lên nhưng không có script ⇒ autoboot → DHCP →
     // "Nothing to boot".
     s.push_str("\nif [ \"$grub_platform\" = \"pc\" ]; then\n");
+    s.push_str("    # Legacy BIOS: find the FAT partition that holds this media.\n");
+    s.push_str("    search --no-floppy --set=root --file ");
+    s.push_str(LOOPBACK_CFG);
+    s.push('\n');
+    s.push_str("    if [ -z \"$root\" ]; then set root=(hd0,1); fi\n");
     s.push_str("    insmod linux16\n");
     s.push_str("    linux16 ");
     s.push_str(lkrn);
@@ -329,6 +349,11 @@ pub fn render_universal(efi_plan: &BootPlan, esp: &str, lkrn: &str) -> Result<St
 
     // --- UEFI: rẽ nhánh theo $shim_lock ---
     s.push_str("elif [ \"$grub_platform\" = \"efi\" ]; then\n");
+    s.push_str("    # UEFI: $root is the FAT partition that loaded this GRUB core.\n");
+    s.push_str("    if [ -z \"$root\" ]; then\n");
+    s.push_str("        echo \"SEZOY: GRUB core did not report its boot partition\"\n");
+    s.push_str("        sleep 10\n");
+    s.push_str("    fi\n");
     s.push_str("    insmod loopback\n    insmod fat\n    insmod chain\n");
     s.push_str("    loopback lb ");
     s.push_str(esp);
@@ -396,14 +421,20 @@ fn render_one(plan: &BootPlan, iso: &str) -> String {
 /// Cần thiết vì `$prefix` nhúng trong binary: nếu file ở đó không tồn tại, GRUB2
 /// rơi vào prompt `grub>` **dù chuỗi đã qua Secure Boot** (`OD-111`).
 pub fn render_prefix_entry(goto: &str) -> String {
-    // Dung `search` thay vi dua vao `$root`: `$root` la phan vung firmware nap,
-    // va no CO THE doi khi chainloader/loopback chay. Do that (OD-123): ban dau
-    // dung `($root)` va In ra "khong nap duoc /boot/grub/grub.cfg" du file co.
+    // `CH-1307`: neo `$root` cua GRUB core — phan vung FAT da nap chinh anh EFI
+    // nay (`grub_machine_get_bootlocation`). KHONG search theo ten file: tren
+    // may co Linux, search co the khop `grub.cfg` cua distro tren ext4 roi
+    // source nham. `$cmdpath` cung tro ve cung phan vung do, nhung binary
+    // Canonical 2.12 khong xuat bien nay (do chuoi), nen `$root` la neo chung.
     format!(
         "# {goto} - entry point that the signed GRUB2 binary looks for ($prefix).\n\
-         # Generated by sezoy-creator. Note: use search, not\n\
-         # $root: it changes after chainloader/loopback.\n\
-         search --no-floppy --set=root --file {goto}\n\
+         # Generated by sezoy-creator.\n\
+         # $root is the FAT partition that loaded this GRUB core. Do not search\n\
+         # by file name: a distro /boot/grub/grub.cfg on another partition can\n\
+         # match first and be sourced instead of this media.\n\
+         if [ -z \"$root\" ]; then\n\
+         echo \"SEZOY: GRUB core did not report its boot partition\"\n\
+         fi\n\
          set prefix=($root)/boot/grub\n\
          # Report failure ONLY on failure. GRUB 2.16 rejects the AND/OR operators\n\
          # as statement separators (measured with grub-script-check: even a\n\
@@ -508,6 +539,31 @@ mod tests {
         assert!(!cfg.contains("chainloader"), "BIOS khong chain: {cfg}");
     }
 
+    /// `CH-1307`: config UEFI một nhánh không được search `/boot/grub/grub.cfg`
+    /// (co the khop file cua distro tren ext4); config BIOS van search.
+    #[test]
+    fn uefi_config_does_not_search_the_distro_grub_cfg() {
+        let u = plan(&t(TargetArch::X86_64, Firmware::Uefi, SecureBoot::On)).unwrap();
+        let ucfg = render(&u, &["/a.iso"]).unwrap();
+        assert!(
+            !ucfg.contains("search --no-floppy --set=root --file"),
+            "UEFI khong duoc search: {ucfg}"
+        );
+        assert!(ucfg.contains("$root is the FAT partition"), "{ucfg}");
+
+        let b = plan(&t(
+            TargetArch::X86_64,
+            Firmware::Bios,
+            SecureBoot::NotApplicable,
+        ))
+        .unwrap();
+        let bcfg = render(&b, &["/a.iso"]).unwrap();
+        assert!(
+            bcfg.contains("search --no-floppy --set=root --file /boot/grub/grub.cfg"),
+            "BIOS van phai search: {bcfg}"
+        );
+    }
+
     #[test]
     fn arm64_chains_aa64_shim() {
         let p = plan(&t(TargetArch::Aarch64, Firmware::Uefi, SecureBoot::On)).unwrap();
@@ -588,10 +644,27 @@ mod tests {
         assert!(cfg.contains("[ \"$grub_platform\" = \"efi\" ]"), "{cfg}");
         assert!(cfg.contains("loopback lb /esp.img"), "{cfg}");
         assert!(cfg.contains("chainloader (lb)/EFI/BOOT/BOOTX64.EFI"), "{cfg}");
+        // `CH-1307`: BIOS phai search (core ngoai phan vung FAT); UEFI KHONG
+        // search — `$root` do GRUB core dat la phan vung FAT da nap no.
+        let pc_at = cfg
+            .find("if [ \"$grub_platform\" = \"pc\" ]")
+            .expect("thieu nhanh pc");
+        let efi_at = cfg
+            .find("elif [ \"$grub_platform\" = \"efi\" ]")
+            .expect("thieu nhanh efi");
+        let pc = &cfg[pc_at..efi_at];
+        let efi = &cfg[efi_at..];
         assert!(
-            cfg.contains("search --no-floppy --set=root --file /boot/grub/grub.cfg"),
-            "phai search bang grub.cfg (luon co mat tren moi media). \
-             `/boot/ipxe.lkrn` KHONG co tren media UEFI -> `no such device` -> $root rong: {cfg}"
+            pc.contains("search --no-floppy --set=root --file /boot/grub/grub.cfg"),
+            "BIOS phai search bang grub.cfg: {pc}"
+        );
+        assert!(
+            !efi.contains("search --no-floppy"),
+            "UEFI KHONG duoc search theo ten file (co the khop grub.cfg distro): {efi}"
+        );
+        assert!(
+            efi.contains("$root is the FAT partition"),
+            "UEFI phai neo $root cua GRUB core: {efi}"
         );
     }
 
@@ -657,6 +730,17 @@ mod tests {
         // Legacy vẫn dùng linux16 (không có SB).
         assert!(cfg.contains("linux16 /boot/ipxe.lkrn"), "{cfg}");
         assert!(cfg.contains("[ \"$grub_platform\" = \"efi\" ]"), "{cfg}");
+        // `CH-1307`: chỉ nhánh BIOS search; nhánh UEFI dùng `$root` của core.
+        let pc_at = cfg.find("if [ \"$grub_platform\" = \"pc\" ]").unwrap();
+        let efi_at = cfg.find("elif [ \"$grub_platform\" = \"efi\" ]").unwrap();
+        assert!(
+            cfg[pc_at..efi_at].contains("search --no-floppy"),
+            "BIOS phai search: {cfg}"
+        );
+        assert!(
+            !cfg[efi_at..].contains("search --no-floppy"),
+            "UEFI KHONG search theo ten file: {cfg}"
+        );
     }
 
     #[test]
@@ -674,11 +758,23 @@ mod tests {
     }
 
     #[test]
-    fn prefix_entry_searches_instead_of_trusting_root() {
+    fn prefix_entry_anchors_to_grub_core_root() {
         let e = render_prefix_entry(LOOPBACK_CFG);
         assert!(
-            e.contains("search --no-floppy --set=root --file /boot/grub/grub.cfg"),
-            "phai search thay vi tin $root: {e}"
+            e.contains("set prefix=($root)/boot/grub"),
+            "phai neo $root cua GRUB core: {e}"
+        );
+        assert!(
+            e.contains("if ! source ($root)/boot/grub/grub.cfg; then"),
+            "phai source tu $root cua GRUB core: {e}"
+        );
+        assert!(
+            !e.contains("search --no-floppy --set=root --file"),
+            "KHONG search theo ten file (co the khop grub.cfg distro): {e}"
+        );
+        assert!(
+            e.contains("if [ -z \"$root\" ]"),
+            "phai bao ro khi GRUB core khong dat $root: {e}"
         );
     }
 
