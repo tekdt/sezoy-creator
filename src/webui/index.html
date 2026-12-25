@@ -82,8 +82,21 @@
 
   <!-- ===== tab cap cao: mac dinh la tao bootable media ===== -->
   <nav class="tabs apptabs" role="tablist" aria-label="SEZOY Creator">
-    <button id="apptab-create" class="tab is-active" role="tab" aria-selected="true" aria-controls="apppane-create" data-i18n="apptab_create">Create boot media</button>
-    <button id="apptab-remote" class="tab" role="tab" aria-selected="false" aria-controls="apppane-remote" data-i18n="apptab_remote">Remote machines</button>
+    <button id="apptab-create" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="apppane-create">
+      <span class="apptab-num" aria-hidden="true">1</span>
+      <span class="apptab-text">
+        <span class="apptab-label" data-i18n="apptab_create">Create boot media</span>
+        <span class="apptab-sub" data-i18n="apptab_create_hint">Write boot media to USB or a disk</span>
+      </span>
+    </button>
+    <button id="apptab-remote" class="tab" type="button" role="tab" aria-selected="false" aria-controls="apppane-remote">
+      <span class="apptab-num" aria-hidden="true">2</span>
+      <span class="apptab-text">
+        <span class="apptab-label" data-i18n="apptab_remote">Remote machines</span>
+        <span class="apptab-sub" data-i18n="apptab_remote_hint">Watch machines from your SaaS account</span>
+      </span>
+      <span id="remote-count" class="apptab-badge" aria-hidden="true" hidden></span>
+    </button>
   </nav>
 
   <div id="apppane-create" class="apppane" role="tabpanel" aria-labelledby="apptab-create">
@@ -196,27 +209,25 @@
 
   </div><!-- #apppane-create -->
 
-  <!-- ===== tab Remote: may khach da trien khai theo SaaS =====
+  <!-- ===== tab Remote: may khach dang ket noi qua SaaS =====
        Danh sach lay tu /api/auth/child-tokens (parent token cua ky thuat
-       vien). Xem VNC chay o dashboard cua SEZOY server (tren do co Monitor/
-       Clients + consent o may khach) — Creator khong giu credential cua
-       server nen khong tu mo phien viewer thay duoc; nut o day chi mo dung
-       dashboard da luu tren may nay. -->
+       vien) va tu lam moi khi tab dang mo. Trang thai dang ket noi suy tu
+       `last_seen_at` (<= 5 phut); khong co truong do thi hien "chua ket noi".
+       Server dashboard address do SaaS cung cap o API ket noi (chua chot);
+       Creator khong bat nguoi dung tu nhap dia chi server. -->
   <div id="apppane-remote" class="apppane apppane--remote" role="tabpanel" aria-labelledby="apptab-remote" hidden>
     <section class="remote-head">
-      <h2 class="remote-title" data-i18n="remote_title">Deployed machines</h2>
-      <p class="muted small" data-i18n="remote_intro">Machines you deployed media to, from your SaaS account.</p>
-      <form id="remote-server-form" class="remote-server">
-        <label class="field"><span data-i18n="remote_server">Server dashboard address</span>
-          <input id="remote-server" placeholder="https://server.example:5893" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-        <div class="actions">
-          <button type="submit" class="btn btn-quiet" data-i18n="remote_server_save">Save</button>
-          <a id="remote-open" class="btn btn-quiet" target="_blank" rel="noopener" hidden data-i18n="remote_open_server">Open server dashboard</a>
+      <div class="remote-head-row">
+        <div class="remote-head-copy">
+          <h2 id="remote-title" class="remote-title" data-i18n="remote_title">Client machines</h2>
+          <p class="muted small remote-intro" data-i18n="remote_intro">Machines from your SaaS account. The list refreshes automatically while this tab is open; a machine shows connected when it reported within the last 5 minutes.</p>
         </div>
-      </form>
-      <p class="hint small muted" data-i18n="remote_server_hint">Saved only on this machine. To watch or control a machine, open the server dashboard and start the session from Monitor / Clients there — the client confirms on its own screen.</p>
-      <div class="actions">
-        <button type="button" id="remote-refresh" class="btn btn-primary" data-i18n="remote_refresh">Refresh machine list</button>
+        <button type="button" id="remote-refresh" class="btn btn-quiet" data-i18n="remote_refresh">Refresh</button>
+      </div>
+      <div class="remote-summary" aria-live="polite">
+        <span class="remote-stat remote-stat--online"><span class="remote-dot remote-dot--online" aria-hidden="true"></span><strong id="remote-online-count">0</strong> <span data-i18n="remote_connected">connected</span></span>
+        <span class="remote-stat"><span class="remote-dot" aria-hidden="true"></span><strong id="remote-total-count">0</strong> <span data-i18n="remote_total">machines</span></span>
+        <span id="remote-updated" class="muted small"></span>
       </div>
       <p id="remote-msg" class="msg msg-err" aria-live="polite"></p>
     </section>

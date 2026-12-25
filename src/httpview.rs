@@ -2416,8 +2416,9 @@ mod tests {
             "timeout phai an khi dia la USB (removable)"
         );
         assert!(h.contains("id=\"childsel\""), "thieu dropdown child token buoc 4");
-        // `CH-1379`: tab cap cao mac dinh la tao bootable media; tab Remote
-        // chua danh sach may khach (SaaS) + o luu dia chi dashboard server.
+        // `CH-1379`/`CH-1380`: tab cap cao mac dinh la tao bootable media;
+        // tab Remote tu lam moi danh sach may khach va suy trang thai ket noi,
+        // KHONG bat nguoi dung nhap/luu dia chi server dashboard.
         assert!(h.contains("id=\"apptab-create\""), "thieu tab tao media");
         assert!(
             h.contains("id=\"apptab-create\" class=\"tab is-active\""),
@@ -2429,10 +2430,23 @@ mod tests {
             "pane Remote phai an luc khoi dong"
         );
         assert!(h.contains("id=\"remote-list\""), "thieu danh sach may khach");
-        assert!(h.contains("id=\"remote-server\""), "thieu o dia chi dashboard server");
         assert!(
-            js.contains("wireRemoteTabs") && js.contains("sezoy-remote-server"),
-            "js phai noi tab Remote + luu dia chi server tren may nay"
+            h.contains("id=\"remote-online-count\"") && h.contains("id=\"remote-total-count\""),
+            "thieu bo dem may khach dang ket noi"
+        );
+        assert!(
+            !h.contains("id=\"remote-server\""),
+            "khong con o nhap dia chi dashboard server"
+        );
+        assert!(
+            !js.contains("sezoy-remote-server"),
+            "khong luu dia chi server tren may nay"
+        );
+        assert!(
+            js.contains("wireRemoteTabs")
+                && js.contains("startRemotePoll")
+                && js.contains("remoteOnline"),
+            "js phai tu lam moi tab Remote + suy trang thai ket noi"
         );
         assert!(
             js.contains("child_choice:"),
@@ -3395,6 +3409,33 @@ mod tests {
             "child_token_some_unavailable",
             "err_unknown",
             "err_network",
+        ] {
+            for lang in ["en", "cn", "vi"] {
+                let v = i18n::locale_json(lang).unwrap();
+                assert!(v.contains(&format!("\"{k}\"")), "{lang}:{k} thieu");
+            }
+        }
+    }
+
+    /// `CH-1380`: moi chuoi cua tab Remote / 2 tab cap cao phai co du
+    /// en/cn/vi (khong ro ngon ngu khi doi ngon ngu).
+    #[test]
+    fn ch1380_remote_i18n_keys_present_in_all_langs() {
+        for k in [
+            "apptab_create_hint",
+            "apptab_remote_hint",
+            "remote_title",
+            "remote_intro",
+            "remote_refresh",
+            "remote_connected",
+            "remote_offline",
+            "remote_total",
+            "remote_updated",
+            "remote_empty",
+            "remote_empty_hint",
+            "remote_last_seen",
+            "remote_never_seen",
+            "remote_status_revoked",
         ] {
             for lang in ["en", "cn", "vi"] {
                 let v = i18n::locale_json(lang).unwrap();
