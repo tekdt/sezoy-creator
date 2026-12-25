@@ -2416,6 +2416,24 @@ mod tests {
             "timeout phai an khi dia la USB (removable)"
         );
         assert!(h.contains("id=\"childsel\""), "thieu dropdown child token buoc 4");
+        // `CH-1379`: tab cap cao mac dinh la tao bootable media; tab Remote
+        // chua danh sach may khach (SaaS) + o luu dia chi dashboard server.
+        assert!(h.contains("id=\"apptab-create\""), "thieu tab tao media");
+        assert!(
+            h.contains("id=\"apptab-create\" class=\"tab is-active\""),
+            "tab tao media phai la tab mac dinh"
+        );
+        assert!(h.contains("id=\"apptab-remote\""), "thieu tab Remote");
+        assert!(
+            h.contains("id=\"apppane-remote\" class=\"apppane apppane--remote\" role=\"tabpanel\" aria-labelledby=\"apptab-remote\" hidden"),
+            "pane Remote phai an luc khoi dong"
+        );
+        assert!(h.contains("id=\"remote-list\""), "thieu danh sach may khach");
+        assert!(h.contains("id=\"remote-server\""), "thieu o dia chi dashboard server");
+        assert!(
+            js.contains("wireRemoteTabs") && js.contains("sezoy-remote-server"),
+            "js phai noi tab Remote + luu dia chi server tren may nay"
+        );
         assert!(
             js.contains("child_choice:"),
             "lua chon child token phai di len job/start"

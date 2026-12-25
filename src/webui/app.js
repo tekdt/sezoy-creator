@@ -159,6 +159,135 @@ async function loadChildTokens() {
       ? t('child_token_some_unavailable').replace('{n}', unavailable)
       : '';
   }
+  renderRemote();
+}
+
+/* ---------- tab Remote: may khach da trien khai ---------- */
+// Danh sach dung lai `childTokensLoaded` (SaaS qua /api/auth/child-tokens,
+// da tai ngay sau dang nhap) — khong them endpoint. Xem VNC o dashboard cua
+// SEZOY server (Monitor/Clients + consent o may khach); Creator khong giu
+// credential cua server nen chi mo dung dashboard da luu tren may nay.
+function remoteServerAddr() {
+  try { return (localStorage.getItem('sezoy-remote-server') || '').trim(); } catch (e) { return ''; }
+}
+function renderRemoteServer() {
+  const inp = $('remote-server'), open = $('remote-open');
+  if (!inp || !open) return;
+  const addr = remoteServerAddr();
+  if (document.activeElement !== inp) inp.value = addr;
+  open.hidden = !addr;
+  if (addr) open.href = addr + '/';
+}
+function remoteSeenText(tok) {
+  const raw = tok.last_seen_at || '';
+  if (!raw) return t('remote_never_seen');
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return raw;
+  return d.toLocaleString(lang());
+}
+function renderRemote() {
+  const list = $('remote-list'); if (!list) return;
+  list.innerHTML = '';
+  const toks = childTokensLoaded || [];
+  if (!toks.length) {
+    const li = document.createElement('li');
+    li.className = 'remote-item';
+    const name = document.createElement('span');
+    name.className = 'remote-name';
+    name.textContent = t('remote_empty');
+    li.appendChild(name);
+    list.appendChild(li);
+    return;
+  }
+  toks.forEach(tok => {
+    const li = document.createElement('li');
+    li.className = 'remote-item' + (tok.status === 'revoked' ? ' is-revoked' : '');
+    const main = document.createElement('span');
+    main.className = 'remote-main';
+    const name = document.createElement('span');
+    name.className = 'remote-name';
+    name.textContent = tok.label || tok.id;
+    const meta = document.createElement('span');
+    meta.className = 'remote-meta';
+    const st = document.createElement('span');
+    st.className = 'pill' + (tok.status === 'active' ? ' ok' : '');
+    st.textContent = t('remote_status_' + tok.status, tok.status);
+    const seen = document.createElement('span');
+    seen.textContent = t('remote_last_seen') + ': ' + remoteSeenText(tok);
+    const idEl = document.createElement('span');
+    idEl.className = 'remote-id';
+    idEl.textContent = tok.id;
+    meta.appendChild(st); meta.appendChild(seen); meta.appendChild(idEl);
+    if (tok.bound) {
+      const b = document.createElement('span');
+      b.textContent = t('child_bound');
+      meta.appendChild(b);
+    }
+    main.appendChild(name); main.appendChild(meta);
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'btn btn-quiet';
+    copy.textContent = t('remote_copy_id');
+    copy.addEventListener('click', async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(tok.id);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = tok.id; document.body.appendChild(ta);
+          ta.select(); document.execCommand('copy'); ta.remove();
+        }
+        copy.textContent = t('remote_copied');
+        setTimeout(() => { copy.textContent = t('remote_copy_id'); }, 1500);
+      } catch (e) { /* khong doi text: khong bao thanh cong gia */ }
+    });
+    li.appendChild(main); li.appendChild(copy);
+    list.appendChild(li);
+  });
+}
+function wireRemoteTabs() {
+  const create = $('apptab-create'), remote = $('apptab-remote');
+  if (!create || !remote) return;
+  const show = which => {
+    const isRemote = which === 'remote';
+    create.classList.toggle('is-active', !isRemote);
+    remote.classList.toggle('is-active', isRemote);
+    create.setAttribute('aria-selected', String(!isRemote));
+    remote.setAttribute('aria-selected', String(isRemote));
+    $('apppane-create').hidden = isRemote;
+    $('apppane-remote').hidden = !isRemote;
+    if (isRemote) {
+      renderRemoteServer();
+      renderRemote();
+      if (isSignedIn() && !(childTokensLoaded || []).length) {
+        void loadChildTokens().then(renderRemote);
+      }
+    }
+  };
+  create.addEventListener('click', () => show('create'));
+  remote.addEventListener('click', () => show('remote'));
+  const form = $('remote-server-form');
+  if (form) form.addEventListener('submit', ev => {
+    ev.preventDefault();
+    const inp = $('remote-server');
+    const v = (inp.value || '').trim().replace(/\/+$/, '');
+    const msg = $('remote-msg');
+    if (v && !/^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/.test(v)) {
+      if (msg) msg.textContent = t('remote_server_invalid');
+      return;
+    }
+    try { localStorage.setItem('sezoy-remote-server', v); } catch (e) { }
+    if (msg) msg.textContent = '';
+    renderRemoteServer();
+  });
+  const refresh = $('remote-refresh');
+  if (refresh) refresh.addEventListener('click', async () => {
+    await loadChildTokens();
+    renderRemote();
+    const cm = $('childmsg'), rm = $('remote-msg');
+    if (cm && rm) rm.textContent = cm.textContent || '';
+  });
+  renderRemoteServer();
 }
 
 /* ---------- i18n ---------- */
@@ -817,6 +946,7 @@ function fillLangs() {
     paintAssetMsg();
     renderJob();
     fillChildOptions(childTokensLoaded, ($('childsel') || {}).value || 'new');
+    renderRemote();
     void loadDevices();
     renderSteps();
     if (S.refresh) S.refresh();
@@ -835,6 +965,7 @@ wireStep3();
 wireStep4();
 wireAccount();
 wireAuth();
+wireRemoteTabs();
 loadDevices();
 loadMediaTargets();
 renderSteps();

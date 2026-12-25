@@ -80,6 +80,14 @@
 
 <main id="main" class="wizard" hidden>
 
+  <!-- ===== tab cap cao: mac dinh la tao bootable media ===== -->
+  <nav class="tabs apptabs" role="tablist" aria-label="SEZOY Creator">
+    <button id="apptab-create" class="tab is-active" role="tab" aria-selected="true" aria-controls="apppane-create" data-i18n="apptab_create">Create boot media</button>
+    <button id="apptab-remote" class="tab" role="tab" aria-selected="false" aria-controls="apppane-remote" data-i18n="apptab_remote">Remote machines</button>
+  </nav>
+
+  <div id="apppane-create" class="apppane" role="tabpanel" aria-labelledby="apptab-create">
+
   <!-- ===== thanh cac buoc ===== -->
   <ol id="steps" class="steps" aria-label="Steps">
     <li class="step is-active" data-step="1" data-state="active">
@@ -185,6 +193,35 @@
       <button id="next" class="btn btn-primary" data-i18n="btn_next">Next</button>
     </div>
   </footer>
+
+  </div><!-- #apppane-create -->
+
+  <!-- ===== tab Remote: may khach da trien khai theo SaaS =====
+       Danh sach lay tu /api/auth/child-tokens (parent token cua ky thuat
+       vien). Xem VNC chay o dashboard cua SEZOY server (tren do co Monitor/
+       Clients + consent o may khach) — Creator khong giu credential cua
+       server nen khong tu mo phien viewer thay duoc; nut o day chi mo dung
+       dashboard da luu tren may nay. -->
+  <div id="apppane-remote" class="apppane apppane--remote" role="tabpanel" aria-labelledby="apptab-remote" hidden>
+    <section class="remote-head">
+      <h2 class="remote-title" data-i18n="remote_title">Deployed machines</h2>
+      <p class="muted small" data-i18n="remote_intro">Machines you deployed media to, from your SaaS account.</p>
+      <form id="remote-server-form" class="remote-server">
+        <label class="field"><span data-i18n="remote_server">Server dashboard address</span>
+          <input id="remote-server" placeholder="https://server.example:5893" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <div class="actions">
+          <button type="submit" class="btn btn-quiet" data-i18n="remote_server_save">Save</button>
+          <a id="remote-open" class="btn btn-quiet" target="_blank" rel="noopener" hidden data-i18n="remote_open_server">Open server dashboard</a>
+        </div>
+      </form>
+      <p class="hint small muted" data-i18n="remote_server_hint">Saved only on this machine. To watch or control a machine, open the server dashboard and start the session from Monitor / Clients there — the client confirms on its own screen.</p>
+      <div class="actions">
+        <button type="button" id="remote-refresh" class="btn btn-primary" data-i18n="remote_refresh">Refresh machine list</button>
+      </div>
+      <p id="remote-msg" class="msg msg-err" aria-live="polite"></p>
+    </section>
+    <ul id="remote-list" class="remote-list"></ul>
+  </div><!-- #apppane-remote -->
 </main>
 
 <script src="/app.js"></script>
