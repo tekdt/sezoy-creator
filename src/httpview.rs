@@ -1898,6 +1898,7 @@ mod tests {
         login: Option<Result<Secret, SaasError>>,
         child: Option<Result<ChildToken, SaasError>>,
         list: Option<Result<crate::saas::ChildTokenList, SaasError>>,
+        vnc: Option<Result<crate::saas::VncTicketGrant, SaasError>>,
         seen_password: Option<String>,
     }
 
@@ -1909,6 +1910,7 @@ mod tests {
                 login: None,
                 child: None,
                 list: None,
+                vnc: None,
                 seen_password: None,
             }
         }
@@ -1943,6 +1945,17 @@ mod tests {
             _p: &Secret,
         ) -> Result<crate::saas::ChildTokenList, SaasError> {
             self.list
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+        fn vnc_ticket(
+            &mut self,
+            _b: &str,
+            _p: &Secret,
+            _c: &str,
+            _i: &str,
+        ) -> Result<crate::saas::VncTicketGrant, SaasError> {
+            self.vnc
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }
@@ -3509,6 +3522,7 @@ mod tests {
                     limit: 20,
                     remaining: 18,
                 }),
+                connector: None,
             })),
             ..Fake::default()
         };

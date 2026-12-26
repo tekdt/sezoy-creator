@@ -67,6 +67,16 @@ pub trait AuthBackend {
         base_url: &str,
         parent_token: &Secret,
     ) -> Result<saas::ChildTokenList, SaasError>;
+    /// `POST /api/v1/client/vnc-ticket` (`CH-1382`) — ticket VNC một lần cho
+    /// cặp (`child_token_id`, `install_id`); `install_id` là định danh máy
+    /// Creator đã chuẩn hoá (`saas::install_id_chuan_hoa`).
+    fn vnc_ticket(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+        child_token_id: &str,
+        install_id: &str,
+    ) -> Result<saas::VncTicketGrant, SaasError>;
 }
 
 /// Backend production: chuyển thẳng sang `saas.rs` (transport + verify).
@@ -119,6 +129,22 @@ impl<T: Transport> AuthBackend for SaasBackend<T> {
         parent_token: &Secret,
     ) -> Result<saas::ChildTokenList, SaasError> {
         saas::list_child_tokens(&mut self.transport, base_url, parent_token)
+    }
+
+    fn vnc_ticket(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+        child_token_id: &str,
+        install_id: &str,
+    ) -> Result<saas::VncTicketGrant, SaasError> {
+        saas::issue_vnc_ticket_client(
+            &mut self.transport,
+            base_url,
+            parent_token,
+            child_token_id,
+            install_id,
+        )
     }
 }
 
@@ -449,10 +475,26 @@ impl<B: AuthBackend> AuthEngine<B> {
             None => return Err(SaasError::WrongState("no parent_token yet")),
         };
         let list = self.backend.list_child_tokens(&self.base_url, &parent)?;
-        if let Some(q) = list.quota {
+        if let Some(q) = list.quota.clone() {
             self.quota = Some(q);
         }
         Ok(list)
+    }
+
+    /// Xin ticket VNC một lần cho máy khách (`CH-1382`). `install_id` do
+    /// caller chuẩn hoá từ fingerprint máy (`saas::install_id_chuan_hoa`)
+    /// rồi truyền vào; engine không tự suy fingerprint.
+    pub fn vnc_ticket(
+        &mut self,
+        child_token_id: &str,
+        install_id: &str,
+    ) -> Result<saas::VncTicketGrant, SaasError> {
+        let parent = match self.parent_token() {
+            Some(t) => t.clone(),
+            None => return Err(SaasError::WrongState("no parent_token yet")),
+        };
+        self.backend
+            .vnc_ticket(&self.base_url, &parent, child_token_id, install_id)
     }
 
     /// Ghi `sezoy-client.json` (validate fail-closed như `saas.rs`) và đánh dấu
@@ -616,6 +658,7 @@ mod tests {
         login: Option<Result<Secret, SaasError>>,
         child: Option<Result<ChildToken, SaasError>>,
         list: Option<Result<saas::ChildTokenList, SaasError>>,
+        vnc: Option<Result<saas::VncTicketGrant, SaasError>>,
         calls: Vec<&'static str>,
         seen_login: Option<(String, String)>,
     }
@@ -628,6 +671,7 @@ mod tests {
                 login: None,
                 child: None,
                 list: None,
+                vnc: None,
                 calls: Vec::new(),
                 seen_login: None,
             }
@@ -686,6 +730,19 @@ mod tests {
         ) -> Result<saas::ChildTokenList, SaasError> {
             self.calls.push("list");
             self.list
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+
+        fn vnc_ticket(
+            &mut self,
+            _base_url: &str,
+            _parent_token: &Secret,
+            _child_token_id: &str,
+            _install_id: &str,
+        ) -> Result<saas::VncTicketGrant, SaasError> {
+            self.calls.push("vnc");
+            self.vnc
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }

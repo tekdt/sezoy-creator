@@ -58,6 +58,7 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -191,11 +192,22 @@ pub struct ChildTokenInfo {
     pub token: Option<Secret>,
 }
 
-/// Kết quả `/child-tokens`: danh sách token của client + quota hiện tại.
+/// Connector của tenant (discovery, `CH-1382`): client nối viewer qua
+/// `host:port` này. `id` là `connector_id` công khai của SaaS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorInfo {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+/// Kết quả `/child-tokens`: danh sách token của client + quota hiện tại,
+/// kèm connector của tenant khi SaaS có cấp (`CH-1382`; SaaS cũ ⇒ `None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildTokenList {
     pub tokens: Vec<ChildTokenInfo>,
     pub quota: Option<Quota>,
+    pub connector: Option<ConnectorInfo>,
 }
 
 // ───────────────────────────── Transport ─────────────────────────────
@@ -658,7 +670,12 @@ fn parse_child_token_list_payload(status: u16, p: &Value) -> Result<ChildTokenLi
             })
             .collect();
         let quota = p.get("quota").and_then(quota_from_value);
-        return Ok(ChildTokenList { tokens, quota });
+        let connector = p.get("connector").and_then(connector_from_value);
+        return Ok(ChildTokenList {
+            tokens,
+            quota,
+            connector,
+        });
     }
     Err(SaasError::Http {
         status,
@@ -670,6 +687,25 @@ fn parse_child_token_list_payload(status: u16, p: &Value) -> Result<ChildTokenLi
 ///
 /// `remaining` có thể thiếu (bản SaaS cũ) ⇒ tính `limit - used`. Thiếu
 /// `used`/`limit` ⇒ coi như **không có** quota để hiển thị (không đoán).
+/// Bóc `connector` (`{connector_id,host,port}`) từ payload `child-tokens`
+/// (`CH-1382`). Thiếu/sai hình dạng ⇒ `None` (SaaS cũ không có field này) —
+/// discovery là tuỳ chọn, không được làm hỏng danh sách token.
+fn connector_from_value(v: &Value) -> Option<ConnectorInfo> {
+    let host = get_str(v, "host")?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = v.get("port").and_then(Value::as_u64).unwrap_or(443);
+    if port > 65535 {
+        return None;
+    }
+    Some(ConnectorInfo {
+        id: get_str(v, "connector_id").unwrap_or("").to_string(),
+        host: host.to_string(),
+        port: port as u16,
+    })
+}
+
 fn quota_from_value(v: &Value) -> Option<Quota> {
     let used = v.get("used").and_then(Value::as_u64)?;
     let limit = v.get("limit").and_then(Value::as_u64)?;
@@ -784,6 +820,127 @@ pub fn list_child_tokens<T: Transport>(
     let r = transport.post_json(&endpoint(base_url, "/api/v1/child-tokens"), &body)?;
     let p = payload_of_verified(&r.body)?;
     parse_child_token_list_payload(r.status, &p)
+}
+
+/// Kết quả `POST /api/v1/client/vnc-ticket` (`CH-1382`): ticket VNC một lần
+/// đã verify envelope + connector để nối viewer. `ticket` là secret — Debug
+/// tự redacted qua [`Secret`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct VncTicketGrant {
+    pub ticket: Secret,
+    pub connector_host: String,
+    pub connector_port: u16,
+    pub expires_in: u64,
+    pub child_token_id: String,
+    pub install_id: String,
+}
+
+impl fmt::Debug for VncTicketGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VncTicketGrant")
+            .field("ticket", &self.ticket)
+            .field("connector_host", &self.connector_host)
+            .field("connector_port", &self.connector_port)
+            .field("expires_in", &self.expires_in)
+            .field("child_token_id", &self.child_token_id)
+            .field("install_id", &self.install_id)
+            .finish()
+    }
+}
+
+/// `install_id` hợp lệ với SaaS (`VncTicketService`): 1–64 ký tự thuộc
+/// `[A-Za-z0-9_.:-]`.
+pub fn install_id_hop_le(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Chuẩn hoá fingerprint máy thành `install_id` (`CH-1382`): giữ nguyên khi
+/// đã hợp lệ với SaaS; ngược lại băm SHA-256 → hex (64 ký tự, luôn hợp lệ,
+/// ổn định theo máy, khó trùng giữa hai máy khác nhau).
+pub fn install_id_chuan_hoa(fingerprint: &str) -> String {
+    let fp = fingerprint.trim();
+    if install_id_hop_le(fp) {
+        return fp.to_string();
+    }
+    let digest = Sha256::digest(fp.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parse payload `client/vnc-ticket` — **không verify** (unit test). Echo
+/// `child_token_id`/`install_id` phải khớp yêu cầu; `mode` (khi có) phải là
+/// `vnc` — lệch bất kỳ điều nào ⇒ sai hình dạng (fail closed).
+pub fn parse_vnc_ticket_client(
+    status: u16,
+    raw: &str,
+    child_token_id: &str,
+    install_id: &str,
+) -> Result<VncTicketGrant, SaasError> {
+    parse_vnc_ticket_client_payload(status, &payload_of(raw)?, child_token_id, install_id)
+}
+
+fn parse_vnc_ticket_client_payload(
+    status: u16,
+    p: &Value,
+    child_token_id: &str,
+    install_id: &str,
+) -> Result<VncTicketGrant, SaasError> {
+    let is_error = get_str(p, "status") == Some("error");
+    if status != 200 || is_error {
+        return Err(SaasError::Http {
+            status,
+            code: error_code(p),
+        });
+    }
+    let ticket = get_str(p, "ticket")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(SaasError::Malformed("ticket"))?;
+    if get_str(p, "mode").is_some_and(|m| m != "vnc") {
+        return Err(SaasError::Malformed("mode"));
+    }
+    if get_str(p, "child_token_id") != Some(child_token_id)
+        || get_str(p, "install_id") != Some(install_id)
+    {
+        return Err(SaasError::Malformed("vnc_ticket_echo"));
+    }
+    let conn = p.get("connector").ok_or(SaasError::Malformed("connector"))?;
+    let info = connector_from_value(conn).ok_or(SaasError::Malformed("connector"))?;
+    Ok(VncTicketGrant {
+        ticket: Secret::new(ticket.to_string()),
+        connector_host: info.host,
+        connector_port: info.port,
+        expires_in: get_u64(p, "expires_in").unwrap_or(60),
+        child_token_id: child_token_id.to_string(),
+        install_id: install_id.to_string(),
+    })
+}
+
+/// `POST /api/v1/client/vnc-ticket` (`CH-1382`) — đổi `parent_token` + cặp
+/// (`child_token_id`, `install_id`) lấy ticket VNC một lần. Response **vẫn
+/// verify envelope** trước parse (`OD-008`); `install_id` sai định dạng bị
+/// chặn ngay tại client (không tốn một lượt mạng).
+pub fn issue_vnc_ticket_client<T: Transport>(
+    transport: &mut T,
+    base_url: &str,
+    parent_token: &Secret,
+    child_token_id: &str,
+    install_id: &str,
+) -> Result<VncTicketGrant, SaasError> {
+    ensure_secure_base(base_url)?;
+    if !install_id_hop_le(install_id) {
+        return Err(SaasError::Malformed("install_id"));
+    }
+    let body = serde_json::json!({
+        "parent_token": parent_token.expose(),
+        "child_token_id": child_token_id,
+        "install_id": install_id,
+    })
+    .to_string();
+    let r = transport.post_json(&endpoint(base_url, "/api/v1/client/vnc-ticket"), &body)?;
+    let p = payload_of_verified(&r.body)?;
+    parse_vnc_ticket_client_payload(r.status, &p, child_token_id, install_id)
 }
 
 /// `POST /api/v1/parent-token` — đăng nhập `client_account`/`client_password`
@@ -1451,6 +1608,106 @@ mod tests {
                 code: "revoked".to_string()
             })
         );
+    }
+
+    // ---------------- CH-1382: client vnc-ticket ----------------
+
+    #[test]
+    fn install_id_chuan_hoa_giu_nguyen_fingerprint_hop_le() {
+        assert_eq!(install_id_chuan_hoa("win:MAY-KT-01"), "win:MAY-KT-01");
+        assert_eq!(
+            install_id_chuan_hoa("0123456789abcdef0123456789abcdef"),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert!(install_id_hop_le("win:MAY-KT-01"));
+        assert!(!install_id_hop_le(""));
+        assert!(!install_id_hop_le(&"a".repeat(65)));
+        assert!(!install_id_hop_le("may co dau cach"));
+    }
+
+    #[test]
+    fn install_id_chuan_hoa_bam_sha256_khi_xau() {
+        let dai = "win:".to_string() + &"A".repeat(100);
+        let a = install_id_chuan_hoa(&dai);
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(a, install_id_chuan_hoa(&dai), "on dinh theo cung may");
+        assert_ne!(a, install_id_chuan_hoa("win:Khac-01"));
+        assert_eq!(install_id_chuan_hoa("may + dau la").len(), 64);
+    }
+
+    #[test]
+    fn parse_vnc_ticket_client_dung_hinh_dang() {
+        let raw = env(r#"{"ticket":"t.kt.vnc","mode":"vnc","child_token_id":"child-1","install_id":"win:TESTPC-01","connector":{"host":"203.0.113.10","port":443},"expires_in":60,"kid":"saas-dev-r1"}"#);
+        let g = parse_vnc_ticket_client(200, &raw, "child-1", "win:TESTPC-01").expect("hop le");
+        assert_eq!(g.ticket.expose(), "t.kt.vnc");
+        assert_eq!(g.connector_host, "203.0.113.10");
+        assert_eq!(g.connector_port, 443);
+        assert_eq!(g.expires_in, 60);
+    }
+
+    #[test]
+    fn parse_vnc_ticket_client_echo_lech_bi_tu_choi() {
+        let raw = env(r#"{"ticket":"t.kt.vnc","mode":"vnc","child_token_id":"child-1","install_id":"win:MAY-KHAC","connector":{"host":"h","port":443},"kid":"saas-dev-r1"}"#);
+        assert!(parse_vnc_ticket_client(200, &raw, "child-1", "win:TESTPC-01").is_err());
+    }
+
+    #[test]
+    fn parse_vnc_ticket_client_thieu_ticket_va_sai_mode_bi_tu_choi() {
+        let khong_ticket = env(r#"{"mode":"vnc","child_token_id":"child-1","install_id":"win:TESTPC-01","connector":{"host":"h","port":443},"kid":"saas-dev-r1"}"#);
+        assert!(parse_vnc_ticket_client(200, &khong_ticket, "child-1", "win:TESTPC-01").is_err());
+        let sai_mode = env(r#"{"ticket":"t","mode":"iscsi","child_token_id":"child-1","install_id":"win:TESTPC-01","connector":{"host":"h","port":443},"kid":"saas-dev-r1"}"#);
+        assert!(parse_vnc_ticket_client(200, &sai_mode, "child-1", "win:TESTPC-01").is_err());
+        assert!(parse_vnc_ticket_client(403, &sai_mode, "child-1", "win:TESTPC-01").is_err());
+    }
+
+    #[test]
+    fn parse_child_token_list_doc_connector_khi_co() {
+        let raw = env(r#"{"child_tokens":[],"connector":{"connector_id":"conn-1","host":"203.0.113.10","port":8443},"quota":{"used":0,"limit":5,"remaining":5},"kid":"saas-dev-r1"}"#);
+        let l = parse_child_token_list(200, &raw).expect("hop le");
+        let c = l.connector.expect("co connector");
+        assert_eq!(c.id, "conn-1");
+        assert_eq!(c.host, "203.0.113.10");
+        assert_eq!(c.port, 8443);
+        // SaaS cu khong co field connector -> None, khong loi.
+        let cu = env(r#"{"child_tokens":[],"kid":"saas-dev-r1"}"#);
+        assert!(parse_child_token_list(200, &cu).expect("hop le").connector.is_none());
+    }
+
+    /// Golden ký thật bằng private_key_r1 (canonical JSON sorted-keys) cho
+    /// payload `client/vnc-ticket` hợp lệ.
+    const G_VNC_CLIENT: &str = r#"{"payload":{"child_token_id":"child-1","connector":{"host":"203.0.113.10","port":443},"expires_in":60,"install_id":"win:TESTPC-01","kid":"saas-dev-r1","mode":"vnc","resource_id":"vnc","status":"ok","ticket":"fake.ticket.vnc"},"signature":"WiSG3GH16LcjsW+cmu+uYd+9zBzPCil2pQHvbiQjX6URGsbqo2M6z3dSemJ8eSjc+teIDtoZKW2+vZS9RSKjS/6aUfpzT0lcBR0D9arAf7YAblVZZQGK4dSoVEggmoCjPK/s5hH8xnnK6eHQU1xroCntnDdr6N5zAuKtuCJac09ceVVuG/rBVwe8kkulL0L9XbqetdholrupmzVwZT96h8dgXCLfRkWv3srpJORdx6ShP9K44V/YmjkPzm3jLYzD7JUWPKiOHbP6JEu2HDZpcn1Db0UHxIxbwY5wkM5P505ykuXdCJ7fV4bInfC8ozBS0IihYvdP2NEhb9Ur0t3Nyw=="}"#;
+
+    #[test]
+    fn vnc_ticket_client_golden_xac_thuc_duoc() {
+        let mut fake = Fake::new(vec![(200, G_VNC_CLIENT.to_string())]);
+        let g = issue_vnc_ticket_client(
+            &mut fake,
+            "https://tekdt.org",
+            &Secret::new("ptid.ptsecret"),
+            "child-1",
+            "win:TESTPC-01",
+        )
+        .expect("golden phai verify");
+        assert_eq!(g.ticket.expose(), "fake.ticket.vnc");
+        assert_eq!(g.connector_host, "203.0.113.10");
+        let call = fake.calls.borrow()[0].clone();
+        assert!(call.contains("/api/v1/client/vnc-ticket"), "call={call}");
+        assert!(call.contains("win:TESTPC-01"), "call={call}");
+    }
+
+    #[test]
+    fn vnc_ticket_client_install_id_xau_khong_goi_mang() {
+        let mut fake = Fake::new(vec![]);
+        let r = issue_vnc_ticket_client(
+            &mut fake,
+            "https://tekdt.org",
+            &Secret::new("ptid.ptsecret"),
+            "child-1",
+            "install id co dau cach",
+        );
+        assert!(matches!(r, Err(SaasError::Malformed("install_id"))));
+        assert!(fake.calls.borrow().is_empty(), "khong duoc goi mang");
     }
 
     // ---------------- helpers ----------------
