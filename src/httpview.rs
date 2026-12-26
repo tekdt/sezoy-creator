@@ -552,6 +552,18 @@ impl<B: AuthBackend> HttpView<B> {
             Ok(l) => l,
             Err(e) => return err_json_saas(&e),
         };
+        // `CH-1384`: hop nhat trang thai online tu binary cua tenant qua
+        // connector discovery (SaaS). Binary khong toi duoc -> giu
+        // `last_seen_at` SaaS cu, khong lam hong listing.
+        let mut presence_map: std::collections::HashMap<String, crate::saas::ChildPresence> =
+            Default::default();
+        if let Some(conn) = &list.connector {
+            if let Ok(rows) = self.engine.binary_presence(&conn.host, conn.port) {
+                for row in rows {
+                    presence_map.insert(row.child_token_id.clone(), row);
+                }
+            }
+        }
         // Nap secret khoi phuc duoc vao kho may (loi luu khong chan listing;
         // token do se bao loi ro rang luc job/start neu secret khong co).
         let with_secret: Vec<crate::childtokens::StoredChild> = list
@@ -595,6 +607,7 @@ impl<B: AuthBackend> HttpView<B> {
                     && (t.token.is_some()
                         || current_id.as_deref() == Some(t.id.as_str())
                         || stored.iter().any(|e| e.id == t.id));
+                let pres = presence_map.get(&t.id);
                 json!({
                     "id": t.id,
                     "label": t.label,
@@ -602,7 +615,10 @@ impl<B: AuthBackend> HttpView<B> {
                     "bound": t.bound,
                     "bound_at": t.bound_at,
                     "created_at": t.created_at,
-                    "last_seen_at": t.last_seen_at,
+                    "last_seen_at": pres
+                        .map(|p| p.last_seen_at.clone())
+                        .unwrap_or_else(|| t.last_seen_at.clone()),
+                    "online": pres.map(|p| p.online).unwrap_or(false),
                     "reusable": reusable,
                 })
             })
@@ -1899,6 +1915,7 @@ mod tests {
         child: Option<Result<ChildToken, SaasError>>,
         list: Option<Result<crate::saas::ChildTokenList, SaasError>>,
         vnc: Option<Result<crate::saas::VncTicketGrant, SaasError>>,
+        presence: Option<Result<Vec<crate::saas::ChildPresence>, SaasError>>,
         seen_password: Option<String>,
     }
 
@@ -1911,6 +1928,7 @@ mod tests {
                 child: None,
                 list: None,
                 vnc: None,
+                presence: None,
                 seen_password: None,
             }
         }
@@ -1956,6 +1974,15 @@ mod tests {
             _i: &str,
         ) -> Result<crate::saas::VncTicketGrant, SaasError> {
             self.vnc
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+        fn binary_heartbeat(
+            &mut self,
+            _b: &str,
+            _p: &Secret,
+        ) -> Result<Vec<crate::saas::ChildPresence>, SaasError> {
+            self.presence
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }
@@ -2458,7 +2485,8 @@ mod tests {
         assert!(
             js.contains("wireRemoteTabs")
                 && js.contains("startRemotePoll")
-                && js.contains("remoteOnline"),
+                && js.contains("remoteOnline")
+                && js.contains("remotePollDelayMs"),
             "js phai tu lam moi tab Remote + suy trang thai ket noi"
         );
         assert!(
@@ -3554,6 +3582,51 @@ mod tests {
         // Quota da cap nhat vao snapshot de menu Account hien so con lai.
         let st = body_json(&v.handle(&req("GET", "/api/status", "")));
         assert_eq!(st["quota"]["remaining"], 18);
+    }
+
+    /// `CH-1384`: `child-tokens` hợp nhất trạng thái online từ binary
+    /// (connector discovery) — `online`/`last_seen_at` của binary thắng giá
+    /// trị SaaS; binary chết thì giữ nguyên listing (fallback êm).
+    #[test]
+    fn child_tokens_route_merges_binary_presence() {
+        let f = Fake {
+            login: Some(Ok(Secret::new("ptid.ptsecret"))),
+            list: Some(Ok(ChildTokenList {
+                tokens: vec![ChildTokenInfo {
+                    id: "cid1".into(),
+                    label: "May A".into(),
+                    status: "active".into(),
+                    bound: true,
+                    bound_at: "2026-12-01T00:00:00Z".into(),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                    last_seen_at: String::new(),
+                    token: None,
+                }],
+                quota: None,
+                connector: Some(crate::saas::ConnectorInfo {
+                    id: "conn-1".into(),
+                    host: "203.0.113.10".into(),
+                    port: 443,
+                }),
+            })),
+            presence: Some(Ok(vec![crate::saas::ChildPresence {
+                child_token_id: "cid1".into(),
+                online: true,
+                last_seen_at: "2027-01-18T10:00:00Z".into(),
+            }])),
+            ..Fake::default()
+        };
+        let mut v = view(f);
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
+        let r = v.handle(&req("GET", "/api/auth/child-tokens", ""));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let j = body_json(&r);
+        assert_eq!(j["child_tokens"][0]["online"], true);
+        assert_eq!(j["child_tokens"][0]["last_seen_at"], "2027-01-18T10:00:00Z");
     }
 
     /// `CH-1245`: đăng xuất xoá token trong engine — sau đó đổi child token

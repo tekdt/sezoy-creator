@@ -943,6 +943,61 @@ pub fn issue_vnc_ticket_client<T: Transport>(
     parse_vnc_ticket_client_payload(r.status, &p, child_token_id, install_id)
 }
 
+/// Trạng thái online của một child token theo binary của tenant (`CH-1384`):
+/// binary tự đo từ hoạt động thật (authorize/bind/Poller) — không phải
+/// `last_seen_at` phía SaaS (vốn không nơi nào cập nhật).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildPresence {
+    pub child_token_id: String,
+    pub online: bool,
+    pub last_seen_at: String,
+}
+
+/// Parse response **thường** (không envelope) của `POST /api/creator/heartbeat`
+/// trên binary (`CH-1383`). Binary là server của tenant, kết nối qua TLS và
+/// tự xác thực token với SaaS — chữ ký envelope chỉ áp cho kênh SaaS.
+pub fn parse_binary_heartbeat(status: u16, raw: &str) -> Result<Vec<ChildPresence>, SaasError> {
+    let v: Value = serde_json::from_str(raw).map_err(|_| SaasError::Malformed("json"))?;
+    if status != 200 || get_str(&v, "status") != Some("ok") {
+        return Err(SaasError::Http {
+            status,
+            code: error_code(&v),
+        });
+    }
+    let arr = v
+        .get("child_tokens")
+        .and_then(Value::as_array)
+        .ok_or(SaasError::Malformed("child_tokens"))?;
+    Ok(arr
+        .iter()
+        .filter_map(|r| {
+            let id = get_str(r, "child_token_id")?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(ChildPresence {
+                child_token_id: id.to_string(),
+                online: r.get("online").and_then(Value::as_bool).unwrap_or(false),
+                last_seen_at: get_str(r, "last_seen_at").unwrap_or("").to_string(),
+            })
+        })
+        .collect())
+}
+
+/// `POST /api/creator/heartbeat` trên binary của tenant (`CH-1383`): gửi
+/// `parent_token`, nhận trạng thái online của mọi child token thuộc client.
+/// `base_url` là `https://<connector host>[:port]` từ discovery (`CH-1382`).
+pub fn binary_heartbeat<T: Transport>(
+    transport: &mut T,
+    base_url: &str,
+    parent_token: &Secret,
+) -> Result<Vec<ChildPresence>, SaasError> {
+    ensure_secure_base(base_url)?;
+    let body = serde_json::json!({ "parent_token": parent_token.expose() }).to_string();
+    let r = transport.post_json(&endpoint(base_url, "/api/creator/heartbeat"), &body)?;
+    parse_binary_heartbeat(r.status, &r.body)
+}
+
 /// `POST /api/v1/parent-token` — đăng nhập `client_account`/`client_password`
 /// rồi CẤP LẠI `parent_token` (`OD-135`). Token cũ bị SaaS xoay.
 ///
@@ -1708,6 +1763,39 @@ mod tests {
         );
         assert!(matches!(r, Err(SaasError::Malformed("install_id"))));
         assert!(fake.calls.borrow().is_empty(), "khong duoc goi mang");
+    }
+
+    // ---------------- CH-1384: binary heartbeat ----------------
+
+    #[test]
+    fn binary_heartbeat_goi_dung_endpoint_va_parse() {
+        let mut fake = Fake::new(vec![(
+            200,
+            r#"{"status":"ok","server_time":"2027-01-18T10:00:00Z","child_tokens":[{"child_token_id":"c1","online":true,"last_seen_at":"2027-01-18T09:59:00Z"},{"child_token_id":"c2","online":false,"last_seen_at":""}]}"#
+                .to_string(),
+        )]);
+        let rows = binary_heartbeat(
+            &mut fake,
+            "https://203.0.113.10",
+            &Secret::new("pid.secret"),
+        )
+        .expect("parse ok");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].online && rows[0].last_seen_at == "2027-01-18T09:59:00Z");
+        assert!(!rows[1].online && rows[1].last_seen_at.is_empty());
+        assert!(fake.calls.borrow()[0].contains("/api/creator/heartbeat"));
+    }
+
+    #[test]
+    fn parse_binary_heartbeat_loi_co_code_va_rubbish_bi_tu_choi() {
+        let e = parse_binary_heartbeat(401, r#"{"status":"error","code":"invalid_token"}"#)
+            .unwrap_err();
+        assert!(matches!(e, SaasError::Http { status: 401, .. }));
+        let e429 = parse_binary_heartbeat(429, r#"{"status":"error","code":"banned"}"#)
+            .unwrap_err();
+        assert!(matches!(e429, SaasError::Http { status: 429, .. }));
+        assert!(parse_binary_heartbeat(200, "khong phai json").is_err());
+        assert!(parse_binary_heartbeat(200, r#"{"status":"ok"}"#).is_err());
     }
 
     // ---------------- helpers ----------------

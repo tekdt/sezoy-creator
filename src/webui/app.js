@@ -173,11 +173,12 @@ async function loadChildTokens(opts) {
 }
 
 /* ---------- tab Remote: may khach dang ket noi ---------- */
-// Danh sach dung `childTokensLoaded` (SaaS qua /api/auth/child-tokens).
-// Tab tu lam moi dinh ky khi dang mo; trang thai "dang ket noi" suy tu
-// `last_seen_at` (<= 5 phut) neu SaaS co tra ve, khong tu bia. Creator khong
-// bat nguoi dung nhap dia chi server: SaaS la nguon duy nhat cho ket noi.
-const REMOTE_POLL_MS = 12000;
+// Danh sach dung `childTokensLoaded` (SaaS qua /api/auth/child-tokens, co
+// hop nhat trang thai online tu binary qua connector discovery o httpview).
+// Tab tu lam moi dinh ky khi dang mo (30-45s ngau nhien moi lan);
+// trang thai "dang ket noi" lay tu binary neu co, khong tu bia. Creator khong
+// bat nguoi dung nhap dia chi server: SaaS/binary tu discovery.
+function remotePollDelayMs() { return 30000 + Math.floor(Math.random() * 15000); }
 const REMOTE_ONLINE_MS = 5 * 60 * 1000;
 let remotePollTimer = null;
 let remoteTabOpen = false;
@@ -298,7 +299,7 @@ function startRemotePoll() {
     if (!remoteTabOpen || !isSignedIn()) return;
     await loadChildTokens({ silent: true });
     startRemotePoll();
-  }, REMOTE_POLL_MS);
+  }, remotePollDelayMs());
 }
 function wireRemoteTabs() {
   const create = $('apptab-create'), remote = $('apptab-remote');

@@ -77,6 +77,12 @@ pub trait AuthBackend {
         child_token_id: &str,
         install_id: &str,
     ) -> Result<saas::VncTicketGrant, SaasError>;
+    /// `POST /api/creator/heartbeat` trên binary của tenant (`CH-1383`).
+    fn binary_heartbeat(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+    ) -> Result<Vec<saas::ChildPresence>, SaasError>;
 }
 
 /// Backend production: chuyển thẳng sang `saas.rs` (transport + verify).
@@ -145,6 +151,14 @@ impl<T: Transport> AuthBackend for SaasBackend<T> {
             child_token_id,
             install_id,
         )
+    }
+
+    fn binary_heartbeat(
+        &mut self,
+        base_url: &str,
+        parent_token: &Secret,
+    ) -> Result<Vec<saas::ChildPresence>, SaasError> {
+        saas::binary_heartbeat(&mut self.transport, base_url, parent_token)
     }
 }
 
@@ -497,6 +511,26 @@ impl<B: AuthBackend> AuthEngine<B> {
             .vnc_ticket(&self.base_url, &parent, child_token_id, install_id)
     }
 
+    /// Hỏi binary của tenant trạng thái online của các child token (`CH-1384`).
+    /// `connector_host`/`connector_port` lấy từ discovery của SaaS (`CH-1382`).
+    /// Lỗi mạng/binary chết -> Err; caller tự fallback về `last_seen_at` SaaS.
+    pub fn binary_presence(
+        &mut self,
+        connector_host: &str,
+        connector_port: u16,
+    ) -> Result<Vec<saas::ChildPresence>, SaasError> {
+        let parent = match self.parent_token() {
+            Some(t) => t.clone(),
+            None => return Err(SaasError::WrongState("no parent_token yet")),
+        };
+        let base = if connector_port == 443 {
+            format!("https://{connector_host}")
+        } else {
+            format!("https://{connector_host}:{connector_port}")
+        };
+        self.backend.binary_heartbeat(&base, &parent)
+    }
+
     /// Ghi `sezoy-client.json` (validate fail-closed như `saas.rs`) và đánh dấu
     /// [`AuthState::Configured`].
     pub fn write_config(&mut self, dir: &Path, cfg: &ClientConfig) -> Result<PathBuf, WriteError> {
@@ -659,6 +693,7 @@ mod tests {
         child: Option<Result<ChildToken, SaasError>>,
         list: Option<Result<saas::ChildTokenList, SaasError>>,
         vnc: Option<Result<saas::VncTicketGrant, SaasError>>,
+        presence: Option<Result<Vec<saas::ChildPresence>, SaasError>>,
         calls: Vec<&'static str>,
         seen_login: Option<(String, String)>,
     }
@@ -672,6 +707,7 @@ mod tests {
                 child: None,
                 list: None,
                 vnc: None,
+                presence: None,
                 calls: Vec::new(),
                 seen_login: None,
             }
@@ -743,6 +779,17 @@ mod tests {
         ) -> Result<saas::VncTicketGrant, SaasError> {
             self.calls.push("vnc");
             self.vnc
+                .clone()
+                .unwrap_or(Err(SaasError::Malformed("fake")))
+        }
+
+        fn binary_heartbeat(
+            &mut self,
+            _base_url: &str,
+            _parent_token: &Secret,
+        ) -> Result<Vec<saas::ChildPresence>, SaasError> {
+            self.calls.push("presence");
+            self.presence
                 .clone()
                 .unwrap_or(Err(SaasError::Malformed("fake")))
         }
