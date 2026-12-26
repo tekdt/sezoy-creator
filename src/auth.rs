@@ -535,11 +535,19 @@ impl<B: AuthBackend> AuthEngine<B> {
         } else {
             format!("https://{}:{}", conn.host, conn.port)
         };
-        let res = self
+        let mut res = self
             .backend
             .vnc_ticket(&base, &parent, child_token_id, install_id);
         if let Err(e) = &res {
             self.note_token_rejected(e);
+        }
+        // Binary tra duong tuong doi `/viewer/<token>` — gan origin binary
+        // (`base` tu discovery) de browser mo dung origin binary, khong
+        // phai origin Creator (neu khong se bi da ve login cua binary).
+        if let Ok(g) = &mut res {
+            if g.status == "allowed" && g.viewer_url.starts_with('/') {
+                g.viewer_url = format!("{}{}", base.trim_end_matches('/'), g.viewer_url);
+            }
         }
         res
     }

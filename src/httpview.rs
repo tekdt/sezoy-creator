@@ -3655,8 +3655,9 @@ mod tests {
         assert_eq!(st["quota"]["remaining"], 18);
     }
 
-    /// `CH-1390`/`CH-1400`: `POST /api/auth/vnc-ticket` goi binary phia
-    /// server va tra duong viewer tuong doi do binary cap — ticket
+    /// `CH-1390`/`CH-1401`: `POST /api/auth/vnc-ticket` goi binary phia
+    /// server va tra URL viewer tuyet doi tren origin binary (engine gan
+    /// origin discovery vao duong `/viewer/<token>` binary cap) — ticket
     /// bridge, parent token va MAC KHONG xuong browser; thieu
     /// `child_token_id` bi chan 400 truoc khi goi engine.
     #[test]
@@ -3704,7 +3705,10 @@ mod tests {
         assert_eq!(j["expires_in"], 120);
         assert_eq!(j["status"], "allowed");
         let url = j["viewer_url"].as_str().expect("co viewer_url");
-        assert_eq!(url, "/viewer/viewer-token-abc", "viewer_url do binary cap: {url}");
+        assert_eq!(
+            url, "https://165.140.240.233/viewer/viewer-token-abc",
+            "viewer_url phai la URL tuyet doi tren origin binary (discovery): {url}"
+        );
         // `CH-1400`: chua co consent thi khong co viewer_url de mo som.
         let mut v2 = view(Fake {
             login: Some(Ok(Secret::new("ptid.ptsecret"))),

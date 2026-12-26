@@ -308,8 +308,9 @@ function renderRemote() {
    POST /api/auth/vnc-ticket (binary verify parent_token +
    child_token_id, khoi phat consent va cap viewer-token hep mot may),
    roi mo trang viewer do binary phuc vu. Ticket bridge, parent token
-   va MAC KHONG di xuong browser: route chi tra duong viewer tuong doi
-   tren origin binary. Chua co consent thi hien cho, bam lai se hoi tiep.
+   va MAC KHONG di xuong browser: route chi tra URL viewer tuyet doi
+   tren origin binary (engine gan origin discovery vao duong tuong doi
+   binary cap). Chua co consent thi hien cho, bam lai se hoi tiep.
    Loi hien o #remote-msg, khong nuot. */
 async function connectRemote(childTokenId, btn) {
   if (!childTokenId || remoteConnecting.has(childTokenId)) return;
