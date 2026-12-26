@@ -173,17 +173,22 @@ async function loadChildTokens(opts) {
   renderRemote();
 }
 
-/* ---------- tab Remote: may khach dang ket noi ---------- */
-// Danh sach dung `childTokensLoaded` (SaaS qua /api/auth/child-tokens, co
-// hop nhat trang thai online tu binary qua connector discovery o httpview).
-// Tab tu lam moi dinh ky khi dang mo (30-45s ngau nhien moi lan);
-// trang thai "dang ket noi" lay tu binary neu co, khong tu bia. Creator khong
-// bat nguoi dung nhap dia chi server: SaaS/binary tu discovery.
+/* ---------- tab Remote: MOT luoi the may khach ---------- */
+// Moi the vua hien trang thai vua la diem ket noi (khong con danh sach
+// tom tat o tren + danh sach o duoi). Du lieu dung `childTokensLoaded`
+// (SaaS qua /api/auth/child-tokens, co hop nhat trang thai online tu
+// binary qua connector discovery o httpview). Tab tu lam moi dinh ky
+// khi dang mo (30-45s ngau nhien moi lan); trang thai "dang ket noi" lay
+// tu binary neu co, khong tu bia. Creator khong bat nguoi dung nhap dia
+// chi server: SaaS/binary tu discovery.
 function remotePollDelayMs() { return 30000 + Math.floor(Math.random() * 15000); }
 const REMOTE_ONLINE_MS = 5 * 60 * 1000;
 let remotePollTimer = null;
 let remoteTabOpen = false;
 let childTokensLoading = false;
+// Connect dang thuc hien theo child_token_id — render lai khong duoc
+// nhan doi lan xin ticket; ket qua ve tre van hien loi/dich dung the.
+const remoteConnecting = new Set();
 
 function remoteOnline(tok) {
   if (!tok || tok.status === 'revoked') return false;
@@ -207,8 +212,8 @@ function remoteRank(tok) {
   return tok.bound ? 1 : 2;
 }
 function renderRemote() {
-  const list = $('remote-list'); if (!list) return;
-  list.innerHTML = '';
+  const grid = $('remote-grid'); if (!grid) return;
+  grid.innerHTML = '';
   const toks = (childTokensLoaded || []).slice().sort((a, b) => {
     const dr = remoteRank(a) - remoteRank(b);
     if (dr !== 0) return dr;
@@ -217,10 +222,7 @@ function renderRemote() {
     return tb - ta;
   });
   const online = toks.filter(remoteOnline).length;
-  const active = toks.filter(t => t.status !== 'revoked').length;
-  const oc = $('remote-online-count'), tc = $('remote-total-count'), badge = $('remote-count');
-  if (oc) oc.textContent = String(online);
-  if (tc) tc.textContent = String(active);
+  const badge = $('remote-count');
   if (badge) { badge.hidden = online === 0; badge.textContent = String(online); }
   const upd = $('remote-updated');
   if (upd) upd.textContent = t('remote_updated') + ' ' + new Date().toLocaleTimeString();
@@ -234,43 +236,55 @@ function renderRemote() {
     hint.className = 'muted small';
     hint.textContent = t('remote_empty_hint');
     li.appendChild(ttl); li.appendChild(hint);
-    list.appendChild(li);
+    grid.appendChild(li);
     return;
   }
   toks.forEach(tok => {
     const on = remoteOnline(tok);
     const revoked = tok.status === 'revoked';
     const li = document.createElement('li');
-    li.className = 'remote-item' + (revoked ? ' is-revoked' : '') + (on ? ' is-online' : '');
+    li.className = 'remote-card';
     li.dataset.state = revoked ? 'revoked' : on ? 'online' : 'offline';
+    const head = document.createElement('div');
+    head.className = 'remote-card-head';
     const dot = document.createElement('span');
     dot.className = 'remote-dot';
     dot.setAttribute('aria-hidden', 'true');
-    const main = document.createElement('span');
-    main.className = 'remote-main';
     const name = document.createElement('span');
     name.className = 'remote-name';
+    name.title = tok.label || tok.id;
     name.textContent = tok.label || tok.id;
-    const meta = document.createElement('span');
-    meta.className = 'remote-meta';
     const st = document.createElement('span');
-    st.className = 'pill' + (on ? ' ok' : '');
+    st.className = 'remote-state';
     st.textContent = revoked ? t('remote_status_revoked') : (on ? t('remote_connected') : t('remote_offline'));
+    head.appendChild(dot); head.appendChild(name); head.appendChild(st);
+    const meta = document.createElement('div');
+    meta.className = 'remote-meta';
     const seen = document.createElement('span');
     seen.textContent = t('remote_last_seen') + ': ' + remoteSeenText(tok);
     const idEl = document.createElement('span');
     idEl.className = 'remote-id';
+    idEl.title = tok.id;
     idEl.textContent = tok.id;
-    meta.appendChild(st); meta.appendChild(seen); meta.appendChild(idEl);
+    meta.appendChild(seen); meta.appendChild(idEl);
     if (tok.bound) {
       const b = document.createElement('span');
       b.textContent = t('child_bound');
       meta.appendChild(b);
     }
-    main.appendChild(name); main.appendChild(meta);
+    const foot = document.createElement('div');
+    foot.className = 'remote-card-foot';
+    const conn = document.createElement('button');
+    conn.type = 'button';
+    conn.className = 'btn remote-connect';
+    const busy = remoteConnecting.has(tok.id);
+    conn.disabled = revoked || busy;
+    conn.textContent = busy ? t('remote_connecting') : t('remote_connect');
+    conn.setAttribute('aria-label', t('remote_connect') + ': ' + (tok.label || tok.id));
+    conn.addEventListener('click', () => void connectRemote(tok.id, conn));
     const copy = document.createElement('button');
     copy.type = 'button';
-    copy.className = 'btn btn-quiet';
+    copy.className = 'btn btn-quiet remote-copy';
     copy.textContent = t('remote_copy_id');
     copy.addEventListener('click', async () => {
       try {
@@ -285,9 +299,42 @@ function renderRemote() {
         setTimeout(() => { copy.textContent = t('remote_copy_id'); }, 1500);
       } catch (e) { /* khong doi text: khong bao thanh cong gia */ }
     });
-    li.appendChild(dot); li.appendChild(main); li.appendChild(copy);
-    list.appendChild(li);
+    foot.appendChild(conn); foot.appendChild(copy);
+    li.appendChild(head); li.appendChild(meta); li.appendChild(foot);
+    grid.appendChild(li);
   });
+}
+/* Nut Connect tren the: xin ticket VNC mot lan qua
+   POST /api/auth/vnc-ticket (engine tu chuan hoa install_id tu
+   fingerprint may nay), roi mo trang viewer do binary phuc vu.
+   Ticket KHONG di xuong browser truc tiep: route tra ve duong dan
+   viewer dung dia chi connector + child token, browser mo dung dia
+   chi do. Loi hien o #remote-msg, khong nuot. */
+async function connectRemote(childTokenId, btn) {
+  if (!childTokenId || remoteConnecting.has(childTokenId)) return;
+  remoteConnecting.add(childTokenId);
+  if (btn) { btn.disabled = true; btn.textContent = t('remote_connecting'); }
+  const msg = $('remote-msg');
+  if (msg) msg.textContent = '';
+  try {
+    const [s, v] = await j('POST', '/api/auth/vnc-ticket', { child_token_id: childTokenId });
+    if (isFail(s)) {
+      if (s === 401) { stopRemotePoll(); void refreshStatus(); }
+      if (msg) msg.textContent = errLine(s, v);
+      return;
+    }
+    const url = v && (v.viewer_url || v.url);
+    if (!url) {
+      if (msg) msg.textContent = t('remote_connect_no_url');
+      return;
+    }
+    window.open(url, '_blank', 'noopener');
+  } catch (e) {
+    if (msg) msg.textContent = String((e && e.message) || e);
+  } finally {
+    remoteConnecting.delete(childTokenId);
+    renderRemote();
+  }
 }
 function stopRemotePoll() {
   if (remotePollTimer) { clearTimeout(remotePollTimer); remotePollTimer = null; }

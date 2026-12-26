@@ -297,6 +297,7 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/auth/parent"
                 | "/api/auth/child"
                 | "/api/auth/child-tokens"
+                | "/api/auth/vnc-ticket"
                 | "/api/auth/signout"
                 | "/api/auth/config"
                 | "/api/devices"
@@ -340,6 +341,7 @@ impl<B: AuthBackend> HttpView<B> {
             ("POST", "/api/auth/parent") => self.auth_parent(&req.body),
             ("POST", "/api/auth/child") => self.child(&req.body),
             ("GET", "/api/auth/child-tokens") => self.child_tokens(),
+            ("POST", "/api/auth/vnc-ticket") => self.vnc_connect(&req.body),
             ("POST", "/api/auth/signout") => self.signout(&req.body),
             ("POST", "/api/auth/config") => self.write_config(),
             ("GET", "/api/devices") => self.list_devices(),
@@ -636,6 +638,50 @@ impl<B: AuthBackend> HttpView<B> {
             v["quota"] = json!({ "used": q.used, "limit": q.limit, "remaining": q.remaining });
         }
         HttpResponse::json(200, &v)
+    }
+
+    /// `POST /api/auth/vnc-ticket {"child_token_id": "..."}` (`CH-1390`):
+    /// nút Connect trên thẻ máy khách. Xin ticket VNC một lần từ SaaS
+    /// (`CH-1382`) bằng `install_id` chuẩn hoá từ fingerprint máy này,
+    /// rồi trả **đường viewer tương đối** cho browser mở trong tab mới.
+    /// Ticket **không** đi xuống browser ở bước này — viewer do binary
+    /// phục vụ tự mở chân viewer tới connector bằng cùng ticket đó
+    /// (`_open_internet_vnc_viewer`, `tekdt_server.py:3581`). Lỗi mạng/
+    /// SaaS đi đúng đường `err_json_saas` như các route auth khác.
+    fn vnc_connect(&mut self, body: &[u8]) -> HttpResponse {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return err_json(400, "bad_json", "Request body is not valid JSON"),
+        };
+        let child = match v.get("child_token_id").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => return err_json(400, "bad_request", "child_token_id is required"),
+        };
+        let khoa = crate::session::khoa_may();
+        let install_id = match khoa.fingerprint() {
+            Ok(fp) => crate::saas::install_id_chuan_hoa(&fp),
+            Err(e) => return err_json(500, "fingerprint", &e.to_string()),
+        };
+        match self.engine.vnc_ticket(&child, &install_id) {
+            Ok(g) => HttpResponse::json(
+                200,
+                &json!({
+                    "viewer_url": format!(
+                        "https://{}:{}/novnc/vnc.html?path=websockify/{}&encrypt=1&autoconnect=true&resize=scale",
+                        g.connector_host, g.connector_port, g.child_token_id
+                    ),
+                    "expires_in": g.expires_in,
+                    "child_token_id": g.child_token_id,
+                }),
+            ),
+            Err(e) => {
+                // `CH-1385`: cùng xử lý single-session như child_tokens.
+                if matches!(e, SaasError::Http { status: 401, .. }) {
+                    let _ = crate::session::xoa();
+                }
+                err_json_saas(&e)
+            }
+        }
     }
 
     /// `POST /api/auth/signout {"forget_save":bool}` (`CH-1245`): đăng xuất
@@ -2477,10 +2523,16 @@ mod tests {
             h.contains("id=\"apppane-remote\" class=\"apppane apppane--remote\" role=\"tabpanel\" aria-labelledby=\"apptab-remote\" hidden"),
             "pane Remote phai an luc khoi dong"
         );
-        assert!(h.contains("id=\"remote-list\""), "thieu danh sach may khach");
+        assert!(h.contains("id=\"remote-grid\""), "thieu luoi the may khach");
         assert!(
-            h.contains("id=\"remote-online-count\"") && h.contains("id=\"remote-total-count\""),
-            "thieu bo dem may khach dang ket noi"
+            !h.contains("id=\"remote-list\"")
+                && !h.contains("remote-online-count")
+                && !h.contains("remote-total-count"),
+            "khong con danh sach thu hai + bo dem o tren"
+        );
+        assert!(
+            js.contains("remote-connect") && js.contains("/api/auth/vnc-ticket"),
+            "moi the phai co nut Connect xin ticket qua route auth"
         );
         assert!(
             !h.contains("id=\"remote-server\""),
@@ -3485,6 +3537,9 @@ mod tests {
             "remote_last_seen",
             "remote_never_seen",
             "remote_status_revoked",
+            "remote_connect",
+            "remote_connecting",
+            "remote_connect_no_url",
         ] {
             for lang in ["en", "cn", "vi"] {
                 let v = i18n::locale_json(lang).unwrap();
@@ -3590,6 +3645,48 @@ mod tests {
         // Quota da cap nhat vao snapshot de menu Account hien so con lai.
         let st = body_json(&v.handle(&req("GET", "/api/status", "")));
         assert_eq!(st["quota"]["remaining"], 18);
+    }
+
+    /// `CH-1390`: `POST /api/auth/vnc-ticket` xin ticket mot lan roi tra
+    /// duong viewer tuong doi — ticket KHONG xuong browser; thieu
+    /// `child_token_id` bi chan 400 truoc khi goi engine.
+    #[test]
+    fn vnc_ticket_route_returns_viewer_url_without_ticket() {
+        let f = Fake {
+            login: Some(Ok(Secret::new("ptid.ptsecret"))),
+            vnc: Some(Ok(crate::saas::VncTicketGrant {
+                ticket: Secret::new("ticket-mot-lan"),
+                connector_host: "connector.tekdt.org".into(),
+                connector_port: 443,
+                expires_in: 60,
+                child_token_id: "cid1".into(),
+                install_id: "may-01".into(),
+            })),
+            ..Fake::default()
+        };
+        let mut v = view(f);
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
+        let bad = v.handle(&req("POST", "/api/auth/vnc-ticket", "{}"));
+        assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(&bad.body));
+        let r = v.handle(&req(
+            "POST",
+            "/api/auth/vnc-ticket",
+            r#"{"child_token_id":"cid1"}"#,
+        ));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let raw = String::from_utf8_lossy(&r.body);
+        assert!(!raw.contains("ticket-mot-lan"), "ticket khong duoc xuong browser");
+        assert!(!raw.contains("ptsecret"), "parent token khong duoc xuong browser");
+        let j = body_json(&r);
+        assert_eq!(j["child_token_id"], "cid1");
+        assert_eq!(j["expires_in"], 60);
+        let url = j["viewer_url"].as_str().expect("co viewer_url");
+        assert!(url.contains("connector.tekdt.org:443"), "viewer_url sai connector: {url}");
+        assert!(url.contains("websockify/cid1"), "viewer_url sai path: {url}");
     }
 
     /// `CH-1384`: `child-tokens` hợp nhất trạng thái online từ binary

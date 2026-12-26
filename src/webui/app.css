@@ -13,6 +13,12 @@
   --accent: #2a5bd7;
   --accent-fg: #ffffff;
   --accent-soft: #e7edfb;
+  /* Mau rieng cua 2 TAB MODE cap cao — tach han khoi --accent (mau buoc
+     wizard) de phan biet duoc "mode" vs "buoc" bang mat. Violet: khac
+     xanh duong (buoc) va xanh la (done/online). */
+  --mode: #6d28d9;
+  --mode-fg: #ffffff;
+  --mode-soft: #efe9fd;
   --done: #067647;
   --done-soft: #e7f5ee;
   --warn: #b25e09;
@@ -32,6 +38,7 @@
     --bg: #0f1115; --surface: #171a20; --surface-2: #1d2129;
     --fg: #e6e8ec; --muted: #9aa2ad; --line: #2a2f38; --line-strong: #3a4049;
     --accent: #6f9bff; --accent-fg: #0b1220; --accent-soft: #1c2740;
+    --mode: #c4b5fd; --mode-fg: #1e1036; --mode-soft: #2a1d4d;
     --done: #4ade80; --done-soft: #12261a; --danger: #ff8a80; --danger-soft: #34191a;
     --warn: #f0b060; --warn-soft: #2a2013;
     --shadow: 0 1px 2px rgba(0, 0, 0, .4);
@@ -71,44 +78,49 @@ img.brand-mark { background: none; object-fit: contain; }
    day khung nhin (owner: "khoang cach thanh tien trinh qua xa"). */
 .wizard { flex: 1 1 auto; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); align-content: start; gap: 10px; max-width: 1080px; width: 100%; margin: 0 auto; padding: 12px 16px; }
 
-/* tab cap cao: thanh chon 2 che do, tab dang mo noi ro bang nen + vien */
-.apptabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); margin: 0; }
-.apptabs .tab { display: flex; align-items: center; gap: 10px; text-align: left; padding: 9px 12px; margin: 0; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); background: transparent; transition: background var(--ease), border-color var(--ease), color var(--ease); }
+/* tab cap cao: 2 MODE — segmented control CAN GIUA trang (khong keo dan
+   full chieu ngang), mau rieng --mode tach khoi mau buoc wizard
+   (--accent), khong so thu tu kieu buoc. */
+.apptabs { display: flex; justify-content: center; gap: 4px; padding: 4px; margin: 0 auto; width: fit-content; max-width: 100%; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); }
+.apptabs .tab { display: flex; align-items: center; gap: 9px; text-align: left; padding: 8px 18px; margin: 0; border: 1px solid transparent; border-radius: 999px; color: var(--muted); background: transparent; cursor: pointer; transition: background var(--ease), border-color var(--ease), color var(--ease); }
 .apptabs .tab:hover { color: var(--fg); background: color-mix(in srgb, var(--surface) 60%, transparent); }
-.apptabs .tab.is-active { color: var(--fg); background: var(--surface); border-color: var(--line); box-shadow: var(--shadow); border-bottom-color: var(--line); }
-.apptab-num { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--surface); color: var(--muted); border: 1px solid var(--line); }
-.apptabs .tab.is-active .apptab-num { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.apptabs .tab.is-active { color: var(--mode-fg); background: var(--mode); border-color: var(--mode); box-shadow: var(--shadow); }
+.apptab-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .55; }
+.apptabs .tab.is-active .apptab-dot { opacity: 1; }
 .apptab-text { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .apptab-label { font-weight: 650; font-size: 14px; }
-.apptabs .tab.is-active .apptab-label { color: var(--accent); }
-.apptab-sub { font-size: 12px; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.apptab-badge { margin-left: auto; min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--done); color: #fff; font-size: 12px; font-weight: 700; text-align: center; }
+.apptab-sub { font-size: 12px; font-weight: 400; opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.apptab-badge { margin-left: 2px; min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--done); color: #fff; font-size: 12px; font-weight: 700; text-align: center; }
 .apppane { min-height: 0; display: grid; grid-template-rows: auto auto auto; align-content: start; gap: 10px; }
 .apppane[hidden] { display: none !important; }
-.apppane--remote { grid-template-rows: auto minmax(0, 1fr); }
-.remote-head { display: flex; flex-direction: column; gap: 8px; }
-.remote-head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.remote-head-copy { min-width: 0; }
-.remote-title { margin: 0 0 4px; font-size: 16px; }
-.remote-intro { margin: 0; max-width: 70ch; }
-.remote-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.remote-stat { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; background: var(--surface); }
-.remote-stat strong { color: var(--fg); }
+.apppane--remote { grid-template-rows: auto auto minmax(0, 1fr); }
+.remote-bar { display: flex; align-items: center; gap: 10px; }
+.remote-title { margin: 0; font-size: 16px; }
+.remote-refresh { margin-left: auto; }
 .remote-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
-.remote-dot--online, .remote-item[data-state="online"] .remote-dot { background: var(--done); }
-.remote-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; }
-.remote-item { display: flex; gap: 12px; align-items: center; justify-content: space-between; border: 1px solid var(--line); border-left: 3px solid var(--line-strong); border-radius: var(--radius); background: var(--surface); padding: 11px 12px; }
-.remote-item[data-state="online"] { border-left-color: var(--done); }
-.remote-item.is-revoked { opacity: .65; }
-.remote-item .remote-dot { margin-top: 0; }
-.remote-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.remote-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.remote-meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-.remote-id { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
-.remote-empty { border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 22px 18px; text-align: center; background: var(--surface); }
+.remote-dot--online { background: var(--done); }
+/* MOT luoi the — moi the vua la trang thai vua la diem ket noi. Auto-fill
+   cot >= 230px: it chiem chieu cao hon list doc mot cot. */
+.remote-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; min-height: 0; overflow: auto; align-content: start; }
+.remote-card { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); border-top: 3px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface); padding: 10px 12px; }
+.remote-card[data-state="online"] { border-top-color: var(--done); }
+.remote-card[data-state="revoked"] { opacity: .6; }
+.remote-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.remote-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-card[data-state="online"] .remote-dot { background: var(--done); }
+.remote-state { font-size: 12px; font-weight: 600; }
+.remote-card[data-state="online"] .remote-state { color: var(--done); }
+.remote-card[data-state="revoked"] .remote-state { color: var(--danger); }
+.remote-meta { color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
+.remote-id { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-card-foot { display: flex; gap: 6px; margin-top: auto; padding-top: 4px; }
+.remote-connect { flex: 1 1 auto; background: var(--mode); border-color: var(--mode); color: var(--mode-fg); }
+.remote-connect:hover:not(:disabled) { filter: brightness(1.08); }
+.remote-copy { flex: 0 0 auto; padding: 8px 10px; }
+.remote-empty { grid-column: 1 / -1; border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 22px 18px; text-align: center; background: var(--surface); }
 .remote-empty-title { margin: 0 0 4px; font-weight: 600; }
 .remote-empty p { margin: 0; }
-@media (max-width: 700px) { .apptabs { grid-template-columns: 1fr; } .apptab-sub { white-space: normal; } }
+@media (max-width: 700px) { .apptabs { width: 100%; } .apptabs .tab { flex: 1 1 0; justify-content: center; } .apptab-sub { white-space: normal; } }
 
 /* ==== stepper ==== */
 .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }

@@ -80,17 +80,19 @@
 
 <main id="main" class="wizard" hidden>
 
-  <!-- ===== tab cap cao: mac dinh la tao bootable media ===== -->
+  <!-- ===== tab cap cao: 2 MODE (khong phai buoc, khong danh so).
+       Segmented control can GIUA trang, mau rieng (mode accent) tach han
+       mau buoc wizard (accent) de phan biet cap. ===== -->
   <nav class="tabs apptabs" role="tablist" aria-label="SEZOY Creator">
     <button id="apptab-create" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="apppane-create">
-      <span class="apptab-num" aria-hidden="true">1</span>
+      <span class="apptab-dot" aria-hidden="true"></span>
       <span class="apptab-text">
         <span class="apptab-label" data-i18n="apptab_create">Create boot media</span>
         <span class="apptab-sub" data-i18n="apptab_create_hint">Write boot media to USB or a disk</span>
       </span>
     </button>
     <button id="apptab-remote" class="tab" type="button" role="tab" aria-selected="false" aria-controls="apppane-remote">
-      <span class="apptab-num" aria-hidden="true">2</span>
+      <span class="apptab-dot" aria-hidden="true"></span>
       <span class="apptab-text">
         <span class="apptab-label" data-i18n="apptab_remote">Remote machines</span>
         <span class="apptab-sub" data-i18n="apptab_remote_hint">Watch machines from your SaaS account</span>
@@ -209,29 +211,22 @@
 
   </div><!-- #apppane-create -->
 
-  <!-- ===== tab Remote: may khach dang ket noi qua SaaS =====
-       Danh sach lay tu /api/auth/child-tokens (parent token cua ky thuat
-       vien) va tu lam moi khi tab dang mo. Trang thai dang ket noi suy tu
-       `last_seen_at` (<= 5 phut); khong co truong do thi hien "chua ket noi".
-       Server dashboard address do SaaS cung cap o API ket noi (chua chot);
-       Creator khong bat nguoi dung tu nhap dia chi server. -->
+  <!-- ===== tab Remote: MOT luoi the may khach =====
+       Moi the vua hien trang thai (online/offline/revoked + lan cuoi
+       hoat dong) vua co nut Connect — khong con danh sach thu hai o tren.
+       Du lieu: /api/auth/child-tokens + presence hop nhat tu binary; tab
+       tu lam moi khi dang mo. Nut Connect xin ticket VNC qua
+       POST /api/auth/vnc-ticket roi mo trang viewer do binary phuc vu
+       (noVNC o tekdt_server) — Creator khong bat nguoi dung nhap dia chi
+       server. -->
   <div id="apppane-remote" class="apppane apppane--remote" role="tabpanel" aria-labelledby="apptab-remote" hidden>
-    <section class="remote-head">
-      <div class="remote-head-row">
-        <div class="remote-head-copy">
-          <h2 id="remote-title" class="remote-title" data-i18n="remote_title">Client machines</h2>
-          <p class="muted small remote-intro" data-i18n="remote_intro">Machines from your SaaS account. The list refreshes automatically while this tab is open; a machine shows connected when it reported within the last 5 minutes.</p>
-        </div>
-        <button type="button" id="remote-refresh" class="btn btn-quiet" data-i18n="remote_refresh">Refresh</button>
-      </div>
-      <div class="remote-summary" aria-live="polite">
-        <span class="remote-stat remote-stat--online"><span class="remote-dot remote-dot--online" aria-hidden="true"></span><strong id="remote-online-count">0</strong> <span data-i18n="remote_connected">connected</span></span>
-        <span class="remote-stat"><span class="remote-dot" aria-hidden="true"></span><strong id="remote-total-count">0</strong> <span data-i18n="remote_total">machines</span></span>
-        <span id="remote-updated" class="muted small"></span>
-      </div>
-      <p id="remote-msg" class="msg msg-err" aria-live="polite"></p>
-    </section>
-    <ul id="remote-list" class="remote-list"></ul>
+    <div class="remote-bar">
+      <h2 id="remote-title" class="remote-title" data-i18n="remote_title">Client machines</h2>
+      <span id="remote-updated" class="muted small" aria-live="polite"></span>
+      <button type="button" id="remote-refresh" class="btn btn-quiet remote-refresh" data-i18n="remote_refresh">Refresh</button>
+    </div>
+    <p id="remote-msg" class="msg msg-err" aria-live="polite"></p>
+    <ul id="remote-grid" class="remote-grid"></ul>
   </div><!-- #apppane-remote -->
 </main>
 
