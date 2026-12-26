@@ -142,6 +142,7 @@ async function loadChildTokens(opts) {
     childTokensLoading = false;
   }
   if (isFail(s)) {
+    if (s === 401) { stopRemotePoll(); void refreshStatus(); }
     // KHONG nuot loi. Truoc day cho nay `return` im lang nen dropdown
     // rong ma khong ai biet vi sao; nguoi dung chi thay nut Tao bao
     // "Unexpected state. Refresh and try again." (409 `wrong_state` khi engine

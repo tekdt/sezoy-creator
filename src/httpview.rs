@@ -550,7 +550,15 @@ impl<B: AuthBackend> HttpView<B> {
     fn child_tokens(&mut self) -> HttpResponse {
         let list = match self.engine.list_child_tokens() {
             Ok(l) => l,
-            Err(e) => return err_json_saas(&e),
+            Err(e) => {
+                // `CH-1385`: token bị xoay ở máy khác (single-session) —
+                // engine đã tự đăng xuất bộ nhớ; xoá luôn phiên đã lưu để
+                // lần mở sau không khôi phục token chết.
+                if matches!(e, SaasError::Http { status: 401, .. }) {
+                    let _ = crate::session::xoa();
+                }
+                return err_json_saas(&e);
+            }
         };
         // `CH-1384`: hop nhat trang thai online tu binary cua tenant qua
         // connector discovery (SaaS). Binary khong toi duoc -> giu
@@ -3627,6 +3635,48 @@ mod tests {
         let j = body_json(&r);
         assert_eq!(j["child_tokens"][0]["online"], true);
         assert_eq!(j["child_tokens"][0]["last_seen_at"], "2027-01-18T10:00:00Z");
+    }
+
+    /// `CH-1385`: 401 từ SaaS (token bị xoay ở máy khác) -> engine tự đăng
+    /// xuất + handler xoá file phiên đã lưu; trạng thái về `idle` để GUI
+    /// hiện wizard đăng nhập. `LOCALAPPDATA` trỏ vào thư mục tạm riêng của
+    /// test để không chạm phiên thật trên máy chạy test.
+    #[test]
+    fn child_tokens_401_kicks_session_and_deletes_saved_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sezoy-creator-kick-test-{}",
+            std::process::id()
+        ));
+        let sess_dir = dir.join("sezoy-creator");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let sess_file = sess_dir.join(crate::session::TEN_FILE);
+        std::fs::write(&sess_file, b"dummy").unwrap();
+        let prev = std::env::var_os("LOCALAPPDATA");
+        std::env::set_var("LOCALAPPDATA", &dir);
+        let f = Fake {
+            login: Some(Ok(Secret::new("ptid.ptsecret"))),
+            list: Some(Err(SaasError::Http {
+                status: 401,
+                code: "invalid_token".into(),
+            })),
+            ..Fake::default()
+        };
+        let mut v = view(f);
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
+        let r = v.handle(&req("GET", "/api/auth/child-tokens", ""));
+        match &prev {
+            Some(val) => std::env::set_var("LOCALAPPDATA", val),
+            None => std::env::remove_var("LOCALAPPDATA"),
+        }
+        assert_eq!(r.status, 401, "{}", String::from_utf8_lossy(&r.body));
+        assert!(!sess_file.exists(), "file phien phai bi xoa khi bi da");
+        let st = body_json(&v.handle(&req("GET", "/api/status", "")));
+        assert_eq!(st["state"], "idle");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `CH-1245`: đăng xuất xoá token trong engine — sau đó đổi child token

@@ -310,6 +310,16 @@ impl<B: AuthBackend> AuthEngine<B> {
         self.quota = None;
     }
 
+    /// `CH-1385` (single-session): SaaS trả 401 cho một lời gọi dùng
+    /// `parent_token` = token đã bị xoay bởi lần đăng nhập ở máy khác.
+    /// Tự đăng xuất khỏi bộ nhớ để GUI về wizard đăng nhập; xoá phiên đã
+    /// lưu trên đĩa là việc của tầng HTTP (như `sign_out`).
+    fn note_token_rejected(&mut self, err: &SaasError) {
+        if matches!(err, SaasError::Http { status: 401, .. }) {
+            self.sign_out();
+        }
+    }
+
     /// Hạn mức SaaS cấp kèm `/child-token` — **chỉ hiển thị** (`OD-014`).
     ///
     /// Giữ nguyên sau khi state chuyển `Configured` để GUI vẫn thấy số lượt
@@ -473,7 +483,11 @@ impl<B: AuthBackend> AuthEngine<B> {
                 None => return Err(SaasError::WrongState("no parent_token yet")),
             },
         };
-        let child = self.backend.child_token(&self.base_url, &parent, label)?;
+        let res = self.backend.child_token(&self.base_url, &parent, label);
+        if let Err(e) = &res {
+            self.note_token_rejected(e);
+        }
+        let child = res?;
         // Chỉ giữ `<id>` công khai + quota; `<secret>` nằm trong state token.
         self.child_token_id = child.public_id().map(str::to_string);
         self.quota = child.quota;
@@ -488,7 +502,11 @@ impl<B: AuthBackend> AuthEngine<B> {
             Some(t) => t.clone(),
             None => return Err(SaasError::WrongState("no parent_token yet")),
         };
-        let list = self.backend.list_child_tokens(&self.base_url, &parent)?;
+        let res = self.backend.list_child_tokens(&self.base_url, &parent);
+        if let Err(e) = &res {
+            self.note_token_rejected(e);
+        }
+        let list = res?;
         if let Some(q) = list.quota.clone() {
             self.quota = Some(q);
         }
@@ -507,8 +525,13 @@ impl<B: AuthBackend> AuthEngine<B> {
             Some(t) => t.clone(),
             None => return Err(SaasError::WrongState("no parent_token yet")),
         };
-        self.backend
-            .vnc_ticket(&self.base_url, &parent, child_token_id, install_id)
+        let res = self
+            .backend
+            .vnc_ticket(&self.base_url, &parent, child_token_id, install_id);
+        if let Err(e) = &res {
+            self.note_token_rejected(e);
+        }
+        res
     }
 
     /// Hỏi binary của tenant trạng thái online của các child token (`CH-1384`).
@@ -528,7 +551,11 @@ impl<B: AuthBackend> AuthEngine<B> {
         } else {
             format!("https://{connector_host}:{connector_port}")
         };
-        self.backend.binary_heartbeat(&base, &parent)
+        let res = self.backend.binary_heartbeat(&base, &parent);
+        if let Err(e) = &res {
+            self.note_token_rejected(e);
+        }
+        res
     }
 
     /// Ghi `sezoy-client.json` (validate fail-closed như `saas.rs`) và đánh dấu
@@ -804,6 +831,33 @@ mod tests {
             expires_in: 600,
             interval: 5,
         }
+    }
+
+    #[test]
+    fn token_bi_xoay_401_tu_dang_xuat_engine() {
+        // `CH-1385`: SaaS xoay parent_token (dang nhap o may khac) -> 401
+        // invalid_token -> engine tu xoa token khoi bo nho; lan goi sau
+        // khong con parent token (WrongState, khong goi mang).
+        let mut f = Fake::new();
+        f.login = Some(Ok(Secret::new("ptid.ptsecret")));
+        f.list = Some(Err(SaasError::Http {
+            status: 401,
+            code: "invalid_token".into(),
+        }));
+        let mut e = engine(f);
+        e.login_with_password("a", &Secret::new("pw"))
+            .expect("dang nhap thanh cong");
+        assert!(e.parent_token().is_some());
+        let r = e.list_child_tokens();
+        assert!(matches!(r, Err(SaasError::Http { status: 401, .. })));
+        assert!(
+            e.parent_token().is_none(),
+            "401 phai tu dang xuat khoi bo nho"
+        );
+        assert!(matches!(
+            e.list_child_tokens(),
+            Err(SaasError::WrongState(_))
+        ));
     }
 
     fn engine(f: Fake) -> AuthEngine<Fake> {
