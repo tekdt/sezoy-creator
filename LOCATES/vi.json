@@ -41,6 +41,7 @@
     "remote_connect": "Kết nối",
     "remote_connecting": "Đang kết nối…",
     "remote_connect_no_url": "Server không trả về địa chỉ viewer.",
+    "remote_waiting_consent": "Đang chờ máy khách chấp nhận kết nối…",
     "state_idle": "Chưa đăng nhập",
     "state_awaiting_approval": "Đang chờ duyệt",
     "state_have_parent_token": "Đã đăng nhập (parent token)",

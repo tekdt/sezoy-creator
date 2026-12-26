@@ -41,6 +41,7 @@
     "remote_connect": "Connect",
     "remote_connecting": "Connecting…",
     "remote_connect_no_url": "The server did not return a viewer address.",
+    "remote_waiting_consent": "Waiting for the client machine to accept the connection…",
     "state_idle": "Not signed in",
     "state_awaiting_approval": "Awaiting approval",
     "state_have_parent_token": "Signed in (parent token)",

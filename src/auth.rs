@@ -67,16 +67,18 @@ pub trait AuthBackend {
         base_url: &str,
         parent_token: &Secret,
     ) -> Result<saas::ChildTokenList, SaasError>;
-    /// `POST /api/v1/client/vnc-ticket` (`CH-1382`) — ticket VNC một lần cho
-    /// cặp (`child_token_id`, `install_id`); `install_id` là định danh máy
-    /// Creator đã chuẩn hoá (`saas::install_id_chuan_hoa`).
+    /// `POST /api/creator/vnc-open` trên binary của tenant (`CH-1400`):
+    /// mở viewer Internet cho một `child_token_id`. Tham số `base_url` ở
+    /// đây là **binary** (`https://<connector>`) chứ không còn là SaaS;
+    /// `install_id` giữ trong chữ ký cho tương thích tầng trên nhưng
+    /// **không** dùng nữa — binary tự xin ticket bằng tenant token.
     fn vnc_ticket(
         &mut self,
         base_url: &str,
         parent_token: &Secret,
         child_token_id: &str,
         install_id: &str,
-    ) -> Result<saas::VncTicketGrant, SaasError>;
+    ) -> Result<saas::BinaryVncOpen, SaasError>;
     /// `POST /api/creator/heartbeat` trên binary của tenant (`CH-1383`).
     fn binary_heartbeat(
         &mut self,
@@ -142,15 +144,9 @@ impl<T: Transport> AuthBackend for SaasBackend<T> {
         base_url: &str,
         parent_token: &Secret,
         child_token_id: &str,
-        install_id: &str,
-    ) -> Result<saas::VncTicketGrant, SaasError> {
-        saas::issue_vnc_ticket_client(
-            &mut self.transport,
-            base_url,
-            parent_token,
-            child_token_id,
-            install_id,
-        )
+        _install_id: &str,
+    ) -> Result<saas::BinaryVncOpen, SaasError> {
+        saas::binary_vnc_open(&mut self.transport, base_url, parent_token, child_token_id)
     }
 
     fn binary_heartbeat(
@@ -513,21 +509,35 @@ impl<B: AuthBackend> AuthEngine<B> {
         Ok(list)
     }
 
-    /// Xin ticket VNC một lần cho máy khách (`CH-1382`). `install_id` do
-    /// caller chuẩn hoá từ fingerprint máy (`saas::install_id_chuan_hoa`)
-    /// rồi truyền vào; engine không tự suy fingerprint.
+    /// Mở viewer VNC Internet cho máy khách (`CH-1400`): gọi **binary**
+    /// của tenant phía server bằng `parent_token` + `child_token_id`;
+    /// binary verify qua SaaS, tra neo nội bộ và khởi phát consent
+    /// (máy khách allow/deny giữ nguyên). Đường cũ tự xin ticket theo
+    /// `install_id` máy này (`CH-1382`) đã bỏ vì ticket hai phía không
+    /// khớp cặp ghép `(child_token_id, install_id)` ở connector.
+    /// `install_id` giữ trong chữ ký (caller tầng trên) nhưng không dùng.
     pub fn vnc_ticket(
         &mut self,
         child_token_id: &str,
         install_id: &str,
-    ) -> Result<saas::VncTicketGrant, SaasError> {
+    ) -> Result<saas::BinaryVncOpen, SaasError> {
         let parent = match self.parent_token() {
             Some(t) => t.clone(),
             None => return Err(SaasError::WrongState("no parent_token yet")),
         };
+        // Connector discovery lấy như `binary_presence` (`CH-1384`).
+        let list = self.list_child_tokens()?;
+        let conn = list
+            .connector
+            .ok_or(SaasError::WrongState("no connector discovery yet"))?;
+        let base = if conn.port == 443 {
+            format!("https://{}", conn.host)
+        } else {
+            format!("https://{}:{}", conn.host, conn.port)
+        };
         let res = self
             .backend
-            .vnc_ticket(&self.base_url, &parent, child_token_id, install_id);
+            .vnc_ticket(&base, &parent, child_token_id, install_id);
         if let Err(e) = &res {
             self.note_token_rejected(e);
         }
@@ -719,7 +729,7 @@ mod tests {
         login: Option<Result<Secret, SaasError>>,
         child: Option<Result<ChildToken, SaasError>>,
         list: Option<Result<saas::ChildTokenList, SaasError>>,
-        vnc: Option<Result<saas::VncTicketGrant, SaasError>>,
+        vnc: Option<Result<saas::BinaryVncOpen, SaasError>>,
         presence: Option<Result<Vec<saas::ChildPresence>, SaasError>>,
         calls: Vec<&'static str>,
         seen_login: Option<(String, String)>,
@@ -803,7 +813,7 @@ mod tests {
             _parent_token: &Secret,
             _child_token_id: &str,
             _install_id: &str,
-        ) -> Result<saas::VncTicketGrant, SaasError> {
+        ) -> Result<saas::BinaryVncOpen, SaasError> {
             self.calls.push("vnc");
             self.vnc
                 .clone()

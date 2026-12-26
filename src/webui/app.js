@@ -304,12 +304,13 @@ function renderRemote() {
     grid.appendChild(li);
   });
 }
-/* Nut Connect tren the: xin ticket VNC mot lan qua
-   POST /api/auth/vnc-ticket (engine tu chuan hoa install_id tu
-   fingerprint may nay), roi mo trang viewer do binary phuc vu.
-   Ticket KHONG di xuong browser truc tiep: route tra ve duong dan
-   viewer dung dia chi connector + child token, browser mo dung dia
-   chi do. Loi hien o #remote-msg, khong nuot. */
+/* Nut Connect tren the: goi binary phia server qua
+   POST /api/auth/vnc-ticket (binary verify parent_token +
+   child_token_id, khoi phat consent va cap viewer-token hep mot may),
+   roi mo trang viewer do binary phuc vu. Ticket bridge, parent token
+   va MAC KHONG di xuong browser: route chi tra duong viewer tuong doi
+   tren origin binary. Chua co consent thi hien cho, bam lai se hoi tiep.
+   Loi hien o #remote-msg, khong nuot. */
 async function connectRemote(childTokenId, btn) {
   if (!childTokenId || remoteConnecting.has(childTokenId)) return;
   remoteConnecting.add(childTokenId);
@@ -323,11 +324,16 @@ async function connectRemote(childTokenId, btn) {
       if (msg) msg.textContent = errLine(s, v);
       return;
     }
-    const url = v && (v.viewer_url || v.url);
-    if (!url) {
+    if (v && v.status === 'consent_pending') {
+      if (msg) msg.textContent = t('remote_waiting_consent');
+      return;
+    }
+    const relUrl = v && (v.viewer_url || v.url);
+    if (!relUrl) {
       if (msg) msg.textContent = t('remote_connect_no_url');
       return;
     }
+    const url = new URL(relUrl, window.location.href).toString();
     window.open(url, '_blank', 'noopener');
   } catch (e) {
     if (msg) msg.textContent = String((e && e.message) || e);

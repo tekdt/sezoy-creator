@@ -1024,6 +1024,92 @@ pub fn binary_heartbeat<T: Transport>(
     parse_binary_heartbeat(r.status, &r.body)
 }
 
+/// Kết quả `POST /api/creator/vnc-open` trên binary (`CH-1400`): binary đã
+/// verify `parent_token` qua SaaS, tra neo `child_token_id` nội bộ và
+/// consent của máy khách đã `allow` ⇒ cấp viewer-token hẹp một máy.
+/// `viewer_url` là đường tương đối `/viewer/<token>` trên cùng origin
+/// binary; `viewer_token` là secret ngắn hạn — Debug tự redacted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BinaryVncOpen {
+    pub status: String,
+    pub viewer_url: String,
+    pub viewer_token: Secret,
+    pub expires_in: u64,
+    pub child_token_id: String,
+}
+
+impl fmt::Debug for BinaryVncOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BinaryVncOpen")
+            .field("status", &self.status)
+            .field("viewer_url", &self.viewer_url)
+            .field("viewer_token", &self.viewer_token)
+            .field("expires_in", &self.expires_in)
+            .field("child_token_id", &self.child_token_id)
+            .finish()
+    }
+}
+
+/// Parse response **thường** (không envelope) của
+/// `POST /api/creator/vnc-open` (`CH-1400`). Hai trạng thái 200:
+/// `allowed` (kèm `viewer_url`/`viewer_token`) và `consent_pending`
+/// (chưa có token — caller hiển thị chờ, không mở viewer).
+pub fn parse_binary_vnc_open(status: u16, raw: &str) -> Result<BinaryVncOpen, SaasError> {
+    let v: Value = serde_json::from_str(raw).map_err(|_| SaasError::Malformed("json"))?;
+    let st = get_str(&v, "status").unwrap_or("").trim().to_string();
+    if status != 200 {
+        return Err(SaasError::Http {
+            status,
+            code: error_code(&v),
+        });
+    }
+    if st != "allowed" && st != "consent_pending" {
+        return Err(SaasError::Malformed("status"));
+    }
+    Ok(BinaryVncOpen {
+        status: st,
+        viewer_url: get_str(&v, "viewer_url").unwrap_or("").trim().to_string(),
+        viewer_token: match get_str(&v, "viewer_token") {
+            Some(s) if !s.trim().is_empty() => Secret::new(s.trim()),
+            _ => Secret::new(""),
+        },
+        expires_in: v
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        child_token_id: get_str(&v, "child_token_id").unwrap_or("").trim().to_string(),
+    })
+}
+
+/// `POST /api/creator/vnc-open` trên binary của tenant (`CH-1400`): gửi
+/// `parent_token` + `child_token_id`; binary verify qua SaaS rồi mới
+/// khởi phát consent và (khi allow) cấp viewer-token hẹp một máy.
+/// `base_url` là `https://<connector host>[:port]` từ discovery (`CH-1382`).
+/// Creator **không** còn tự xin ticket theo `install_id` máy này
+/// (`CH-1382`) — binary tự xin **một** ticket duy nhất bằng tenant token
+/// cho cả bridge lẫn viewer; MAC không bao giờ ra khỏi binary.
+pub fn binary_vnc_open<T: Transport>(
+    transport: &mut T,
+    base_url: &str,
+    parent_token: &Secret,
+    child_token_id: &str,
+) -> Result<BinaryVncOpen, SaasError> {
+    ensure_secure_base(base_url)?;
+    let body = serde_json::json!({
+        "parent_token": parent_token.expose(),
+        "child_token_id": child_token_id,
+    })
+    .to_string();
+    // `CH-1394`: binary của tenant tự ký chứng chỉ (`connector-ca`) nên
+    // bật `-k` CHỈ cho request này rồi tắt ngay; `parent_token` vẫn chỉ
+    // đi trong body. Chờ consent trong request tối đa ~20s < curl 30s.
+    transport.set_insecure(true);
+    let r = transport.post_json(&endpoint(base_url, "/api/creator/vnc-open"), &body);
+    transport.set_insecure(false);
+    let r = r?;
+    parse_binary_vnc_open(r.status, &r.body)
+}
+
 /// `POST /api/v1/parent-token` — đăng nhập `client_account`/`client_password`
 /// rồi CẤP LẠI `parent_token` (`OD-135`). Token cũ bị SaaS xoay.
 ///

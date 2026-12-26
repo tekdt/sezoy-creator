@@ -41,6 +41,7 @@
     "remote_connect": "连接",
     "remote_connecting": "正在连接…",
     "remote_connect_no_url": "服务器未返回查看器地址。",
+    "remote_waiting_consent": "正在等待客户端机器接受连接…",
     "state_idle": "未登录",
     "state_awaiting_approval": "等待批准",
     "state_have_parent_token": "已登录（父令牌）",
