@@ -223,6 +223,11 @@ pub struct Response {
 pub trait Transport {
     /// `POST` JSON tới `url`; trả `(status, body)`.
     fn post_json(&mut self, url: &str, body: &str) -> Result<Response, SaasError>;
+    /// Bật/tắt bỏ qua xác thực chứng chỉ cho **request kế tiếp**. Mặc định
+    /// no-op (transport giả trong test không cần); `CurlTransport` ghi cờ.
+    /// Chỉ dùng cho kênh binary của tenant (`binary_heartbeat`) — xem
+    /// [`CurlTransport::insecure`]. Caller phải tắt lại ngay sau khi dùng.
+    fn set_insecure(&mut self, _insecure: bool) {}
 }
 
 /// Transport thật: gọi `curl`. Body đi qua **stdin** (`--data-binary @-`) nên
@@ -232,6 +237,12 @@ pub struct CurlTransport {
     pub curl: String,
     /// Timeout mỗi request (giây).
     pub max_time_sec: u64,
+    /// Bỏ qua xác thực chứng chỉ TLS (`-k`). CHỈ bật cho kênh tới **binary của
+    /// tenant** (`binary_heartbeat`, `CH-1394`): binary tự ký chứng chỉ cho IP
+    /// (`connector-ca`) nên curl xác thực nghiêm ngặt sẽ chết ở bước TLS
+    /// (`SEC_E_UNTRUSTED_ROOT`) và presence luôn rỗng. Mọi kênh SaaS chính thức
+    /// giữ cờ này = false — không nới lỏng xác thực cho `tekdt.org`.
+    pub insecure: bool,
 }
 
 impl Default for CurlTransport {
@@ -240,6 +251,7 @@ impl Default for CurlTransport {
         CurlTransport {
             curl,
             max_time_sec: 30,
+            insecure: false,
         }
     }
 }
@@ -249,21 +261,24 @@ impl Transport for CurlTransport {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
 
+        let mut curl_args: Vec<String> = vec![
+            "-sS".to_string(),
+            "-o".to_string(),
+            "-".to_string(),
+            "-w".to_string(),
+            "\n%{http_code}".to_string(),
+            "--max-time".to_string(),
+            self.max_time_sec.to_string(),
+            "-H".to_string(),
+            "Content-Type: application/json".to_string(),
+        ];
+        if self.insecure {
+            curl_args.push("-k".to_string());
+        }
+        curl_args.extend(["--data-binary".to_string(), "@-".to_string(), url.to_string()]);
+
         let mut child = Command::new(&self.curl)
-            .args([
-                "-sS",
-                "-o",
-                "-",
-                "-w",
-                "\n%{http_code}",
-                "--max-time",
-                &self.max_time_sec.to_string(),
-                "-H",
-                "Content-Type: application/json",
-                "--data-binary",
-                "@-",
-                url,
-            ])
+            .args(&curl_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -293,6 +308,10 @@ impl Transport for CurlTransport {
         let (body, status) = split_trailing_status(&text)
             .ok_or_else(|| SaasError::Transport("curl: missing HTTP code".into()))?;
         Ok(Response { status, body })
+    }
+
+    fn set_insecure(&mut self, insecure: bool) {
+        self.insecure = insecure;
     }
 }
 
@@ -994,7 +1013,14 @@ pub fn binary_heartbeat<T: Transport>(
 ) -> Result<Vec<ChildPresence>, SaasError> {
     ensure_secure_base(base_url)?;
     let body = serde_json::json!({ "parent_token": parent_token.expose() }).to_string();
-    let r = transport.post_json(&endpoint(base_url, "/api/creator/heartbeat"), &body)?;
+    // `CH-1394`: binary của tenant tự ký chứng chỉ (`connector-ca`) nên curl
+    // xác thực nghiêm ngặt chết ở TLS (`SEC_E_UNTRUSTED_ROOT`) — đo thật
+    // 2026-12-26: không `-k` lỗi 60, có `-k` nhận 401 đúng hợp đồng. Bật `-k`
+    // CHỈ cho request này rồi tắt ngay; `parent_token` vẫn chỉ đi trong body.
+    transport.set_insecure(true);
+    let r = transport.post_json(&endpoint(base_url, "/api/creator/heartbeat"), &body);
+    transport.set_insecure(false);
+    let r = r?;
     parse_binary_heartbeat(r.status, &r.body)
 }
 
