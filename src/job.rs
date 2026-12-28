@@ -106,6 +106,8 @@ pub struct Job {
     pub trang_thai: TrangThaiJob,
     /// Giai đoạn gần nhất của luồng ghi đĩa (`CheDo::GhiDia`).
     pub giai_doan: GiaiDoan,
+    /// Stage whose heading was already printed into the log (no repeats).
+    giai_doan_da_ghi: Option<GiaiDoan>,
     /// `0.0..=100.0` — tỉ lệ toàn job.
     pub part_tram: f32,
     /// `(da_lam, tong)` theo byte **trong giai đoạn hiện tại** (nếu có).
@@ -128,6 +130,7 @@ impl Job {
             che_do,
             trang_thai: TrangThaiJob::ChoChay,
             giai_doan: GiaiDoan::KiemTraThietBi,
+            giai_doan_da_ghi: None,
             part_tram: 0.0,
             byte: None,
             log: Vec::new(),
@@ -138,6 +141,15 @@ impl Job {
     }
 
     /// Thêm một dòng log, cắt bớt dòng cũ nếu vượt [`MAX_LOG`].
+    /// Print a stage heading into the log when the stage changes (no repeat).
+    fn vao_giai_doan(&mut self, g: GiaiDoan) {
+        if self.giai_doan_da_ghi != Some(g) {
+            self.giai_doan_da_ghi = Some(g);
+            self.giai_doan = g;
+            self.push_log(format!("== {} ==", g.label()));
+        }
+    }
+
     fn push_log(&mut self, s: String) {
         self.log.push(s);
         if self.log.len() > MAX_LOG {
@@ -210,6 +222,11 @@ impl JobStore {
         j.push_log(s.into());
     }
 
+    /// Print a stage heading into the log when the stage changes.
+    pub fn vao_giai_doan(&self, g: GiaiDoan) {
+        self.lock().vao_giai_doan(g);
+    }
+
     // ---------- cập nhật nội bộ (dùng bởi luồng chạy / bridge) ----------
 
     fn dat_dang_chay(&self) {
@@ -221,10 +238,17 @@ impl JobStore {
 
     fn cap_nhat_tien_do(&self, t: &TienDo) {
         let mut j = self.lock();
-        j.giai_doan = t.phase;
         j.part_tram = t.part_tram.clamp(0.0, 100.0);
         j.byte = t.byte;
-        j.push_log(t.thong_diep.clone());
+        j.vao_giai_doan(t.phase);
+        let msg = t.thong_diep.trim();
+        // Drop the duplicate stage name and byte progress (the bar already shows %).
+        let nhan_tien_do = t.byte.is_some()
+            && msg.starts_with(t.phase.label())
+            && msg.ends_with(" bytes");
+        if !msg.is_empty() && msg != t.phase.label() && !nhan_tien_do {
+            j.push_log(msg.to_string());
+        }
     }
 
     fn dat_tien_do_cay(&self, da: usize, tong: usize) {
@@ -236,7 +260,9 @@ impl JobStore {
         let mut j = self.lock();
         j.part_tram = tram.clamp(0.0, 100.0);
         j.byte = None;
-        j.push_log(format!("tree: {da}/{tong} files"));
+        if da == tong {
+            j.push_log(format!("tree: {da}/{tong} files"));
+        }
     }
 
     fn dat_hoan_tat_dia(&self, kq: KetQuaMedia) {
@@ -255,8 +281,8 @@ impl JobStore {
             }
         );
         let mut j = self.lock();
+        j.vao_giai_doan(GiaiDoan::HoanTat);
         j.trang_thai = TrangThaiJob::HoanTat;
-        j.giai_doan = GiaiDoan::HoanTat;
         j.part_tram = 100.0;
         j.ket_qua = Some(kq);
         j.push_log(ket_qua);
@@ -265,6 +291,7 @@ impl JobStore {
 
     fn dat_hoan_tat_cay(&self, so_file: usize) {
         let mut j = self.lock();
+        j.vao_giai_doan(GiaiDoan::HoanTat);
         j.trang_thai = TrangThaiJob::HoanTat;
         j.part_tram = 100.0;
         j.so_file = Some(so_file);
@@ -401,6 +428,7 @@ where
     D: Read + Write + Seek,
 {
     store.dat_dang_chay();
+    store.vao_giai_doan(GiaiDoan::KiemTraThietBi);
     // `OD-171`: `Sidecar` KHONG dung bang phan vung, chi chep cay file vao
     // volume da gan. Re nhanh o day (khong phai trong `create_media`) de
     // `create_media` giu nguyen bat bien "luon tao bang phan vung".
@@ -444,6 +472,7 @@ where
         // `bcdboot` + `{fwbootmgr} displayorder` (cach san pham, KHONG dat
         // `{bootmgr} path`). Chay qua `executor` de dung chung ba lop chot.
         // Linux: entry do nhanh efibootmgr cua executor tao (khong qua day).
+        store.ghi_log("== Creating boot entry ==");
         #[cfg(not(target_os = "linux"))]
         if let Err(e) =
             tao_boot_entry_sau_khi_chep(mount, yc.boot_timeout_seconds, yc.arch, yc.firmware)
@@ -981,6 +1010,7 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
         // "Queued 0.0%" va nut Stop bi khoa. Danh dau running truoc, roi moi
         // khoa volume/mo handle.
         store.dat_dang_chay();
+        store.vao_giai_doan(GiaiDoan::KiemTraThietBi);
         store.ghi_log(format!("target: {} ({} bytes)", yc.device, yc.total_byte));
         eprintln!("[job] write start: {}", yc.device);
         if store.bi_huy() {
@@ -1113,6 +1143,7 @@ where
 {
     std::thread::spawn(move || {
         store.dat_dang_chay();
+        store.ghi_log("== Building media files ==");
         store.ghi_log("building media files...".to_string());
         let files = match nguon() {
             Ok(f) => f,
@@ -1125,6 +1156,7 @@ where
                 return;
             }
         };
+        store.ghi_log("== Writing media tree ==");
         store.ghi_log(format!(
             "media tree: {} file(s) -> {}",
             files.len(),
@@ -1354,6 +1386,77 @@ mod tests {
         // Dòng cũ nhất phải đã bị bỏ, dòng mới nhất phải còn.
         assert!(j.log.iter().any(|l| l == &format!("dong {}", MAX_LOG + 49)));
         assert!(!j.log.iter().any(|l| l == "dong 0"));
+    }
+
+    #[test]
+    fn log_co_tieu_de_giai_doan_va_khong_lap_nhan() {
+        let s = JobStore::moi(CheDo::GhiDia);
+        let mut disk = DiaGia::moi(256 * 1024 * 1024);
+        let kq = chay_ghi_dia(
+            &s,
+            &mut disk,
+            &yeu_cau("\\\\.\\PhysicalDrive9", 256 * 1024 * 1024),
+        );
+        assert!(kq.is_ok(), "{kq:?}");
+        let j = s.snapshot();
+        for h in [
+            "== Checking device ==",
+            "== Formatting boot partition ==",
+            "== Formatting data partition ==",
+            "== Done ==",
+        ] {
+            assert!(j.log.iter().any(|l| l == h), "thieu tieu de {h}: {:?}", j.log);
+            assert_eq!(
+                j.log.iter().filter(|l| l.as_str() == h).count(),
+                1,
+                "lap tieu de {h}: {:?}",
+                j.log
+            );
+        }
+        assert!(
+            !j.log.iter().any(|l| l == "Checking device"),
+            "nhan giai doan lap lai khong can thiet: {:?}",
+            j.log
+        );
+        assert!(j.log.iter().any(|l| l.starts_with("layout:")));
+        assert!(j.log.iter().any(|l| l.starts_with("result:")));
+        assert_eq!(j.log.last().map(String::as_str), Some("done"));
+    }
+
+    #[test]
+    fn log_cay_file_co_tieu_de_giai_doan_va_khong_lap_tree() {
+        let s = JobStore::moi(CheDo::CayFile);
+        let out = tmp_dir("tree-log");
+        let files = vec![
+            MediaFile::new("/EFI/BOOT/BOOTX64.EFI", b"A".to_vec()),
+            MediaFile::new("/boot/grub/grub.cfg", b"B".to_vec()),
+        ];
+        let h = start_tree_job(s.clone(), files, out.clone());
+        h.join().unwrap();
+        let j = s.snapshot();
+        assert!(
+            j.log.iter().any(|l| l == "== Building media files =="),
+            "{:?}",
+            j.log
+        );
+        assert!(
+            j.log.iter().any(|l| l == "== Writing media tree =="),
+            "{:?}",
+            j.log
+        );
+        assert!(j.log.iter().any(|l| l == "== Done =="), "{:?}", j.log);
+        assert!(
+            j.log.iter().any(|l| l == "tree: 2/2 files"),
+            "{:?}",
+            j.log
+        );
+        assert!(
+            !j.log.iter().any(|l| l == "tree: 1/2 files"),
+            "{:?}",
+            j.log
+        );
+        assert_eq!(j.log.last().map(String::as_str), Some("done: 2 files"));
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

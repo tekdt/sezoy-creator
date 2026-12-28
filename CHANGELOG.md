@@ -11,6 +11,8 @@
 - When a write job finishes successfully, Creator refreshes the device list, clears the selected drive and returns to step 1 (Select drive) so the next drive can be written right away. Reloading during a running job keeps the progress screen; reloading after completion lands on step 1 instead of showing a finished job with a green step 1 and step 4.
 - New USB drives plugged in while Creator is open now appear automatically on both Windows and Linux, without pressing F5.
 - Fixed reformatting a USB drive with the FAT32 `SEZOY_DATA` partition failing with `os error 87` (`The parameter is incorrect`) on Windows. The GUI write job now wraps the raw disk handle with sector-aligned buffering, the same way the `build-media` command line path already did.
+- The job log on the Build step is kept after a media creation finishes and Creator returns to step 1, including after a page reload, for the whole Creator session. A dashed separator line marks the start of each new media creation run, and the log box stays hidden while there is no log to show.
+- Job log lines now show clear stage headings (for example `== Formatting boot partition ==`, `== Writing media tree ==`) and no longer repeat the stage name or byte progress on every update.
 
 ### Remote
 

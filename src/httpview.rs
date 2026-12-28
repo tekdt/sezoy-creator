@@ -1157,7 +1157,10 @@ impl<B: AuthBackend> HttpView<B> {
         }
         self.selected = None;
         self.flow.xoa_ket_qua();
-        HttpResponse::json(200, &json!({ "cleared": true }))
+        HttpResponse::json(
+            200,
+            &json!({ "cleared": true, "log": self.flow.log_phien() }),
+        )
     }
 
     /// `GET /api/job/stream` — kênh tiến độ SSE **một phát** (owner chốt:
@@ -2864,6 +2867,8 @@ mod tests {
         assert_eq!(r.status, 200);
         let j = body_json(&v.handle(&req("GET", "/api/job", "")));
         assert_eq!(j["job"], Value::Null);
+        let log = j["log"].as_array().expect("session log must survive reset");
+        assert!(!log.is_empty(), "session log must keep the finished run");
     }
 
     #[test]
@@ -3468,6 +3473,7 @@ mod tests {
             .expect("thieu su kien data:");
         let j: Value = serde_json::from_str(data).unwrap();
         assert!(j.get("job").is_some(), "snapshot phai co khoa job");
+        assert!(j.get("log").is_some(), "snapshot phai co log phien");
     }
 
     #[test]
@@ -3489,6 +3495,16 @@ mod tests {
         );
         assert!(h.contains("id=\"jbar\""), "thieu thanh tien trinh");
         assert!(h.contains("id=\"jtext\""), "thieu text tien trinh");
+        assert!(
+            h.contains("id=\"jlog\" class=\"log\" hidden"),
+            "khung log phai an khi chua co log"
+        );
+        assert!(js.contains("function applyJobPayload"), "thieu applyJobPayload");
+        assert!(js.contains("lastLog"), "thieu log phien o client");
+        assert!(
+            js.contains("logEl.hidden = lines.length === 0"),
+            "khung log phai an khi rong"
+        );
         assert!(js.contains("/api/job/start"), "thieu loi goi start");
         assert!(js.contains("/api/job/cancel"), "thieu loi goi cancel");
         assert!(js.contains("/api/job/stream"), "thieu loi goi stream SSE");

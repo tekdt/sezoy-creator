@@ -933,7 +933,7 @@ function wireStep3() {
 
 /* ---------- buoc 4: tao ---------- */
 const jbar = () => $('jbar'), jtext = () => $('jtext'), jlog = () => $('jlog');
-let lastJob = null, jTimer = null;
+let lastJob = null, lastLog = [], jTimer = null;
 function jobPct(p) { p = Number(p); return isFinite(p) ? Math.max(0, Math.min(100, p)) : 0; }
 // Job con hieu luc khi server chua ket thuc. `queued` PHAI duoc coi la dang
 // chay: `start_write_job` khoa volume/mo handle truoc khi ghi tien do, va
@@ -978,6 +978,12 @@ function jobStatusText(job) {
   if (job.state === 'error') return t('job_state_error') + ' ' + pct + (job.error ? (': ' + job.error) : '');
   return (st && rs && st !== rs ? st + ': ' + rs : (st || rs)) + ' ' + pct;
 }
+function applyJobPayload(v) {
+  if (!v || typeof v !== 'object') return;
+  lastJob = v.job || null;
+  if (Array.isArray(v.log)) lastLog = v.log;
+  else if (v.job && Array.isArray(v.job.log)) lastLog = v.job.log;
+}
 function renderJob() {
   if (!jtext()) return;
   const job = lastJob;
@@ -989,12 +995,21 @@ function renderJob() {
     jc.textContent = active ? t('btn_job_stop') : t('btn_job_cancel');
   }
   setControlsLocked(active);
-  if (!job) { jtext().textContent = t('job_no_job'); jbar().value = 0; jlog().textContent = ''; return; }
+  const logEl = jlog();
+  if (!job) {
+    jtext().textContent = t('job_no_job');
+    jbar().value = 0;
+    const lines = (lastLog || []).slice();
+    logEl.hidden = lines.length === 0;
+    logEl.textContent = lines.join('\n');
+    logEl.scrollTop = logEl.scrollHeight;
+    return;
+  }
   jtext().textContent = jobStatusText(job);
   jbar().value = jobPct(job.progress);
-  const lines = (job.log || []).slice();
+  const lines = (lastLog && lastLog.length ? lastLog : (job.log || [])).slice();
   if (job.error && !lines.some(l => l.indexOf(job.error) >= 0)) lines.push(t('err_prefix') + ': ' + job.error);
-  const logEl = jlog();
+  logEl.hidden = lines.length === 0;
   logEl.textContent = lines.join('\n');
   logEl.scrollTop = logEl.scrollHeight;
   // buoc 4 "done" khi job xong => 4 xanh
@@ -1032,7 +1047,7 @@ async function pollJob() {
   txt.split('\n').forEach(l => { if (l.indexOf('data:') === 0) { try { v = JSON.parse(l.slice(5).trim()); } catch (e) { } } });
   if (!v) { if (jobActive(lastJob)) jTimer = setTimeout(pollJob, 1000); return; }
   const wasActive = jobActive(lastJob);
-  lastJob = v.job || null;
+  applyJobPayload(v);
   renderJob();
   // `queued` cung phai poll tiep (xem jobActive).
   if (!jobActive(lastJob)) {
@@ -1046,7 +1061,8 @@ async function pollJob() {
 // wizard ve buoc 1 voi danh sach thiet bi moi (bang phan vung moi => id moi).
 async function resetWizardAfterDone() {
   stopJobPoll();
-  await j('POST', '/api/device/reset', {});
+  const [rs, rv] = await j('POST', '/api/device/reset', {});
+  if (!isFail(rs) && rv && Array.isArray(rv.log)) lastLog = rv.log;
   lastJob = null;
   S.selectedId = null;
   S.selected = null;
@@ -1081,8 +1097,14 @@ async function onJobFinished() {
 // mo buoc 4 voi log loi.
 async function restoreJobSnapshot() {
   const [s, v] = await j('GET', '/api/job');
-  if (isFail(s) || !v || !v.job) return;
+  if (isFail(s) || !v || typeof v !== 'object') return;
+  if (Array.isArray(v.log)) lastLog = v.log;
   if (jobActive(lastJob)) return;
+  if (!v.job) {
+    lastJob = null;
+    renderJob();
+    return;
+  }
   lastJob = v.job;
   if (lastJob.state === 'done') {
     await resetWizardAfterDone();
@@ -1136,7 +1158,7 @@ function wireStep4() {
         restoreJobButtons();
         return;
       }
-      lastJob = v.job || null; renderJob(); startJobPoll(); void loadChildTokens();
+      applyJobPayload(v); renderJob(); startJobPoll(); void loadChildTokens();
     } catch (e) {
       jtext().textContent = errLine(0, { error: 'network', message: String((e && e.message) || e) });
       restoreJobButtons();
@@ -1150,7 +1172,7 @@ function wireStep4() {
     try {
       const [s, v] = await j('POST', '/api/job/cancel');
       if (isFail(s)) jtext().textContent = errLine(s, v);
-      else lastJob = v.job || lastJob;
+      else { lastJob = v.job || lastJob; if (Array.isArray(v.log)) lastLog = v.log; }
     } catch (e) {
       jtext().textContent = errLine(0, { error: 'network', message: String((e && e.message) || e) });
     }

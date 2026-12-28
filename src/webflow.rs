@@ -26,6 +26,10 @@ use std::path::PathBuf;
 use crate::job::{CheDo, JobStore, TrangThaiJob, YeuCauOwned};
 use crate::mkmedia::MediaFile;
 
+/// Dashed line separating creation runs in the session log.
+pub const LOG_SEPARATOR: &str =
+    "------------------------------------------------------------";
+
 /// Các chặng của một tiến trình GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -152,6 +156,8 @@ pub struct WebFlow {
     dau_ra: PathBuf,
     /// Đếm job để tạo thư mục đích mới (không tái dùng thư mục đã có file).
     dem: u64,
+    /// Finished runs' logs kept in process memory for the whole Creator session.
+    lich_su: Vec<Vec<String>>,
 }
 
 impl Default for WebFlow {
@@ -169,7 +175,42 @@ impl WebFlow {
             stage: Stage::Xong,
             dau_ra: PathBuf::new(),
             dem: 0,
+            lich_su: Vec::new(),
         }
+    }
+
+    /// Move the current finished job log into session history.
+    fn luu_job_cu(&mut self) {
+        if let Some(store) = self.store.take() {
+            let log = store.snapshot().log;
+            if !log.is_empty() {
+                self.lich_su.push(log);
+            }
+        }
+    }
+
+    /// Session log: older runs plus the current job, separated by a dashed line.
+    pub fn log_phien(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for run in &self.lich_su {
+            if run.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(LOG_SEPARATOR.to_string());
+            }
+            out.extend(run.iter().cloned());
+        }
+        if let Some(store) = &self.store {
+            let run = store.snapshot().log;
+            if !run.is_empty() {
+                if !out.is_empty() {
+                    out.push(LOG_SEPARATOR.to_string());
+                }
+                out.extend(run);
+            }
+        }
+        out
     }
 
     /// Job hiện tại còn chạy.
@@ -195,6 +236,7 @@ impl WebFlow {
         if self.dang_chay() {
             return Err("job already running".to_string());
         }
+        self.luu_job_cu();
         self.dem += 1;
         let thu_muc = goc.join(format!("media-{}", self.dem));
         let store = JobStore::moi(CheDo::CayFile);
@@ -220,6 +262,7 @@ impl WebFlow {
         if self.dang_chay() {
             return Err("job already running".to_string());
         }
+        self.luu_job_cu();
         self.dem += 1;
         let store = JobStore::moi(CheDo::GhiDia);
         let id = store.id();
@@ -245,7 +288,7 @@ impl WebFlow {
         if self.dang_chay() {
             return;
         }
-        self.store = None;
+        self.luu_job_cu();
         self.active.clear();
         self.stage = Stage::Xong;
     }
@@ -279,9 +322,10 @@ impl WebFlow {
 
     /// JSON cho `GET /api/job`: `{ "job": <snapshot|null> }`.
     pub fn json(&self) -> Value {
+        let log = self.log_phien();
         match self.snapshot() {
-            Some(t) => json!({ "job": t.json() }),
-            None => json!({ "job": Value::Null }),
+            Some(t) => json!({ "job": t.json(), "log": log }),
+            None => json!({ "job": Value::Null, "log": log }),
         }
     }
 }
@@ -360,7 +404,7 @@ mod tests {
         let f = WebFlow::moi();
         assert!(!f.dang_chay());
         assert!(f.snapshot().is_none());
-        assert_eq!(f.json(), json!({ "job": Value::Null }));
+        assert_eq!(f.json(), json!({ "job": Value::Null, "log": [] }));
     }
 
     #[test]
@@ -595,6 +639,70 @@ mod tests {
         while f.dang_chay() && bat.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let _ = std::fs::remove_dir_all(&goc);
+    }
+
+    #[test]
+    fn log_phien_giu_lich_su_va_chen_gach_ngang() {
+        let goc = std::env::temp_dir().join(format!("sezoy-webflow-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&goc);
+        let mut f = WebFlow::moi();
+        assert!(f.log_phien().is_empty());
+        assert_eq!(f.json()["log"], json!([]));
+
+        f.bat_dau_cay(
+            || Ok(vec![MediaFile::new("/one.txt", b"1".to_vec())]),
+            goc.clone(),
+        )
+        .unwrap();
+        let bat = Instant::now();
+        while !f
+            .snapshot()
+            .map(|t| t.trang_thai.ket_thuc())
+            .unwrap_or(false)
+            && bat.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log1 = f.snapshot().unwrap().log;
+        assert!(!log1.is_empty());
+        f.xoa_ket_qua();
+        assert!(f.snapshot().is_none());
+        assert_eq!(f.log_phien(), log1);
+        assert_eq!(f.json()["job"], Value::Null);
+        assert_eq!(f.json()["log"], json!(log1));
+
+        f.bat_dau_cay(
+            || {
+                Ok(vec![
+                    MediaFile::new("/two.txt", b"2".to_vec()),
+                    MediaFile::new("/three.txt", b"3".to_vec()),
+                ])
+            },
+            goc.clone(),
+        )
+        .unwrap();
+        let bat = Instant::now();
+        while !f
+            .snapshot()
+            .map(|t| t.trang_thai.ket_thuc())
+            .unwrap_or(false)
+            && bat.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log2 = f.snapshot().unwrap().log;
+        let mut expected = log1.clone();
+        expected.push(LOG_SEPARATOR.to_string());
+        expected.extend(log2);
+        assert_eq!(f.log_phien(), expected);
+        f.xoa_ket_qua();
+        assert_eq!(f.log_phien(), expected);
+        assert_eq!(f.json()["job"], Value::Null);
+        assert_eq!(f.json()["log"], json!(expected));
+
+        // A new Creator process starts with an empty session log.
+        assert!(WebFlow::moi().log_phien().is_empty());
         let _ = std::fs::remove_dir_all(&goc);
     }
 
