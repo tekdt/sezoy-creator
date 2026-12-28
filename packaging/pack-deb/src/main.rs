@@ -112,7 +112,10 @@ fn run() -> Result<(), String> {
 
     let out_path: PathBuf = match (out, out_dir) {
         (Some(o), _) => PathBuf::from(o),
-        (None, Some(d)) => Path::new(&d).join(format!("{name}_{version}_{arch}.deb")),
+        // Fixed file name with no version (CH-1419): the hosting download
+        // page requires stable names; the version still goes into the
+        // package control file passed to build_deb below.
+        (None, Some(d)) => Path::new(&d).join(format!("{name}_{arch}.deb")),
         (None, None) => return Err("can --out hoac --out-dir".to_string()),
     };
 

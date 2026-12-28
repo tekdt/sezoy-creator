@@ -7,7 +7,7 @@ ra đủ 9 sản phẩm cho **3 kiến trúc** (`amd64`, `i386`, `arm64`) × **3
 |---|---|---|
 | Windows EXE | `sezoy-creator-windows-{amd64,i386,arm64}.exe` | MSVC, **CRT tĩnh** (`+crt-static`) → chạy được cả trong WinPE (không có VC++ Redistributable) |
 | Linux musl | `sezoy-creator-linux-{amd64,i386,arm64}` | ELF **tĩnh, không glibc** → chạy trong initramfs/OS tối giản |
-| Debian `.deb` | `sezoy-creator_<version>_{amd64,i386,arm64}.deb` | cài trên **mọi** distro họ Debian (Debian/Ubuntu/Mint/Pop!/Kali…); `Depends` rỗng vì binary tĩnh |
+| Debian `.deb` | `sezoy-creator_{amd64,i386,arm64}.deb` | cài trên **mọi** distro họ Debian (Debian/Ubuntu/Mint/Pop!/Kali…); `Depends` rỗng vì binary tĩnh |
 
 Tất cả nằm trong `dist/` và tái lập được (reproducible: `mtime` cố định, không
 nhúng đường dẫn/ngày build).

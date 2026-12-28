@@ -17,7 +17,7 @@
 # San pham trong <dist>:
 #   sezoy-creator-linux-{amd64,i386,arm64}      binary musl tinh (chay trong
 #                                               initramfs/OS toi gian, khong glibc)
-#   sezoy-creator_<version>_{amd64,i386,arm64}.deb
+#   sezoy-creator_{amd64,i386,arm64}.deb  (fixed name, no version in file name)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

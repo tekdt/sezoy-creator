@@ -12,7 +12,7 @@ REM
 REM  Creator la repo cong khai (khong lam roi ma nguon). San pham trong dist\:
 REM    sezoy-creator-windows-{amd64,i386,arm64}.exe   (CRT tinh, chay duoc WinPE)
 REM    sezoy-creator-linux-{amd64,i386,arm64}         (musl tinh, khong glibc)
-REM    sezoy-creator_<version>_{amd64,i386,arm64}.deb (cai tren moi ho Debian)
+REM    sezoy-creator_{amd64,i386,arm64}.deb (fixed name, no version in the file name; cai tren moi ho Debian)
 REM
 REM  Cu phap:
 REM    build.bat [--backend zig^|wsl^|auto] [--windows-only] [--linux-only]
