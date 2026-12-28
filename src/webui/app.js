@@ -1042,25 +1042,52 @@ async function pollJob() {
   }
   jTimer = setTimeout(pollJob, 500);
 }
-// Job vua ket thuc: lam moi danh sach dia (bang phan vung moi => id moi),
-// child token (vua tao token moi), roi ve lai buoc 4/log de trang thai dung
-// ca khi nguoi dung F5.
+// Xong job ghi dia: xoa trang thai server (dia da chon + snapshot job) va dua
+// wizard ve buoc 1 voi danh sach thiet bi moi (bang phan vung moi => id moi).
+async function resetWizardAfterDone() {
+  stopJobPoll();
+  await j('POST', '/api/device/reset', {});
+  lastJob = null;
+  S.selectedId = null;
+  S.selected = null;
+  S.confirmed = false;
+  S.mediaOk = false;
+  confirmKey = null;
+  if ($('cf1')) $('cf1').checked = false;
+  if ($('cf2')) $('cf2').checked = false;
+  if ($('devdetail')) $('devdetail').textContent = '';
+  S.step = 1;
+  renderSteps();
+  renderJob();
+  void loadChildTokens({ silent: true });
+  await loadDevices();
+}
+// Job vua ket thuc: xong ⇒ refresh va quay lai buoc 1; huy/loi ⇒ giu buoc 4
+// (log loi) va lam moi danh sach dia.
 async function onJobFinished() {
   if (!lastJob) return;
-  if (lastJob.state === 'done') void loadChildTokens({ silent: true });
+  if (lastJob.state === 'done') {
+    await resetWizardAfterDone();
+    return;
+  }
   await loadDevices();
   if (lastJob) {
     renderSteps();
     renderJob();
   }
 }
-// Khoi phuc job gan nhat tu server khi tai lai trang (F5): neu job dang chay
-// thi poll tiep; neu da xong thi mo thang buoc 4 voi trang thai + log day du.
+// Khoi phuc job gan nhat tu server khi tai lai trang (F5): job dang chay ⇒
+// poll tiep o buoc 4; job da xong ⇒ don trang thai va ve buoc 1; huy/loi ⇒
+// mo buoc 4 voi log loi.
 async function restoreJobSnapshot() {
   const [s, v] = await j('GET', '/api/job');
   if (isFail(s) || !v || !v.job) return;
   if (jobActive(lastJob)) return;
   lastJob = v.job;
+  if (lastJob.state === 'done') {
+    await resetWizardAfterDone();
+    return;
+  }
   S.step = 4;
   renderSteps();
   renderJob();

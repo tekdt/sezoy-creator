@@ -8,7 +8,7 @@
 - NTFS partitions created by Creator now mount healthy and writable in Windows without running `chkdsk` first. The initial volume is built with the required `$MFT` records (`$Quota`, `$ObjId`, `$Reparse`), `$Extend` index entries, `$Secure` indexes, `$Bitmap` padding bits and root security descriptor, so Windows does not mark the volume for repair.
 - Fixed the `PartitionOffset` field in the data partition. It was written as 0 instead of the partition's real location on the disk.
 - The progress status on the Create screen no longer repeats the stage, state and last log line (for example `Done: Done 100.0%, done`). The job log below the progress bar now shows detailed steps: target device, partition layout, boot files, GRUB BIOS, data partition and final result.
-- After a job finishes, the device list, child tokens and wizard steps refresh on their own, and reloading the page keeps the finished job and its log visible instead of resetting the wizard.
+- When a write job finishes successfully, Creator refreshes the device list, clears the selected drive and returns to step 1 (Select drive) so the next drive can be written right away. Reloading during a running job keeps the progress screen; reloading after completion lands on step 1 instead of showing a finished job with a green step 1 and step 4.
 - New USB drives plugged in while Creator is open now appear automatically on both Windows and Linux, without pressing F5.
 - Fixed reformatting a USB drive with the FAT32 `SEZOY_DATA` partition failing with `os error 87` (`The parameter is incorrect`) on Windows. The GUI write job now wraps the raw disk handle with sector-aligned buffering, the same way the `build-media` command line path already did.
 

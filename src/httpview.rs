@@ -303,6 +303,7 @@ impl<B: AuthBackend> HttpView<B> {
                 | "/api/devices"
                 | "/api/device/select"
                 | "/api/device/confirm"
+                | "/api/device/reset"
                 | "/api/media/targets"
                 | "/api/media/assets"
                 | "/api/job/start"
@@ -347,6 +348,7 @@ impl<B: AuthBackend> HttpView<B> {
             ("GET", "/api/devices") => self.list_devices(),
             ("POST", "/api/device/select") => self.select_device(&req.body),
             ("POST", "/api/device/confirm") => self.confirm_device(&req.body),
+            ("POST", "/api/device/reset") => self.reset_device(),
             ("GET", "/api/media/targets") => HttpResponse::json(200, &self.media_targets()),
             ("GET", "/api/media/assets") => self.media_assets(&req.path),
             ("POST", "/api/job/start") => self.start_job(&req.body),
@@ -1144,6 +1146,18 @@ impl<B: AuthBackend> HttpView<B> {
                 "warnings": a.detail,
             }),
         )
+    }
+
+    /// `POST /api/device/reset` — `CH-1426`: bỏ thiết bị đã chọn và xoá snapshot
+    /// job đã kết thúc để wizard quay về bước 1 sau khi tạo media xong (cả khi
+    /// người dùng F5). Job còn đang chạy ⇒ `409` `job_running`, không reset.
+    fn reset_device(&mut self) -> HttpResponse {
+        if self.flow.dang_chay() {
+            return err_json(409, "job_running", "Cannot reset while a job is running");
+        }
+        self.selected = None;
+        self.flow.xoa_ket_qua();
+        HttpResponse::json(200, &json!({ "cleared": true }))
     }
 
     /// `GET /api/job/stream` — kênh tiến độ SSE **một phát** (owner chốt:
@@ -2819,6 +2833,53 @@ mod tests {
     }
 
     #[test]
+    fn device_reset_clears_selection_and_finished_job() {
+        let dev = snap("sdb", false, TableKind::Mbr, vec![]);
+        let mut v = view_with(StaticSource(vec![dev]))
+            .with_assets_dir(std::env::temp_dir())
+            .with_media_isos(vec![std::env::temp_dir().join("khong-co-iso-reset.iso")]);
+        v.handle(&req("POST", "/api/device/select", r#"{"id":"sdb"}"#));
+        assert!(body_json(&v.handle(&req("GET", "/api/devices", "")))["selected"].is_string());
+        let r = v.handle(&req("POST", "/api/device/reset", "{}"));
+        assert_eq!(r.status, 200);
+        assert_eq!(body_json(&r)["cleared"], true);
+        let j = body_json(&v.handle(&req("GET", "/api/devices", "")));
+        assert_eq!(j["selected"], Value::Null);
+
+        // Job da ket thuc (loi) cung bi xoa khoi snapshot => GUI ve buoc 1.
+        v.handle(&req(
+            "POST",
+            "/api/auth/login",
+            r#"{"account":"a","password":"p"}"#,
+        ));
+        let r = v.handle(&req(
+            "POST",
+            "/api/job/start",
+            r#"{"mode":"cay-file","target":"x86_64-uefi-sb"}"#,
+        ));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let done = poll_until_done(&mut v);
+        assert_eq!(done["job"]["state"], "error");
+        let r = v.handle(&req("POST", "/api/device/reset", "{}"));
+        assert_eq!(r.status, 200);
+        let j = body_json(&v.handle(&req("GET", "/api/job", "")));
+        assert_eq!(j["job"], Value::Null);
+    }
+
+    #[test]
+    fn device_reset_enforces_csrf() {
+        let mut v = view_with(StaticSource(vec![]));
+        let r = v.handle(&req_h(
+            "POST",
+            "/api/device/reset",
+            "{}",
+            &[("host", "127.0.0.1:18766")],
+        ));
+        assert_eq!(r.status, 403);
+        assert_eq!(body_json(&r)["error"], "csrf");
+    }
+
+    #[test]
     fn select_unknown_id_is_404() {
         let mut v = view_with(StaticSource(vec![snap(
             "sdb",
@@ -3444,6 +3505,8 @@ mod tests {
         assert!(js.contains("function jobStatusText"), "thieu jobStatusText");
         assert!(js.contains("function restoreJobSnapshot"), "thieu restoreJobSnapshot");
         assert!(js.contains("j('GET', '/api/job')"), "thieu loi goi /api/job");
+        assert!(js.contains("function resetWizardAfterDone"), "thieu reset wizard khi job xong");
+        assert!(js.contains("j('POST', '/api/device/reset'"), "thieu loi goi reset");
         assert!(js.contains("function startDevPoll"), "thieu polling thiet bi");
         assert!(js.contains("function stopDevPoll"), "thieu dung polling thiet bi");
         assert!(js.contains("visibilitychange"), "thieu visibilitychange");

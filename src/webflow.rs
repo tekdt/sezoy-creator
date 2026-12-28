@@ -238,6 +238,18 @@ impl WebFlow {
         }
     }
 
+    /// `CH-1426`: xoá snapshot job đã kết thúc để GUI quay lại bước 1 (giữ
+    /// nguyên `dem` — thư mục `media-<n>` không bị tái dùng). Từ chối khi job
+    /// còn đang chạy.
+    pub fn xoa_ket_qua(&mut self) {
+        if self.dang_chay() {
+            return;
+        }
+        self.store = None;
+        self.active.clear();
+        self.stage = Stage::Xong;
+    }
+
     /// Snapshot tiến trình, hoặc `None` khi chưa từng có job.
     pub fn snapshot(&self) -> Option<TienTrinh> {
         let store = self.store.as_ref()?;
@@ -514,6 +526,76 @@ mod tests {
         fh.read_exact(&mut mbr).unwrap();
         assert_eq!([mbr[510], mbr[511]], [0x55, 0xAA]);
         let _ = std::fs::remove_file(&img);
+    }
+
+    #[test]
+    fn xoa_ket_qua_bo_snapshot_job_da_xong_nhung_giu_dem() {
+        let goc = std::env::temp_dir().join(format!("sezoy-webflow-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&goc);
+        let mut f = WebFlow::moi();
+        f.bat_dau_cay(
+            || Ok(vec![MediaFile::new("/a.txt", b"z".to_vec())]),
+            goc.clone(),
+        )
+        .unwrap();
+        let bat = Instant::now();
+        while !f
+            .snapshot()
+            .map(|t| t.trang_thai.ket_thuc())
+            .unwrap_or(false)
+            && bat.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(f.snapshot().is_some());
+        f.xoa_ket_qua();
+        assert!(f.snapshot().is_none());
+        assert_eq!(f.dem, 1);
+        // Job moi van bat dau duoc va khong tai dung `media-1`.
+        f.bat_dau_cay(
+            || Ok(vec![MediaFile::new("/b.txt", b"z".to_vec())]),
+            goc.clone(),
+        )
+        .unwrap();
+        let bat = Instant::now();
+        while !f
+            .snapshot()
+            .map(|t| t.trang_thai.ket_thuc())
+            .unwrap_or(false)
+            && bat.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(f.dem, 2);
+        let _ = std::fs::remove_dir_all(&goc);
+    }
+
+    #[test]
+    fn xoa_ket_qua_khong_xoa_khi_job_dang_chay() {
+        let goc = std::env::temp_dir().join(format!("sezoy-webflow-busy2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&goc);
+        let mut f = WebFlow::moi();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        f.bat_dau_cay(
+            move || {
+                let _ = rx.recv();
+                Ok(vec![MediaFile::new("/a.txt", b"z".to_vec())])
+            },
+            goc.clone(),
+        )
+        .unwrap();
+        let bat = Instant::now();
+        while !f.dang_chay() && bat.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        f.xoa_ket_qua();
+        assert!(f.snapshot().is_some(), "khong duoc xoa job dang chay");
+        let _ = tx.send(());
+        let bat = Instant::now();
+        while f.dang_chay() && bat.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&goc);
     }
 
     #[test]
