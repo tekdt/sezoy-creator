@@ -5,6 +5,7 @@
 ### Fixes
 
 - USB media created by Creator can now be written to in Windows. The `SEZOY_DATA` partition previously opened read-only in Windows, so no new files could be copied into it.
+- NTFS partitions created by Creator now mount healthy and writable in Windows without running `chkdsk` first. The initial volume is built with the required `$MFT` records (`$Quota`, `$ObjId`, `$Reparse`), `$Extend` index entries, `$Secure` indexes, `$Bitmap` padding bits and root security descriptor, so Windows does not mark the volume for repair.
 - Fixed the `PartitionOffset` field in the data partition. It was written as 0 instead of the partition's real location on the disk.
 
 ### Remote

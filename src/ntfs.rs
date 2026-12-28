@@ -165,6 +165,12 @@ pub const SO_MFT_ENTRY: u64 = 16;
 /// Số record hệ thống có tên thật (`$MFT`..`$Extend`).
 pub const SO_MFT_NAMED: u64 = 12;
 
+/// Tổng số record cấp phát ban đầu trong `$MFT`: 0..15 (12 record có tên +
+/// 4 stub dự trữ), 8 slot trống 16..23, và 3 record con của `$Extend`
+/// (`$Quota` 24, `$ObjId` 25, `$Reparse` 26). Mẫu `mkntfs`/`ref.vhd`: `$MFT`
+/// `data_size = 27 * 1024 = 27648`, chiếm 7 cluster.
+pub const SO_MFT_RECORDS: u64 = 27;
+
 /// Số entry mà `$MFTMirr` sao lại — đặc tả: *"Back up of the **first 4 entries**
 /// of the Master File Table"*.
 pub const MFTMIRR_ENTRIES: u64 = 4;
@@ -212,9 +218,9 @@ pub fn compute_layout(bytes: u64) -> Result<BoCuc, NtfsError> {
         });
     }
     let mft_record_bytes = 1024u32;
-    // `$MFT` chua SO_MFT_ENTRY entry; 1 cum chua du neu cluster >= 1024.
+    // `$MFT` chua SO_MFT_RECORDS entry; 1 cum chua du neu cluster >= 1024.
     let mft_clusters =
-        ((SO_MFT_ENTRY * mft_record_bytes as u64).div_ceil(cluster_bytes as u64)).max(1);
+        ((SO_MFT_RECORDS * mft_record_bytes as u64).div_ceil(cluster_bytes as u64)).max(1);
     let mft_lcn = 4u64;
     // **$MFTMirr**: NTFS đặt ở **giữa hoặc cuối volume** (không phải đầu LCN 2)
     // để bảo vệ metadata khi đầu volume hỏng. Đo trên mẫu Windows thật
@@ -247,7 +253,7 @@ pub fn compute_layout(bytes: u64) -> Result<BoCuc, NtfsError> {
 ///
 /// Offset theo bảng chính thức (đặc tả libyal §"The volume header"), **đã đo
 /// lại** với mẫu `mkntfs`.
-pub fn build_volume_header(bc: &BoCuc, serial: u64) -> Vec<u8> {
+pub fn build_volume_header(bc: &BoCuc, serial: u64, offset: u64) -> Vec<u8> {
     let mut v = vec![0u8; 512];
     // 0x00 jmp 0x52 + nop (theo mau: eb 52 90).
     v[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
@@ -448,7 +454,12 @@ pub fn build_attr_resident_flags_idx(
     let name_len = name_utf16.map(|n| n.len()).unwrap_or(0);
     // 16 header + 8 resident header + ten + du lieu.
     let name_off = 16 + 8;
-    let data_off = name_off + name_len * 2;
+    // Windows yêu cầu data_offset của attribute resident **căn 8 byte**
+    // (đo trên `ref.vhd`: mọi attribute resident có tên — $Info, $SDH, $SII,
+    // $I30 — đều có data_offset = 32/40/48, không lệch). Không căn ⇒
+    // `$UpCase:$Info` doff=34 ⇒ Windows báo record 10 hỏng.
+    let raw_off = name_off + name_len * 2;
+    let data_off = (raw_off + 7) / 8 * 8;
     let total = data_off + du_lieu.len();
     let total_need = (total + 7) / 8 * 8;
 
@@ -662,6 +673,18 @@ pub fn si_data(filetime: u64, attrs: u32, security_id: u32) -> Vec<u8> {
     d
 }
 
+/// `$STANDARD_INFORMATION` **48 byte** (NTFS 1.2 layout, không có `security_id`).
+///
+/// Windows dùng dạng này cho file có **`$SECURITY_DESCRIPTOR` resident (0x50)**
+/// — record 7 (`$Boot`) và stub 12..15 trên mẫu `ref.vhd` (`SI_dsize=48`,
+/// `sec_id=None`). Ghi SI 72 có `security_id` **cùng** SD resident ⇒ chkdsk báo
+/// `Security descriptor for file 7/C/D/E/F is missing or invalid`.
+pub fn si_data_legacy(filetime: u64, attrs: u32) -> Vec<u8> {
+    let mut d = si_data(filetime, attrs, 0);
+    d.truncate(48);
+    d
+}
+
 /// `$FILE_NAME` — độ dài thay đổi.
 ///
 /// Đặc tả §"The file name attribute":
@@ -740,6 +763,12 @@ pub const BANG_SDS: &[u8] = include_bytes!("../data/ntfs-sds.bin");
 
 /// `SECURITY_DESCRIPTOR` mặc định cho `$Volume` (100 byte, rev 1, self-relative).
 pub const VOLUME_SD: &[u8] = include_bytes!("../data/ntfs-volume-sd.bin");
+
+/// `SECURITY_DESCRIPTOR` của thư mục gốc (record 5) — 228 byte, trích từ
+/// `ref.vhd` (ACL: Administrators/SYSTEM Full, Authenticated Users Modify,
+/// Users Read&Execute). Dùng `sec_id=256` của SDS ⇒ ACL chỉ đọc, user không
+/// tạo được file dù volume Healthy.
+pub const ROOT_SD: &[u8] = include_bytes!("../data/ntfs-root-sd.bin");
 
 /// Bảng ký tự hoa chuẩn — **131072 byte** (128 KiB).
 pub const BANG_UPCASE: &[u8] = include_bytes!("../data/ntfs-upcase.bin");
@@ -1012,7 +1041,7 @@ pub fn format<D: Write + Seek>(
     }
 
     // ---------- 1. Volume header ----------
-    let vh = build_volume_header(&bc, serial);
+    let vh = build_volume_header(&bc, serial, offset);
     write(f, 0, &vh)?;
 
     // ---------- 2. Cap phat vung du lieu cho cac file metadata ----------
@@ -1037,12 +1066,9 @@ pub fn format<D: Write + Seek>(
     let (c_root_idx, n_root_idx) = alloc(1); // INDEX_ALLOCATION cua thu muc goc
     let (c_logfile, n_logfile) = alloc(512); // 2 MB
     let (c_sds, n_sds) = alloc(BANG_SDS.len().div_ceil(cs as usize) as u64);
-    // $MFT:$BITMAP phai co cluster RIENG (khong dung chung cluster cua
-    // $Bitmap volume nhu truoc day — hai bitmap de len nhau).
-    let (c_mftbmp, _n_mftbmp) = alloc(1);
-    // INDEX_ALLOCATION cua $Secure:$SDH / $SII (INDX block rong, 1 cum moi cai).
-    let (c_sdh_idx, _n_sdh) = alloc(1);
-    let (c_sii_idx, _n_sii) = alloc(1);
+    // $MFT:$BITMAP o LCN 2 (giua $Boot 0..2 va $MFT LCN 4 — mẫu mkntfs/REF);
+    // cluster 3 de trong. Khong cap phat qua `alloc` de giu dung vi tri nay.
+    let c_mftbmp = 2u64;
     let _ = (n_attrdef, n_upcase, n_root_idx);
 
     // Metadata đã cấp phát xong; kiểm tra không chồng MFTMirr.
@@ -1059,11 +1085,10 @@ pub fn format<D: Write + Seek>(
     // serial khac; ta ghi de bang header cua ta).
     write(f, 0, &vh)?;
 
-    // $Bitmap: cac bit 0..lcn_tiep = da dung. Buffer dung **so cum da cap**
-    // (n_bitmap) — truoc day dung LCN (c_bitmap ~ 40) lam so byte/cluster
-    // nen ghi thura ~40 cum de len vung metadata khac.
-    // Cung danh dau $MFTMirr va cum chua backup boot sector la da dung
-    // (chua nam trong 0..lcn_next).
+    // $Bitmap: chi danh dau cluster **thuc su duoc cap** — boot (0..2),
+    // $MFT:$BITMAP (2), $MFT..metadata (mft_lcn..lcn_next) va $MFTMirr.
+    // Khoang 3 (giua $MFT:$BITMAP va $MFT) KHONG thuoc file nao ⇒ de 0;
+    // neu danh dau thua chkdsk bao "The Volume Bitmap is incorrect".
     let mut bmp = vec![0u8; (n_bitmap * cs) as usize];
     let mut mark = |lcn: u64| {
         let byte = (lcn / 8) as usize;
@@ -1071,33 +1096,36 @@ pub fn format<D: Write + Seek>(
             bmp[byte] |= 1 << (lcn % 8);
         }
     };
-    for lcn in 0..lcn_next {
+    for lcn in 0..2 {
+        mark(lcn);
+    }
+    mark(c_mftbmp);
+    for lcn in bc.mft_lcn..lcn_next {
         mark(lcn);
     }
     mark(bc.mftmirr_lcn);
-    // backup boot sector o sector cuoi cua phan vung (bytes-512):
-    let last_clu = (bytes - 512) / cs;
-    mark(last_clu);
+    // Bit dem cuoi cung (tu total_clusters den het byte) phai = 1: mkntfs va
+    // Windows (ref.vhd) deu set, thieu chung ⇒ chkdsk bao "The Volume Bitmap
+    // is incorrect" va /f sua dung cac bit nay.
+    for bit in bc.total_clusters..(n_bitmap * cs * 8) {
+        let byte = (bit / 8) as usize;
+        if byte < bmp.len() {
+            bmp[byte] |= 1 << (bit % 8);
+        }
+    }
     write(f, c_bitmap * cs, &bmp)?;
 
-    // $MFT:$BITMAP — bit cua tung record dang dung (0..16).
+    // $MFT:$BITMAP — bit cua tung record dang dung: 0..15 (co ten + stub) va
+    // 24..26 ($Quota/$ObjId/$Reparse). Slot 16..23 tontai nhung chua dung ⇒
+    // bit = 0 (mẫu mkntfs: `ff ff 00 07 00 00 00 00`).
     let mut mftbmp = vec![0u8; cs as usize];
     for r in 0..SO_MFT_ENTRY {
         mftbmp[(r / 8) as usize] |= 1 << (r % 8);
     }
+    for r in 24..SO_MFT_RECORDS {
+        mftbmp[(r / 8) as usize] |= 1 << (r % 8);
+    }
     write(f, c_mftbmp * cs, &mftbmp)?;
-
-    // INDX rong cho $SDH / $SII cua $Secure.
-    let sdh_indx = build_indx_block(bc.cluster_bytes, &[], 1);
-    if sdh_indx.is_empty() {
-        return Err(NtfsError::HinhHoc("INDX $SDH too small".into()));
-    }
-    write(f, c_sdh_idx * cs, &sdh_indx)?;
-    let sii_indx = build_indx_block(bc.cluster_bytes, &[], 1);
-    if sii_indx.is_empty() {
-        return Err(NtfsError::HinhHoc("INDX $SII too small".into()));
-    }
-    write(f, c_sii_idx * cs, &sii_indx)?;
 
     // $LogFile: KHONG de rong. Xem [`dung_logfile`] — phai la empty record
     // (`FF FF FF FF`), khong phai `00`.
@@ -1123,7 +1151,8 @@ pub fn format<D: Write + Seek>(
 
     let mut entries: Vec<Vec<u8>> = Vec::new();
 
-    // (0) $MFT — DATA + BITMAP non-resident (BITMAP co cluster rieng)
+    // (0) $MFT — DATA + BITMAP non-resident (BITMAP o LCN 2)
+    let mft_data_size = SO_MFT_RECORDS * rec as u64;
     entries.push(
         rap_mft_entry(
             bc.mft_record_bytes,
@@ -1143,7 +1172,7 @@ pub fn format<D: Write + Seek>(
                         p_root,
                         filetime,
                         bc.mft_clusters * cs,
-                        bc.mft_clusters * cs,
+                        mft_data_size,
                         a_sys,
                         "$MFT",
                     ),
@@ -1153,7 +1182,7 @@ pub fn format<D: Write + Seek>(
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(bc.mft_clusters, Some(bc.mft_lcn))],
-                    data_size: bc.mft_clusters * cs,
+                    data_size: mft_data_size,
                     valid_size: None,
                     id: 1,
                     name: None,
@@ -1332,7 +1361,7 @@ pub fn format<D: Write + Seek>(
     // du MFT/MFTMirr hoan toan sach.
     let entry: Vec<MucIndex> = {
         let ds: [(u64, u16, &str, u32, u64, u64); SO_MFT_NAMED as usize] = [
-            (0, 1, "$MFT", a_sys, bc.mft_clusters * cs, bc.mft_clusters * cs),
+            (0, 1, "$MFT", a_sys, bc.mft_clusters * cs, mft_data_size),
             (1, 1, "$MFTMirr", a_sys, MFTMIRR_ENTRIES * rec as u64, mirr_bytes),
             (2, 2, "$LogFile", a_sys, c_logfile * cs, c_logfile * cs),
             (3, 3, "$Volume", a_sys, 0, 0),
@@ -1372,7 +1401,7 @@ pub fn format<D: Write + Seek>(
             &[
                 Attr::Res {
                     loai: attr::STANDARD_INFORMATION,
-                    du_lieu: si_data(filetime, a_sys, sec_vol),
+                    du_lieu: si_data_legacy(filetime, a_sys),
                     id: 0,
                     name: None,
                 },
@@ -1380,6 +1409,12 @@ pub fn format<D: Write + Seek>(
                     loai: attr::FILE_NAME,
                     du_lieu: fn_data(tham_chieu_file(5, 5), filetime, 0, 0, a_sys_dir, "."),
                     id: 1,
+                    name: None,
+                },
+                Attr::Res {
+                    loai: attr::SECURITY_DESCRIPTOR,
+                    du_lieu: ROOT_SD.to_vec(),
+                    id: 2,
                     name: None,
                 },
                 Attr::Res {
@@ -1458,7 +1493,7 @@ pub fn format<D: Write + Seek>(
             &[
                 Attr::Res {
                     loai: attr::STANDARD_INFORMATION,
-                    du_lieu: si_data(filetime, a_sys, sec_vol),
+                    du_lieu: si_data_legacy(filetime, a_sys),
                     id: 0,
                     name: None,
                 },
@@ -1529,9 +1564,32 @@ pub fn format<D: Write + Seek>(
         .ok_or_else(|| NtfsError::HinhHoc("entry 8 ($BadClus) is full".into()))?,
     );
 
-    // (9) $Secure — $SDS + INDEX_ROOT/INDEX_ALLOCATION/BITMAP cho $SDH/$SII
-    // (mau Windows: flags=0x9 view-index, SI/FN attrs 0x20000006, sec_id=257,
-    //  INDEX_ROOT 56 B dạng large + 0xA0 + 0xB0).
+    // (9) $Secure — $SDS + INDEX_ROOT small index cho $SDH/$SII.
+    // Moi entry SDS trong BANG_SDS phai co entry tuong ung trong ca hai index
+    // (`$SII` key=id, `$SDH` key=hash+id, value=header SDS 20 B) — thieu entry
+    // ⇒ chkdsk Stage 3 bao "Security descriptor for file ... is missing or invalid".
+    let sds_entries = bang_sds_entries();
+    let mut sii_entries: Vec<MucChung> = sds_entries
+        .iter()
+        .map(|h| {
+            let id = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+            MucChung {
+                tham_chieu: 0x0014_0014,
+                key: id.to_le_bytes().to_vec(),
+                value: h.to_vec(),
+            }
+        })
+        .collect();
+    sii_entries.sort_by_key(|m| m.key.clone());
+    let mut sdh_entries: Vec<MucChung> = sds_entries
+        .iter()
+        .map(|h| MucChung {
+            tham_chieu: 0x0014_0018,
+            key: h[0..8].to_vec(),
+            value: h.to_vec(),
+        })
+        .collect();
+    sdh_entries.sort_by_key(|m| u32::from_le_bytes([m.key[0], m.key[1], m.key[2], m.key[3]]));
     entries.push(
         rap_mft_entry(
             bc.mft_record_bytes,
@@ -1555,49 +1613,21 @@ pub fn format<D: Write + Seek>(
                 Attr::NonRes {
                     loai: attr::DATA,
                     runs: vec![(n_sds, Some(c_sds))],
-                    data_size: BANG_SDS.len() as u64,
+                    data_size: bang_sds_data_size(),
                     valid_size: None,
                     id: 2,
                     name: Some("$SDS"),
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
-                    du_lieu: index_root_large(0, 18, bc.cluster_bytes), // $SDH = SECURITY_HASH
+                    du_lieu: index_root_muc_chung(bc.cluster_bytes, 18, &sdh_entries),
                     id: 3,
                     name: Some("$SDH"),
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
-                    du_lieu: index_root_large(0, 16, bc.cluster_bytes), // $SII = SECURITY_ID
+                    du_lieu: index_root_muc_chung(bc.cluster_bytes, 16, &sii_entries),
                     id: 4,
-                    name: Some("$SII"),
-                },
-                Attr::NonRes {
-                    loai: attr::INDEX_ALLOCATION,
-                    runs: vec![(1, Some(c_sdh_idx))],
-                    data_size: bc.cluster_bytes as u64,
-                    valid_size: None,
-                    id: 5,
-                    name: Some("$SDH"),
-                },
-                Attr::NonRes {
-                    loai: attr::INDEX_ALLOCATION,
-                    runs: vec![(1, Some(c_sii_idx))],
-                    data_size: bc.cluster_bytes as u64,
-                    valid_size: None,
-                    id: 6,
-                    name: Some("$SII"),
-                },
-                Attr::Res {
-                    loai: attr::BITMAP,
-                    du_lieu: i30_bmp.clone(),
-                    id: 7,
-                    name: Some("$SDH"),
-                },
-                Attr::Res {
-                    loai: attr::BITMAP,
-                    du_lieu: i30_bmp,
-                    id: 8,
                     name: Some("$SII"),
                 },
             ],
@@ -1658,7 +1688,26 @@ pub fn format<D: Write + Seek>(
         .ok_or_else(|| NtfsError::HinhHoc("entry 10 ($UpCase) is full".into()))?,
     );
 
-    // (11) $Extend — thu muc, INDEX_ROOT $I30 rong
+    // (11) $Extend — thu muc, INDEX_ROOT $I30 chua 3 con bat buoc
+    // (`$ObjId` 25, `$Quota` 24, `$Reparse` 26 — mẫu mkntfs/REF). Thieu cac
+    // con nay ⇒ Windows mount sua/tao lai va danh volume "Full Repair Needed"
+    // + event NTFS 55.
+    let a_extend_child = 0x2000_0026u32; // HIDDEN|SYSTEM|ARCHIVE|0x20000000
+    let p_extend = tham_chieu_file(11, 11);
+    let extend_children: [(u64, &str); 3] = [(25, "$ObjId"), (24, "$Quota"), (26, "$Reparse")];
+    let extend_root = index_root_entries(
+        attr::FILE_NAME,
+        1,
+        bc.cluster_bytes,
+        &extend_children
+            .iter()
+            .map(|&(r, name)| MucChung {
+                tham_chieu: tham_chieu_file(r, 1),
+                key: fn_data(p_extend, filetime, 0, 0, a_extend_child, name),
+                value: Vec::new(),
+            })
+            .collect::<Vec<_>>(),
+    );
     entries.push(
         rap_mft_entry(
             bc.mft_record_bytes,
@@ -1680,7 +1729,7 @@ pub fn format<D: Write + Seek>(
                 },
                 Attr::Res {
                     loai: attr::INDEX_ROOT,
-                    du_lieu: index_root_i30(bc.cluster_bytes),
+                    du_lieu: extend_root,
                     id: 2,
                     name: Some("$I30"),
                 },
@@ -1700,7 +1749,7 @@ pub fn format<D: Write + Seek>(
             &[
                 Attr::Res {
                     loai: attr::STANDARD_INFORMATION,
-                    du_lieu: si_data(filetime, a_sys, sec_vol),
+                    du_lieu: si_data_legacy(filetime, a_sys),
                     id: 0,
                     name: None,
                 },
@@ -1724,9 +1773,131 @@ pub fn format<D: Write + Seek>(
         entries.push(stub);
     }
 
+    // (16..23) 8 slot trong MFT chua dung (bit bitmap = 0): FILE header flags=0,
+    // sequence = chi so slot, LSN=0, hard links=0, recnum=0, chi co SI 48 B
+    // (mẫu mkntfs; record index 0x2C = 0).
+    for r in SO_MFT_ENTRY..24 {
+        let mut empty = rap_mft_entry(
+            bc.mft_record_bytes,
+            0,
+            r as u16,
+            0,
+            &[Attr::Res {
+                loai: attr::STANDARD_INFORMATION,
+                du_lieu: si_data_legacy(filetime, a_sys),
+                id: 0,
+                name: None,
+            }],
+        )
+        .ok_or_else(|| NtfsError::HinhHoc(format!("entry {r} (empty) is full")))?;
+        w16(&mut empty, 0x12, 0); // hard links = 0
+        w64(&mut empty, 8, 0); // LSN = 0 (mẫu mkntfs cho slot trong)
+        entries.push(empty);
+    }
+
+    // (24) $Quota — con $Extend, flags 0xD (IN_USE|0x4|0x8), SI/FN attrs
+    // 0x20000026, index $O + $Q resident.
+    entries.push(
+        rap_mft_entry(
+            bc.mft_record_bytes,
+            0x000D,
+            1,
+            24,
+            &[
+                Attr::Res {
+                    loai: attr::STANDARD_INFORMATION,
+                    du_lieu: si_data(filetime, a_extend_child, sec_self),
+                    id: 0,
+                    name: None,
+                },
+                Attr::ResIdx {
+                    loai: attr::FILE_NAME,
+                    du_lieu: fn_data(p_extend, filetime, 0, 0, a_extend_child, "$Quota"),
+                    id: 1,
+                    name: None,
+                },
+                Attr::Res {
+                    loai: attr::INDEX_ROOT,
+                    du_lieu: index_root_quota_o(bc.cluster_bytes),
+                    id: 3,
+                    name: Some("$O"),
+                },
+                Attr::Res {
+                    loai: attr::INDEX_ROOT,
+                    du_lieu: index_root_quota_q(bc.cluster_bytes, filetime),
+                    id: 2,
+                    name: Some("$Q"),
+                },
+            ],
+        )
+        .ok_or_else(|| NtfsError::HinhHoc("entry 24 ($Quota) is full".into()))?,
+    );
+
+    // (25) $ObjId — con $Extend, index $O rong (collation 19).
+    entries.push(
+        rap_mft_entry(
+            bc.mft_record_bytes,
+            0x000D,
+            1,
+            25,
+            &[
+                Attr::Res {
+                    loai: attr::STANDARD_INFORMATION,
+                    du_lieu: si_data(filetime, a_extend_child, sec_self),
+                    id: 0,
+                    name: None,
+                },
+                Attr::ResIdx {
+                    loai: attr::FILE_NAME,
+                    du_lieu: fn_data(p_extend, filetime, 0, 0, a_extend_child, "$ObjId"),
+                    id: 1,
+                    name: None,
+                },
+                Attr::Res {
+                    loai: attr::INDEX_ROOT,
+                    du_lieu: index_root_empty(0, 19, bc.cluster_bytes),
+                    id: 2,
+                    name: Some("$O"),
+                },
+            ],
+        )
+        .ok_or_else(|| NtfsError::HinhHoc("entry 25 ($ObjId) is full".into()))?,
+    );
+
+    // (26) $Reparse — con $Extend, index $R rong (collation 19).
+    entries.push(
+        rap_mft_entry(
+            bc.mft_record_bytes,
+            0x000D,
+            1,
+            26,
+            &[
+                Attr::Res {
+                    loai: attr::STANDARD_INFORMATION,
+                    du_lieu: si_data(filetime, a_extend_child, sec_self),
+                    id: 0,
+                    name: None,
+                },
+                Attr::ResIdx {
+                    loai: attr::FILE_NAME,
+                    du_lieu: fn_data(p_extend, filetime, 0, 0, a_extend_child, "$Reparse"),
+                    id: 1,
+                    name: None,
+                },
+                Attr::Res {
+                    loai: attr::INDEX_ROOT,
+                    du_lieu: index_root_empty(0, 19, bc.cluster_bytes),
+                    id: 2,
+                    name: Some("$R"),
+                },
+            ],
+        )
+        .ok_or_else(|| NtfsError::HinhHoc("entry 26 ($Reparse) is full".into()))?,
+    );
+
     let _ = name_up16; // (giu cho de doc)
 
-    // Ghi MFT (16 record).
+    // Ghi MFT (SO_MFT_RECORDS record).
     for (n, e) in entries.iter().enumerate() {
         write(f, bc.mft_lcn * cs + n as u64 * rec as u64, e)?;
     }
@@ -1820,6 +1991,177 @@ pub fn index_root_i30(cluster_bytes: u32) -> Vec<u8> {
 /// `$INDEX_ROOT` rỗng cho chỉ mục **chung** (`$SDH`/`$SII` của `$Secure`).
 pub fn index_root_chung(cluster_bytes: u32, collation: u32) -> Vec<u8> {
     index_root_empty(0, collation, cluster_bytes)
+}
+
+/// Một entry của chỉ mục **chung** (`$SII`/`$SDH` của `$Secure`).
+pub struct MucChung {
+    pub tham_chieu: u64,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// `$INDEX_ROOT` small index có entry (dùng cho `$I30` của `$Extend`, các
+/// index `$O`/`$Q`/`$R` của `$Extend` con, và `$SDH`/`$SII` của `$Secure`).
+///
+/// Mỗi entry: header 16 B + key + value, làm tròn 8; entry cuối 16 B
+/// `LAST_ENTRY`. Node header ghi `used = alloc`, `flags = 0` (small index).
+pub fn index_root_entries(
+    indexed_type: u32,
+    collation: u32,
+    cluster_bytes: u32,
+    entries: &[MucChung],
+) -> Vec<u8> {
+    const ROOT_HDR: usize = 16;
+    const NODE_HDR: usize = 16;
+    let mut body = Vec::new();
+    for m in entries {
+        let raw = 16 + m.key.len() + m.value.len();
+        let len = (raw + 7) / 8 * 8;
+        let mut e = vec![0u8; len];
+        w64(&mut e, 0, m.tham_chieu);
+        w16(&mut e, 8, len as u16);
+        w16(&mut e, 10, m.key.len() as u16);
+        w16(&mut e, 12, 0); // flags
+        e[16..16 + m.key.len()].copy_from_slice(&m.key);
+        e[16 + m.key.len()..16 + m.key.len() + m.value.len()].copy_from_slice(&m.value);
+        body.extend_from_slice(&e);
+    }
+    let end = 16usize;
+    let used = NODE_HDR + body.len() + end;
+    let mut d = vec![0u8; ROOT_HDR + used];
+    w32(&mut d, 0x00, indexed_type);
+    w32(&mut d, 0x04, collation);
+    w32(&mut d, 0x08, cluster_bytes);
+    d[0x0C] = 1;
+    let nh = ROOT_HDR;
+    w32(&mut d, nh, NODE_HDR as u32);
+    w32(&mut d, nh + 4, used as u32);
+    w32(&mut d, nh + 8, used as u32);
+    d[nh + 0x0C] = 0x00; // small index
+    d[nh + NODE_HDR..nh + NODE_HDR + body.len()].copy_from_slice(&body);
+    let e = nh + NODE_HDR + body.len();
+    w64(&mut d, e, 0);
+    w16(&mut d, e + 8, end as u16);
+    w16(&mut d, e + 10, 0);
+    w16(&mut d, e + 12, 0x0002); // LAST_ENTRY
+    d
+}
+
+/// `$INDEX_ROOT` small index có entry cho `$SII`/`$SDH`.
+///
+/// Format đo trên `ref.vhd` / Windows mount:
+/// - `$SII`: key = `security_id` LE (4 B), value = header SDS (20 B:
+///   hash/id/offset/len), ref = `0x00140014`.
+/// - `$SDH`: key = hash LE + id LE (8 B), value = header SDS (20 B),
+///   ref = `0x00140018`; sắp xếp theo hash tăng dần.
+pub fn index_root_muc_chung(
+    cluster_bytes: u32,
+    collation: u32,
+    entries: &[MucChung],
+) -> Vec<u8> {
+    index_root_entries(0, collation, cluster_bytes, entries)
+}
+
+/// Giá trị entry `$Q` (quota index) của `$Quota` — mẫu `mkntfs`.
+/// `trailing` là phần đuôi sau 16 byte `0xFF` (52 hoặc 68 byte tổng).
+fn quota_value(filetime: u64, trailing: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; 40];
+    w32(&mut v, 0, 2);
+    w32(&mut v, 4, 1);
+    w64(&mut v, 16, filetime);
+    for b in &mut v[24..40] {
+        *b = 0xFF;
+    }
+    v.extend_from_slice(trailing);
+    v
+}
+
+/// Hai index root `$O`/`$Q` của record 24 (`$Quota`) — mẫu `mkntfs`
+/// (collation 17/16, key cố định; timestamp trong value là thời điểm tạo).
+pub fn index_root_quota_o(cluster_bytes: u32) -> Vec<u8> {
+    index_root_entries(
+        0,
+        17,
+        cluster_bytes,
+        &[MucChung {
+            tham_chieu: 0x0004_0020,
+            key: vec![
+                0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02,
+                0x00, 0x00,
+            ],
+            value: vec![0x00, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00],
+        }],
+    )
+}
+
+/// `$Q` index root của record 24 (`$Quota`): 2 entry key `1`/`256`,
+/// value quota control (thời điểm tạo trong `filetime`).
+pub fn index_root_quota_q(cluster_bytes: u32, filetime: u64) -> Vec<u8> {
+    let mut tail2 = vec![0u8; 8];
+    tail2.extend_from_slice(&[
+        0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00,
+        0x00,
+    ]);
+    tail2.extend_from_slice(&[0u8; 4]);
+    index_root_entries(
+        0,
+        16,
+        cluster_bytes,
+        &[
+            MucChung {
+                tham_chieu: 0x0030_0014,
+                key: vec![0x01, 0x00, 0x00, 0x00],
+                value: quota_value(filetime, &[0u8; 12]),
+            },
+            MucChung {
+                tham_chieu: 0x0040_0014,
+                key: vec![0x00, 0x01, 0x00, 0x00],
+                value: quota_value(filetime, &tail2),
+            },
+        ],
+    )
+}
+
+/// Đọc các header entry (20 B) trong `BANG_SDS` (entry dài `align16(len)`).
+pub fn bang_sds_entries() -> Vec<[u8; 20]> {
+    let b = BANG_SDS;
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p + 20 <= b.len() {
+        let hdr: [u8; 20] = b[p..p + 20].try_into().unwrap();
+        let hash = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let id = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+        if id == 0 || hash == 0 || len < 20 {
+            break;
+        }
+        out.push(hdr);
+        p = (p + len + 15) / 16 * 16;
+    }
+    out
+}
+
+/// `data_size` thật của `$Secure:$SDS` như mkntfs: `0x40000 + end(entry cuối)`.
+///
+/// `BANG_SDS` chứa đủ 65 cluster (đệm zero sau entry), nhưng Windows dùng
+/// `data_size` để biết chỗ append entry mới; khai bằng `BANG_SDS.len()`
+/// (266240) khiến Windows ghi lệch (offset 0x1000) và chkdsk Stage 3 báo
+/// "Security descriptor for file ... is missing or invalid".
+pub fn bang_sds_data_size() -> u64 {
+    let b = BANG_SDS;
+    let mut p = 0usize;
+    let mut end = 0usize;
+    while p + 20 <= b.len() {
+        let id = u32::from_le_bytes([b[p + 4], b[p + 5], b[p + 6], b[p + 7]]);
+        let hash = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        let len = u32::from_le_bytes([b[p + 16], b[p + 17], b[p + 18], b[p + 19]]) as usize;
+        if id == 0 || hash == 0 || len < 20 {
+            break;
+        }
+        end = p + len;
+        p = (p + len + 15) / 16 * 16;
+    }
+    0x40000u64 + end as u64
 }
 
 /// Một mục trong chỉ mục thư mục (`$I30`).
@@ -2057,7 +2399,7 @@ mod tests {
     #[test]
     fn volume_header_build_hang_so() {
         let bc = compute_layout(200 << 20).unwrap();
-        let v = build_volume_header(&bc, 0x5fe9ce3563a4257c);
+        let v = build_volume_header(&bc, 0x5fe9ce3563a4257c, 0);
         assert_eq!(&v[0..3], &[0xEB, 0x52, 0x90], "jmp 0x52 + nop");
         assert_eq!(&v[3..11], b"NTFS    ", "OEM");
         assert_eq!(u16::from_le_bytes([v[11], v[12]]), 512);
@@ -2088,7 +2430,7 @@ mod tests {
     #[test]
     fn volume_header_write_build_vi_tri_mft() {
         let bc = compute_layout(200 << 20).unwrap();
-        let v = build_volume_header(&bc, 0x1234);
+        let v = build_volume_header(&bc, 0x1234, 0);
         assert_eq!(
             u64::from_le_bytes(v[40..48].try_into().unwrap()),
             bc.total_sectors
@@ -2163,5 +2505,78 @@ mod tests {
             MFTMIRR_ENTRIES, 4,
             "dac ta: 'Back up of the first 4 entries'"
         );
+        assert_eq!(SO_MFT_RECORDS, 27, "16 + 8 empty + $Quota/$ObjId/$Reparse");
+    }
+
+    /// `hidden_sectors` = offset phân vùng / bytes-sector; `$MFT` chiếm 7 cluster
+    /// (27 record) với volume 128 MB.
+    #[test]
+    fn volume_header_offset_va_mft_27_record() {
+        let bc = compute_layout(128 << 20).unwrap();
+        let v = build_volume_header(&bc, 0x1234, 133_120 * 512);
+        assert_eq!(u32::from_le_bytes(v[28..32].try_into().unwrap()), 133_120);
+        assert_eq!(bc.mft_clusters, 7);
+        assert_eq!(SO_MFT_RECORDS * 1024, 27_648);
+    }
+
+    /// Attribute resident có tên: `data_offset` căn 8 byte (`$UpCase:$Info` 5 ký tự
+    /// ⇒ 34 → 40), không lệch như trước.
+    #[test]
+    fn attr_resident_data_offset_can_8() {
+        let name: Vec<u16> = "$Info".encode_utf16().collect();
+        let a = build_attr_resident_flags_idx(attr::INDEX_ROOT, &[0u8; 11], 2, Some(&name), 0, 0);
+        let data_off = u16::from_le_bytes([a[16 + 4], a[16 + 5]]) as usize;
+        assert_eq!(data_off, 40);
+        assert_eq!(a.len() % 8, 0);
+        assert_eq!(u32::from_le_bytes(a[16..20].try_into().unwrap()), 11);
+    }
+
+    /// SI 48 byte (legacy) khi record có `$SECURITY_DESCRIPTOR` resident.
+    #[test]
+    fn si_legacy_48_byte() {
+        let si = si_data_legacy(1234, 0x26);
+        assert_eq!(si.len(), 48);
+        let si72 = si_data(1234, 0x26, 256);
+        assert_eq!(si72.len(), 72);
+        assert_eq!(&si[..], &si72[..48]);
+    }
+
+    /// `index_root_entries` tạo small index: entry cuối 16 B `LAST_ENTRY`,
+    /// `used == alloc`, entry đầu mang đúng key/value.
+    #[test]
+    fn index_root_entries_small_index() {
+        let key = vec![0xAAu8; 16];
+        let value = vec![0xBBu8; 8];
+        let root = index_root_entries(
+            0x30,
+            1,
+            4096,
+            &[MucChung {
+                tham_chieu: 0x0001_0000_0000_0018,
+                key: key.clone(),
+                value: value.clone(),
+            }],
+        );
+        assert_eq!(u32::from_le_bytes(root[0..4].try_into().unwrap()), 0x30);
+        assert_eq!(u32::from_le_bytes(root[4..8].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(root[16 + 4..16 + 8].try_into().unwrap()) as usize,
+            root.len() - 16
+        );
+        let entry_len = 16 + key.len() + value.len();
+        assert_eq!(u64::from_le_bytes(root[32..40].try_into().unwrap()), 0x0001_0000_0000_0018);
+        assert_eq!(&root[32 + 16..32 + 16 + key.len()], &key[..]);
+        let last = 32 + entry_len;
+        assert_eq!(u16::from_le_bytes(root[last + 8..last + 10].try_into().unwrap()) as usize, 16);
+        assert_eq!(u16::from_le_bytes(root[last + 12..last + 14].try_into().unwrap()), 0x0002);
+    }
+
+    /// Bảng SDS: 2 entry (SID 256/257), `data_size = 0x40000 + end(entry cuối)`
+    /// = 262396 (mẫu mkntfs).
+    #[test]
+    fn sds_entries_va_data_size() {
+        let entries = bang_sds_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(bang_sds_data_size(), 262_396);
     }
 }
