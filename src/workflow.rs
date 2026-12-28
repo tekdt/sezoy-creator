@@ -170,6 +170,8 @@ impl core::fmt::Display for WorkflowError {
 pub struct Chay<'a> {
     follow_rename: &'a mut dyn TheoDoi,
     phase: GiaiDoan,
+    /// Tiến độ hiện tại (0..=100) — giữ nguyên khi ghi thêm dòng log chi tiết.
+    tram: f32,
     start: Instant,
 }
 
@@ -178,6 +180,7 @@ impl<'a> Chay<'a> {
         Chay {
             follow_rename,
             phase: GiaiDoan::KiemTraThietBi,
+            tram: 0.0,
             start: Instant::now(),
         }
     }
@@ -188,11 +191,29 @@ impl<'a> Chay<'a> {
             return Err(WorkflowError::BiHuy(self.phase));
         }
         self.phase = g;
+        self.tram = g.part_tram_bat_start();
         let t = TienDo {
             phase: g,
-            part_tram: g.part_tram_bat_start(),
+            part_tram: self.tram,
             byte: None,
             thong_diep: g.label().to_string(),
+        };
+        self.follow_rename.report(&t);
+        Ok(())
+    }
+
+    /// Ghi một dòng log chi tiết trong giai đoạn hiện tại mà không đổi tiến độ.
+    ///
+    /// Nếu người dùng đã huỷ thì dừng luồng bằng [`WorkflowError::BiHuy`].
+    pub fn ghi_chu(&mut self, thong_diep: impl Into<String>) -> Result<(), WorkflowError> {
+        if self.follow_rename.cancelled() {
+            return Err(WorkflowError::BiHuy(self.phase));
+        }
+        let t = TienDo {
+            phase: self.phase,
+            part_tram: self.tram,
+            byte: None,
+            thong_diep: thong_diep.into(),
         };
         self.follow_rename.report(&t);
         Ok(())
@@ -208,9 +229,10 @@ impl<'a> Chay<'a> {
         let ti_le = ti_le.clamp(0.0, 1.0);
         let a = self.phase.part_tram_bat_start();
         let b = self.phase.part_tram_end_thuc();
+        self.tram = a + (b - a) * ti_le;
         let t = TienDo {
             phase: self.phase,
-            part_tram: a + (b - a) * ti_le,
+            part_tram: self.tram,
             byte: None,
             thong_diep: self.phase.label().to_string(),
         };
@@ -231,9 +253,10 @@ impl<'a> Chay<'a> {
         let ti_le = ti_le.clamp(0.0, 1.0);
         let a = self.phase.part_tram_bat_start();
         let b = self.phase.part_tram_end_thuc();
+        self.tram = a + (b - a) * ti_le;
         let t = TienDo {
             phase: self.phase,
-            part_tram: a + (b - a) * ti_le,
+            part_tram: self.tram,
             byte: Some((da, total)),
             thong_diep: format!("{}: {da}/{total} bytes", self.phase.label()),
         };
@@ -244,6 +267,7 @@ impl<'a> Chay<'a> {
     /// Đánh dấu giai đoạn hiện tại xong (đẩy lên mốc kết thúc).
     pub fn finish_phase(&mut self) -> Result<(), WorkflowError> {
         let b = self.phase.part_tram_end_thuc();
+        self.tram = b;
         let t = TienDo {
             phase: self.phase,
             part_tram: b,

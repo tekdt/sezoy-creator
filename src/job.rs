@@ -204,6 +204,12 @@ impl JobStore {
         self.huy.store(true, Ordering::Relaxed);
     }
 
+    /// Ghi thêm một dòng log vào job hiện tại (sự kiện ngoài [`TheoDoi`]).
+    pub fn ghi_log(&self, s: impl Into<String>) {
+        let mut j = self.lock();
+        j.push_log(s.into());
+    }
+
     // ---------- cập nhật nội bộ (dùng bởi luồng chạy / bridge) ----------
 
     fn dat_dang_chay(&self) {
@@ -234,11 +240,26 @@ impl JobStore {
     }
 
     fn dat_hoan_tat_dia(&self, kq: KetQuaMedia) {
+        let kt = kq.report_ky_tu.trim();
+        let ket_qua = format!(
+            "result: {} table, ESP {} bytes, DATA {} bytes ({}), {} boot file(s){}",
+            kq.table,
+            kq.esp_bytes,
+            kq.data_bytes,
+            kq.determine_form_data,
+            kq.so_file,
+            if kt.is_empty() {
+                String::new()
+            } else {
+                format!("; {kt}")
+            }
+        );
         let mut j = self.lock();
         j.trang_thai = TrangThaiJob::HoanTat;
         j.giai_doan = GiaiDoan::HoanTat;
         j.part_tram = 100.0;
         j.ket_qua = Some(kq);
+        j.push_log(ket_qua);
         j.push_log("done".to_string());
     }
 
@@ -371,6 +392,10 @@ where
             store.dat_loi(&e.to_string());
             return Err(e);
         };
+        store.ghi_log(format!(
+            "layout: sidecar (no partition table), {} boot file(s) -> {mount}",
+            yc.file_boot.len()
+        ));
         if let Err(e) = chep_vao_volume(mount, &yc.file_boot, store) {
             store.dat_loi(&e);
             return Err(WorkflowError::Loi(e));
@@ -427,6 +452,13 @@ where
         store.dat_hoan_tat_cay(yc.file_boot.len());
         return Ok(KetQuaMedia::sidecar(mount, yc.file_boot.len()));
     }
+    store.ghi_log(format!(
+        "layout: {} table, {} DATA, label {}, {} boot file(s)",
+        yc.table,
+        yc.determine_form_data,
+        yc.label_data,
+        yc.file_boot.len()
+    ));
     let mut theo_doi = JobTheoDoi::moi(store);
     let kq = mediapipe::create_media(device, &yc.as_borrowed(), &mut theo_doi);
     match &kq {
@@ -931,6 +963,7 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
         // "Queued 0.0%" va nut Stop bi khoa. Danh dau running truoc, roi moi
         // khoa volume/mo handle.
         store.dat_dang_chay();
+        store.ghi_log(format!("target: {} ({} bytes)", yc.device, yc.total_byte));
         eprintln!("[job] write start: {}", yc.device);
         if store.bi_huy() {
             store.dat_huy();
@@ -1047,6 +1080,7 @@ where
 {
     std::thread::spawn(move || {
         store.dat_dang_chay();
+        store.ghi_log("building media files...".to_string());
         let files = match nguon() {
             Ok(f) => f,
             Err(e) => {
@@ -1058,6 +1092,11 @@ where
                 return;
             }
         };
+        store.ghi_log(format!(
+            "media tree: {} file(s) -> {}",
+            files.len(),
+            out_dir.display()
+        ));
         let kq = crate::assetsdir::write_tree_theo_doi(&files, &out_dir, |da, tong| {
             store.dat_tien_do_cay(da, tong);
             store.bi_huy()
@@ -1308,6 +1347,18 @@ mod tests {
         assert!((j.part_tram - 100.0).abs() < 0.001);
         assert_eq!(j.ket_qua.as_ref().unwrap().so_file, 1);
         assert!(j.loi.is_none());
+        // Nhật ký phải có chi tiết layout/kết quả, không chỉ hai dòng trạng thái.
+        assert!(
+            j.log.iter().any(|l| l.starts_with("layout:")),
+            "thieu dong layout: {:?}",
+            j.log
+        );
+        assert!(
+            j.log.iter().any(|l| l.starts_with("result:")),
+            "thieu dong result: {:?}",
+            j.log
+        );
+        assert_eq!(j.log.last().map(String::as_str), Some("done"));
         // MBR signature — chứng minh `create_media` thật sự chạy.
         assert_eq!([disk.b[510], disk.b[511]], [0x55, 0xAA]);
     }
@@ -1352,6 +1403,12 @@ mod tests {
         assert!((j.part_tram - 100.0).abs() < 0.001);
         assert!(out.join("EFI/BOOT/BOOTX64.EFI").is_file());
         assert!(out.join("boot/grub/grub.cfg").is_file());
+        assert!(
+            j.log.iter().any(|l| l.starts_with("media tree:")),
+            "thieu dong media tree: {:?}",
+            j.log
+        );
+        assert_eq!(j.log.last().map(String::as_str), Some("done: 2 files"));
         let _ = std::fs::remove_dir_all(&out);
     }
 

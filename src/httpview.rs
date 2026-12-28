@@ -3439,6 +3439,19 @@ mod tests {
             h.contains("data-i18n=\"step_build\""),
             "thieu ten buoc build"
         );
+        // Trang thai gon (khong lap stage/state/detail), log chi tiet, khoi phuc
+        // job sau F5, va tu lam moi danh sach thiet bi dinh ky.
+        assert!(js.contains("function jobStatusText"), "thieu jobStatusText");
+        assert!(js.contains("function restoreJobSnapshot"), "thieu restoreJobSnapshot");
+        assert!(js.contains("j('GET', '/api/job')"), "thieu loi goi /api/job");
+        assert!(js.contains("function startDevPoll"), "thieu polling thiet bi");
+        assert!(js.contains("function stopDevPoll"), "thieu dung polling thiet bi");
+        assert!(js.contains("visibilitychange"), "thieu visibilitychange");
+        assert!(
+            js.contains("await loadDevices({ silent: true })"),
+            "poll thiet bi phai chay nen (silent)"
+        );
+        assert!(js.contains("logEl.scrollTop = logEl.scrollHeight"), "log phai cuon xuong cuoi");
     }
 
     // ---- OD-190: man hinh dang nhap ----

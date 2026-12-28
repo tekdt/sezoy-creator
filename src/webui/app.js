@@ -96,7 +96,12 @@ async function refreshStatus() {
   // ngay khi đã đăng nhập, tải MỘT lần danh sách child token
   // (kèm trạng thái bind + quota) để đổ dropdown bước 4 và hiện số thiết
   // bị còn tạo được trong menu Account — không chờ tới lúc ghi đĩa.
-  if (isSignedIn()) void loadChildTokens();
+  if (isSignedIn()) {
+    void loadChildTokens();
+    startDevPoll();
+  } else {
+    stopDevPoll();
+  }
   return v;
 }
 
@@ -394,9 +399,16 @@ function wireRemoteTabs() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopRemotePoll();
-    } else if (remoteTabOpen && isSignedIn()) {
-      void loadChildTokens({ silent: true });
-      startRemotePoll();
+      stopDevPoll();
+    } else {
+      if (isSignedIn()) {
+        void loadDevices({ silent: true });
+        startDevPoll();
+      }
+      if (remoteTabOpen && isSignedIn()) {
+        void loadChildTokens({ silent: true });
+        startRemotePoll();
+      }
     }
   });
   renderRemote();
@@ -482,12 +494,13 @@ function targetFor(arch) {
   return hit ? hit.id : null;
 }
 
-// Buoc xong khi co du dieu kien; buoc 4 khong "done" ma la "active" khi chua chay.
+// Buoc xong khi co du dieu kien; buoc 4 "done" khi job gan nhat da hoan tat
+// (ke ca sau khi F5 khoi phuc job), con khi dang chay thi la "active".
 function stepDone(n) {
   if (n === 1) return !!S.selectedId;
   if (n === 2) return S.mediaOk;
   if (n === 3) return S.confirmed;
-  return false;
+  return !!(lastJob && lastJob.state === 'done');
 }
 // Buoc n "mo" khi moi buoc truoc deu done.
 function stepUnlocked(n) {
@@ -521,7 +534,9 @@ function renderSteps() {
     const n = Number(li.dataset.step);
     let st;
     if (stepDone(n)) st = 'done';
+    else if (n === 4 && jobActive(lastJob)) st = 'active';
     else if (n === S.step && stepUnlocked(n)) st = 'active';
+    else if (n === 4 && S.step === 4) st = 'active'; // khoi phuc job ket thuc (huy/loi)
     else if (stepUnlocked(n)) st = 'pending';       // mo, chua chon
     else st = 'locked';
     li.dataset.state = st;
@@ -651,13 +666,66 @@ function deviceMeta(d) {
   return parts.join(' · ');
 }
 
-async function loadDevices() {
+// Poll /api/devices dinh ky de tu nhan USB cam moi (Windows + Linux: server
+// enumerator lai thiet bi moi request /api/devices). Dung chung mot duong
+// cho ca hai HDH, khong watcher chi-Windows.
+const DEV_POLL_MS = 2500;
+let devPollTimer = null;
+let devReqSeq = 0;
+let devSig = '';
+function deviceSignature(devs) {
+  return JSON.stringify((devs || []).map(d => [
+    d.id, d.path, d.size, d.vendor, d.model, d.serial, d.removable,
+    d.system_disk, d.verdict, d.selectable, d.table_kind, d.sidecar_mount, d.name
+  ]));
+}
+// `opts.silent`: goi tu poll nen — loi mang tam thoi thi giu nguyen danh sach
+// cu (khong nhay "No device detected"), danh sach khong doi thi khong ve lai
+// DOM (khong mat focus/lua chon).
+async function loadDevices(opts) {
+  const silent = !!(opts && opts.silent);
+  const seq = ++devReqSeq;
   const [s, v] = await j('GET', '/api/devices');
+  if (seq !== devReqSeq) return;
+  if (isFail(s)) {
+    if (silent) return;
+    const list = $('devlist'); if (!list) return;
+    list.innerHTML = '';
+    S.devices = [];
+    $('devsum').textContent = t('devices_empty');
+    return;
+  }
   const list = $('devlist'); if (!list) return;
+  const devs = v.devices || [];
+  // Khoi phuc lua chon tu server (sau F5 / refresh trang).
+  if (!S.selectedId && v.selected) {
+    const cur = devs.find(x => x.id === v.selected);
+    if (cur) { S.selectedId = cur.id; S.selected = cur; }
+  }
+  const sig = deviceSignature(devs);
+  if (silent && sig === devSig) return;
+  devSig = sig;
   list.innerHTML = '';
-  S.devices = v.devices || [];
-  if (isFail(s) || S.devices.length === 0) { $('devsum').textContent = t('devices_empty'); return; }
+  S.devices = devs;
+  if (S.devices.length === 0) {
+    if (S.selectedId) { S.selectedId = null; S.selected = null; invalidateConfirm(); }
+    $('devsum').textContent = t('devices_empty');
+    $('devdetail').textContent = '';
+    renderSteps();
+    return;
+  }
   $('devsum').textContent = t('devices_count').replace('{n}', S.devices.length);
+  // Dia da chon bien mat (vd vua ghi lai bang phan vung => id doi) thi bo
+  // chon va bo tick xac nhan; nguoi dung chon lai tu danh sach moi.
+  if (S.selectedId && !S.devices.some(x => x.id === S.selectedId)) {
+    S.selectedId = null;
+    S.selected = null;
+    invalidateConfirm();
+  } else if (S.selectedId) {
+    // Dia con do nhung thuoc tinh co the da doi (bang phan vung/size sau khi
+    // ghi) => lay ban moi de buoc 2/3/3-summary khong dung snapshot cu.
+    S.selected = S.devices.find(x => x.id === S.selectedId) || S.selected;
+  }
   S.devices.forEach(d => {
     // chi chan khi assess ket luan Impossible. Dia he thong co
     // volume de ghi ke la HOP LE (che do `sidecar`).
@@ -682,8 +750,26 @@ async function loadDevices() {
     });
     const li = document.createElement('li'); li.appendChild(btn); list.appendChild(li);
   });
-  if (S.selectedId) { const cur = S.devices.find(x => x.id === S.selectedId); if (cur) $('devdetail').textContent = deviceMeta(cur); }
+  if (S.selectedId) { const cur = S.devices.find(x => x.id === S.selectedId); $('devdetail').textContent = cur ? deviceMeta(cur) : ''; }
   renderSteps();
+}
+function stopDevPoll() { if (devPollTimer) { clearTimeout(devPollTimer); devPollTimer = null; } }
+function startDevPoll() {
+  stopDevPoll();
+  if (!isSignedIn() || !$('devlist')) return;
+  devPollTimer = setTimeout(async () => {
+    devPollTimer = null;
+    try {
+      // Dang ghi dia hoac tab an: khong quet dia (tranh nhieu + khong lam mat
+      // danh sach trong luc kernel dang lock volume).
+      if (!document.hidden && isSignedIn() && !jobActive(lastJob)) {
+        await loadDevices({ silent: true });
+      }
+    } finally {
+      // Tab an giua luc dang quet: visibilitychange se khoi dong lai khi hien.
+      if (!document.hidden) startDevPoll();
+    }
+  }, DEV_POLL_MS);
 }
 
 /* ---------- buoc 2: media ---------- */
@@ -882,6 +968,16 @@ function setControlsLocked(lock) {
     }
   }
 }
+// Dong trang thai ngan tren thanh tien trinh: KHONG lap stage/state/detail
+// (truoc day done => "Done: Done 100.0%, done"); log chi nam trong khung log.
+function jobStatusText(job) {
+  const pct = jobPct(job.progress).toFixed(1) + '%';
+  const st = t('job_stage_' + job.stage), rs = t('job_state_' + job.state);
+  if (job.state === 'done') return t('job_state_done') + ' ' + pct;
+  if (job.state === 'cancelled') return t('job_state_cancelled') + ' ' + pct;
+  if (job.state === 'error') return t('job_state_error') + ' ' + pct + (job.error ? (': ' + job.error) : '');
+  return (st && rs && st !== rs ? st + ': ' + rs : (st || rs)) + ' ' + pct;
+}
 function renderJob() {
   if (!jtext()) return;
   const job = lastJob;
@@ -894,15 +990,24 @@ function renderJob() {
   }
   setControlsLocked(active);
   if (!job) { jtext().textContent = t('job_no_job'); jbar().value = 0; jlog().textContent = ''; return; }
-  const st = t('job_stage_' + job.stage), rs = t('job_state_' + job.state);
-  jtext().textContent = st + ': ' + rs + ' ' + jobPct(job.progress).toFixed(1) + '%' + (job.detail ? (', ' + job.detail) : '');
+  jtext().textContent = jobStatusText(job);
   jbar().value = jobPct(job.progress);
-  jlog().textContent = (job.log || []).slice(-40).join('\n') + (job.error ? ('\n' + t('err_prefix') + ': ' + job.error) : '');
+  const lines = (job.log || []).slice();
+  if (job.error && !lines.some(l => l.indexOf(job.error) >= 0)) lines.push(t('err_prefix') + ': ' + job.error);
+  const logEl = jlog();
+  logEl.textContent = lines.join('\n');
+  logEl.scrollTop = logEl.scrollHeight;
   // buoc 4 "done" khi job xong => 4 xanh
   const st4 = document.querySelector('.step[data-step="4"]');
   if (st4) {
-    if (job.state === 'done') st4.dataset.state = 'done';
-    else if (active) st4.dataset.state = 'active';
+    if (job.state === 'done') {
+      st4.dataset.state = 'done';
+      st4.classList.remove('is-locked', 'is-active');
+    } else if (active) {
+      st4.dataset.state = 'active';
+      st4.classList.remove('is-locked');
+      st4.classList.add('is-active');
+    }
   }
 }
 function stopJobPoll() { if (jTimer) { clearTimeout(jTimer); jTimer = null; } }
@@ -926,11 +1031,40 @@ async function pollJob() {
   let v = null;
   txt.split('\n').forEach(l => { if (l.indexOf('data:') === 0) { try { v = JSON.parse(l.slice(5).trim()); } catch (e) { } } });
   if (!v) { if (jobActive(lastJob)) jTimer = setTimeout(pollJob, 1000); return; }
+  const wasActive = jobActive(lastJob);
   lastJob = v.job || null;
   renderJob();
   // `queued` cung phai poll tiep (xem jobActive).
-  if (!jobActive(lastJob)) { stopJobPoll(); return; }
+  if (!jobActive(lastJob)) {
+    stopJobPoll();
+    if (wasActive) void onJobFinished();
+    return;
+  }
   jTimer = setTimeout(pollJob, 500);
+}
+// Job vua ket thuc: lam moi danh sach dia (bang phan vung moi => id moi),
+// child token (vua tao token moi), roi ve lai buoc 4/log de trang thai dung
+// ca khi nguoi dung F5.
+async function onJobFinished() {
+  if (!lastJob) return;
+  if (lastJob.state === 'done') void loadChildTokens({ silent: true });
+  await loadDevices();
+  if (lastJob) {
+    renderSteps();
+    renderJob();
+  }
+}
+// Khoi phuc job gan nhat tu server khi tai lai trang (F5): neu job dang chay
+// thi poll tiep; neu da xong thi mo thang buoc 4 voi trang thai + log day du.
+async function restoreJobSnapshot() {
+  const [s, v] = await j('GET', '/api/job');
+  if (isFail(s) || !v || !v.job) return;
+  if (jobActive(lastJob)) return;
+  lastJob = v.job;
+  S.step = 4;
+  renderSteps();
+  renderJob();
+  if (jobActive(lastJob)) startJobPoll();
 }
 // Tra nut ve trang thai "chua chay" sau khi job/start bi tu choi.
 function restoreJobButtons() {
@@ -1082,4 +1216,6 @@ loadDevices();
 loadMediaTargets();
 renderSteps();
 renderJob();  // buoc 4 chua chay job
+void restoreJobSnapshot();  // F5: khoi phuc job da xong/dang chay + mo buoc 4
 refreshStatus();  // quyet dinh hien login hay wizard => hien trang thai job thay vi de trong
+startDevPoll();  // tu nhan USB cam moi, khong can F5

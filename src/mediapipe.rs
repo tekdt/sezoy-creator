@@ -208,6 +208,16 @@ where
                 ),
             })?;
     let data_bytes = data_n * ss;
+    chay.ghi_chu(format!(
+        "layout: {} table, ESP {} bytes @ {}, DATA {} bytes @ {}, {} sector(s) x {} B",
+        yeu_require.table,
+        esp_n * ss,
+        esp_lba * ss,
+        data_bytes,
+        data_lba * ss,
+        n_sector,
+        ss
+    ))?;
     chay.finish_phase()?;
 
     // ---------- 2. Khoá volume (do tầng trên làm) ----------
@@ -257,6 +267,10 @@ where
         }
     })?;
     let (so_file, byte_boot) = (yeu_require.file_boot.len(), fat_img.len() as u64);
+    chay.ghi_chu(format!(
+        "boot files: {} file(s), FAT16 image {} bytes",
+        so_file, byte_boot
+    ))?;
     chay.finish_phase()?;
     chay.enter(GiaiDoan::GhiNoiDungBoot)?;
     {
@@ -274,6 +288,11 @@ where
     // MBR: `core.img` vào "MBR gap" (LBA 1..2047), `boot.img` 440 B vào LBA 0.
     // GPT: phân vùng BIOS Boot riêng do `write_gpt` tạo — nhúng ở đó (chưa nối).
     if let (Some(core), Some(boot440)) = (yeu_require.core_img, yeu_require.boot_img_440) {
+        chay.ghi_chu(format!(
+            "GRUB BIOS: core.img {} bytes, boot.img 440 B, {} table",
+            core.len(),
+            yeu_require.table
+        ))?;
         match yeu_require.table {
             TableKind::Mbr => nhung_grub_bios_mbr(device, core, boot440, ss)?,
             TableKind::Gpt if bios_lba != 0 => {
@@ -281,11 +300,20 @@ where
             }
             _ => {}
         }
+    } else {
+        chay.ghi_chu("GRUB BIOS: skipped (no core.img)")?;
     }
     chay.finish_phase()?;
 
     // ---------- 8. Định dạng DATA — DISPATCH theo lựa chọn ----------
     chay.enter(GiaiDoan::DinhDangData)?;
+    chay.ghi_chu(format!(
+        "data: {} bytes @ {}, {}, label {}",
+        data_bytes,
+        data_lba * ss,
+        yeu_require.determine_form_data,
+        yeu_require.label_data
+    ))?;
     determine_form_region(
         device,
         data_lba * ss,
@@ -321,6 +349,9 @@ where
                 esp_lba * ss,
                 data_lba * ss,
             );
+            if !report_ky_tu.trim().is_empty() {
+                chay.ghi_chu(format!("drive letter: {}", report_ky_tu.trim()))?;
+            }
         }
     }
     chay.finish_phase()?;
