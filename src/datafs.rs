@@ -256,9 +256,18 @@ pub fn format_partition<D: Write + Seek + std::io::Read>(
                 .map(|_| ())
                 .map_err(|e| DataFsError::DinhDang(e.to_string()))
         }
-        DataFs::Ntfs => crate::ntfs::format(f, offset, bytes, label, 0x5345_5A4F_0000_0001, 0)
-            .map(|_| ())
-            .map_err(|e| DataFsError::DinhDang(e.to_string())),
+        DataFs::Ntfs => {
+            // FILETIME: 100-nanosecond intervals since 1601-01-01 00:00:00 UTC.
+            // Epoch offset = 11644473600 s (1601 → 1970).
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let filetime = (now_secs + 11644473600) * 10_000_000;
+            crate::ntfs::format(f, offset, bytes, label, 0x5345_5A4F_0000_0001, filetime)
+                .map(|_| ())
+                .map_err(|e| DataFsError::DinhDang(e.to_string()))
+        }
         DataFs::Apfs => Err(DataFsError::ChuaCaiDat("apfs")),
         DataFs::HfsPlus => crate::hfsplus::format(f, offset, bytes, label, 0)
             .map(|_| ())
