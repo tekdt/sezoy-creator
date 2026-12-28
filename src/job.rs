@@ -370,6 +370,24 @@ impl YeuCauOwned {
     }
 }
 
+/// Bọc handle thiết bị thô bằng [`crate::devicebuf::ThietBiDem`] trước khi ghi.
+///
+/// `CH-1425`: đường GUI mở `\\.\PhysicalDriveN` bằng `File` rồi đưa thẳng cho
+/// `create_media`; thiếu lớp bọc thì `fatfs::format_volume` (DATA FAT32) ghi
+/// lẻ từng mảnh và Windows trả `os error 87` (parameter incorrect).
+fn boc_thiet_bi_ghi<D: Read + Write + Seek>(
+    f: D,
+    yc: &YeuCauOwned,
+) -> Result<crate::devicebuf::ThietBiDem<D>, String> {
+    let ss = if yc.sector_size == 0 {
+        crate::sector::SectorSize::S512
+    } else {
+        crate::sector::SectorSize::tu_u64(yc.sector_size)
+            .map_err(|e| format!("invalid sector size {}: {e}", yc.sector_size))?
+    };
+    Ok(crate::devicebuf::ThietBiDem::moi(f, yc.total_byte, ss))
+}
+
 /// **Chạy một job ghi đĩa trên thiết bị đã mở** — gọi `create_media`, ghi mọi
 /// tiến độ vào `store`, và đặt trạng thái cuối (`HoanTat`/`HuyBo`/`Loi`).
 ///
@@ -1012,9 +1030,24 @@ pub fn start_write_job(store: JobStore, yc: YeuCauOwned) -> std::thread::JoinHan
             .write(true)
             .open(&yc.device)
         {
-            Ok(mut f) => {
+            Ok(f) => {
+                // `CH-1425`: bọc handle thô bằng `ThietBiDem` như đường CLI
+                // `build-media` đã làm. Windows từ chối `WriteFile` trên
+                // `\\.\PhysicalDriveN` nếu vị trí/độ dài không can sector
+                // (`os error 87`); `fatfs::format_volume` (DATA FAT32) ghi
+                // từng mảnh lẻ nên thiếu lớp bọc này thì format FAT32 hỏng.
+                let mut d = match boc_thiet_bi_ghi(f, &yc) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        store.dat_loi(&e);
+                        return;
+                    }
+                };
                 // `chay_ghi_dia` đã tự đặt trạng thái cuối.
-                let _ = chay_ghi_dia(&store, &mut f, &yc);
+                let _ = chay_ghi_dia(&store, &mut d, &yc);
+                let _ = d.flush();
+                let f = d.into_inside();
+                let _ = f.sync_all();
             }
             Err(e) => {
                 store.dat_dang_chay();
@@ -1609,5 +1642,72 @@ mod tests {
         assert!(!TrangThaiJob::DangChay.ket_thuc());
         assert_eq!(CheDo::GhiDia.ma(), "ghi-dia");
         assert_eq!(CheDo::CayFile.ma(), "cay-file");
+    }
+
+    /// Handle thô mô phỏng `\\.\PhysicalDriveN`: từ chối ghi lệch sector 512
+    /// (`os error 87`) như Windows thật.
+    struct DiaThoCanSector(DiaGia);
+
+    impl Read for DiaThoCanSector {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for DiaThoCanSector {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.pos % 512 != 0 || buf.len() % 512 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "os error 87",
+                ));
+            }
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Seek for DiaThoCanSector {
+        fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(from)
+        }
+    }
+
+    /// `CH-1425`: đường GUI phải bọc handle thô bằng `ThietBiDem` trước khi
+    /// gọi `create_media`; thiếu lớp bọc thì DATA FAT32 hỏng ở `os error 87`.
+    #[test]
+    fn duong_gui_boc_thiet_bi_dem_de_format_fat32_khong_loi_87() {
+        let yc = yeu_cau("\\\\.\\PhysicalDrive9", 256 * 1024 * 1024);
+
+        // Không bọc: `fatfs::format_volume` ghi lẻ nên handle thô từ chối.
+        let s0 = JobStore::moi(CheDo::GhiDia);
+        let mut tho = DiaThoCanSector(DiaGia::moi(256 * 1024 * 1024));
+        let e = chay_ghi_dia(&s0, &mut tho, &yc).unwrap_err();
+        assert!(e.to_string().contains("87"), "phai tai hien os error 87: {e}");
+
+        // Qua `boc_thiet_bi_ghi` (đúng đường `start_write_job` dùng): thành công.
+        let s = JobStore::moi(CheDo::GhiDia);
+        let mut d = boc_thiet_bi_ghi(DiaThoCanSector(DiaGia::moi(256 * 1024 * 1024)), &yc)
+            .expect("boc thiet bi");
+        let kq = chay_ghi_dia(&s, &mut d, &yc);
+        assert!(kq.is_ok(), "{kq:?}");
+        d.flush().unwrap();
+        let raw = d.into_inside();
+        assert_eq!(s.snapshot().trang_thai, TrangThaiJob::HoanTat);
+        let img = raw.0.b;
+        assert_eq!([img[510], img[511]], [0x55, 0xAA], "MBR signature");
+        let data_off = kq.unwrap().data_offset as usize;
+        assert_eq!(
+            &img[data_off + 510..data_off + 512],
+            &[0x55, 0xAA],
+            "DATA FAT32 boot sector phai co chu ky 55AA"
+        );
+        let bytes_per_sector = u16::from_le_bytes([
+            img[data_off + 11],
+            img[data_off + 12],
+        ]);
+        assert_eq!(bytes_per_sector, 512, "BPB FAT32 phai ghi 512 B/sector");
     }
 }
