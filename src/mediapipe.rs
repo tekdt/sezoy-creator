@@ -842,7 +842,8 @@ fn determine_form_region<D: Read + Write + Seek>(
         GiaiDoan::DinhDangData
     };
     let mut region = VungPhanVung::new(&mut *d, offset, bytes).map_err(|e| error_io(g, e))?;
-    datafs::format(&mut region, 0, bytes, fs, label).map_err(|e| WorkflowError::GiaiDoanThatBai {
+    datafs::format_partition(&mut region, 0, offset, bytes, fs, label)
+        .map_err(|e| WorkflowError::GiaiDoanThatBai {
         phase: g,
         reason_do: e.to_string(),
     })

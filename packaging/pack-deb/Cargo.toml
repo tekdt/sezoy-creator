@@ -1,6 +1,6 @@
 [package]
 name = "pack-deb"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Dong goi binary thanh goi .deb (thuan Rust, khong can dpkg-deb/ar)"

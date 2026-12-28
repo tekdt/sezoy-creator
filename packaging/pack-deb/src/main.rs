@@ -356,7 +356,7 @@ mod tests {
     fn control_text_has_all_fields() {
         let c = control_text(
             "sezoy-creator",
-            "0.1.0",
+            "0.1.1",
             "amd64",
             "SEZOY <noreply@tekdt.io>",
             "utils",

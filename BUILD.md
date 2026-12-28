@@ -104,9 +104,9 @@ Gói gồm `debian-binary` + `control.tar.gz` (`./control`, `./md5sums`) +
 ## 5. Cài và kiểm tra
 
 ```sh
-sudo dpkg -i sezoy-creator_0.1.0_amd64.deb
+sudo dpkg -i sezoy-creator_0.1.1_amd64.deb
 sezoy-creator help            # hoặc: sezoy-creator serve --base-url ... --label ... --out-dir ... --resource-id ...
-dpkg -c sezoy-creator_0.1.0_amd64.deb   # xem nội dung
+dpkg -c sezoy-creator_0.1.1_amd64.deb   # xem nội dung
 ```
 
 Với binary musl thô (không cài), chỉ cần `chmod +x` rồi chạy.

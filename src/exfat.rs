@@ -214,12 +214,14 @@ pub fn checksum_upcase(b: &[u8]) -> u32 {
 /// > to 0060h) have identity mappings. The subsequent characters, 0061h through
 /// > 0063h, map to characters 0041h through 0043h, respectively."*
 ///
-/// ⇒ Bảng là **dãy u16 phẳng**, trong đó:
-/// * `0xFFFF` (danh tính) theo sau bởi **số lượng** ký tự ánh xạ chính nó;
-/// * mọi `u16` khác là một cặp **(nguồn, đích)** ánh xạ.
+/// ⇒ Bảng là **dãy u16 phẳng theo thứ tự chỉ số Unicode tăng dần**, trong đó:
+/// * `0xFFFF` theo sau bởi **số lượng** ký tự ánh xạ chính nó;
+/// * mỗi `u16` khác là **giá trị đích cho ký tự nguồn kế tiếp theo thứ tự**.
 ///
-/// ⚠️ Bản trước tôi bịa ra `0x8000 | (n-1)` — **không có trong đặc tả**. Đó là
-/// lý do Windows không nhận volume dù mọi checksum đều khớp.
+/// ⚠️ Không chèn mã nguồn vào bảng: sau `FFFFh, 0061h`, phải ghi liên tiếp
+/// `0041h, 0042h, ...`, không ghi `0061h, 0041h, 0062h, 0042h, ...`. Nếu ghi
+/// theo cặp nguồn–đích, driver giải mã sai toàn bộ ánh xạ bắt buộc cho
+/// `a`–`z` và mount volume dưới dạng read-only dù checksum khớp byte đã ghi.
 pub fn table_upcase() -> Vec<u8> {
     let mut w: Vec<u16> = Vec::new();
 
@@ -227,9 +229,9 @@ pub fn table_upcase() -> Vec<u8> {
     w.push(0xFFFF);
     w.push(0x0061);
 
-    // 'a'..='z' (0x61..0x7A) -> 'A'..'Z' (0x41..0x5A): 26 cap (nguon, dich).
+    // Gia tri dich cho 'a'..='z' (0x61..0x7A): 'A'..'Z' (0x41..0x5A).
+    // Chi ghi gia tri dich; chi so nguon duoc suy ra tu vi tri tiep theo.
     for k in 0..26u16 {
-        w.push(0x0061 + k);
         w.push(0x0041 + k);
     }
 
@@ -290,8 +292,29 @@ pub fn format<D: Write + Seek>(
     bytes: u64,
     serial: u32,
 ) -> Result<BoCuc, ExfatError> {
+    format_partition(f, offset, offset, bytes, serial)
+}
+
+/// Định dạng volume exFAT qua cửa sổ truy cập `offset`, nhưng ghi
+/// `partition_offset` thật vào trường `PartitionOffset` của boot sector.
+///
+/// Hai giá trị này có thể khác nhau khi `f` là một cửa sổ phân vùng đã tự dịch
+/// seek về đầu phân vùng: khi đó seek ghi dùng offset cục bộ `0`, còn BPB vẫn
+/// phải chứa LBA thật của phân vùng trên đĩa.
+pub fn format_partition<D: Write + Seek>(
+    f: &mut D,
+    offset: u64,
+    partition_offset: u64,
+    bytes: u64,
+    serial: u32,
+) -> Result<BoCuc, ExfatError> {
     let bc = compute_layout(bytes, SECTOR)?;
     let ss = SECTOR;
+    if partition_offset % ss != 0 {
+        return Err(ExfatError::HinhHocKhongHopLe(format!(
+            "partition offset {partition_offset} khong chia het sector {ss}"
+        )));
+    }
     let spc = 1u64 << bc.cluster_shift;
 
     // ---------- 1. Boot sector (sector 0) ----------
@@ -299,7 +322,7 @@ pub fn format<D: Write + Seek>(
     boot[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]); // JumpBoot
     boot[3..11].copy_from_slice(b"EXFAT   "); // FileSystemName
     // 11..64 MustBeZero (da 0).
-    boot[64..72].copy_from_slice(&(offset / ss).to_le_bytes()); // PartitionOffset
+    boot[64..72].copy_from_slice(&(partition_offset / ss).to_le_bytes()); // PartitionOffset
     boot[72..80].copy_from_slice(&bc.volume_length.to_le_bytes());
     boot[80..84].copy_from_slice(&bc.fat_offset.to_le_bytes());
     boot[84..88].copy_from_slice(&bc.fat_length.to_le_bytes());
@@ -526,28 +549,27 @@ mod tests {
 
     /// Bang upcase NEN: giai ma roi kiem anh xa.
     ///
-    /// Ban dau test nay doc bang nhu mang phang ⇒ sai vi bang da chuyen sang
-    /// dinh dang NEN cua dac ta. Test dung phai **giai ma** truoc.
+    /// Dinh dang nen la day gia tri dich theo chi so nguon tang dan: `FFFF`
+    /// ke tiep la so luong danh tinh, moi u16 khac la gia tri dich cho ky tu
+    /// nguon ke tiep. Test nay gianh rieng viec khong duoc chen ma nguon
+    /// `61..7A` vao bang.
     #[test]
     fn upcase_anh_far_build() {
         let u = table_upcase();
-        // Giai ma theo dung dac ta: `FFFF` => so luong danh tinh; con lai la
-        // tung cap (nguon, dich).
         let mut table: Vec<u16> = Vec::new();
         let mut i = 0usize;
         while i * 2 + 1 < u.len() {
             let v = u16::from_le_bytes([u[i * 2], u[i * 2 + 1]]);
             i += 1;
             if v == 0xFFFF {
+                assert!(i * 2 + 1 < u.len(), "FFFF phai co so luong danh tinh");
                 let n = u16::from_le_bytes([u[i * 2], u[i * 2 + 1]]) as usize;
                 i += 1;
                 for _ in 0..n {
                     table.push(table.len() as u16);
                 }
             } else {
-                let dich = u16::from_le_bytes([u[i * 2], u[i * 2 + 1]]);
-                i += 1;
-                table.push(dich);
+                table.push(v);
             }
         }
         assert_eq!(table.len(), UPCASE_ENTRIES, "phai phu het 0x0000..=0xFFFF");
@@ -555,8 +577,48 @@ mod tests {
         assert_eq!(table[b'z' as usize], b'Z' as u16);
         assert_eq!(table[b'A' as usize], b'A' as u16);
         assert_eq!(table[b'0' as usize], b'0' as u16);
-        // Bang NEN phai nho hon bang day du 128 KiB rat nhieu.
-        assert!(u.len() < 16 * 1024, "bang nen {} byte qua lon", u.len());
+        // 2 u16 mo dau + 26 gia tri dich + 2 u16 ket = 30 u16 = 60 byte.
+        assert_eq!(u.len(), 60, "bang nen dung phai co 60 byte");
+        assert_eq!(&u[0..4], &[0xFF, 0xFF, 0x61, 0x00]);
+        assert_eq!(&u[4..6], &[0x41, 0x00], "gia tri dich dau tien phai la 'A'");
+        assert_eq!(&u[54..56], &[0x5A, 0x00], "gia tri dich cuoi phai la 'Z'");
+        assert_eq!(&u[56..60], &[0xFF, 0xFF, 0x85, 0xFF]);
+    }
+
+    /// Format qua `format_partition` phai ghi PartitionOffset that vao BPB,
+    /// dong thoi ghi bang upcase nen dung va checksum khop bang da ghi.
+    #[test]
+    fn format_partition_ghi_dung_bpb_va_upcase() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+
+        const BYTES: usize = 8 * 1024 * 1024;
+        const PART_OFF: u64 = 1024 * 1024;
+        let mut cur = Cursor::new(vec![0u8; BYTES]);
+        let bc = format_partition(&mut cur, 0, PART_OFF, BYTES as u64, 0x5345_5A4F).unwrap();
+
+        let mut po = [0u8; 8];
+        cur.seek(SeekFrom::Start(64)).unwrap();
+        cur.read_exact(&mut po).unwrap();
+        assert_eq!(u64::from_le_bytes(po), PART_OFF / SECTOR);
+
+        let expected = table_upcase();
+        let mut stored = vec![0u8; expected.len()];
+        cur.seek(SeekFrom::Start(bc.byte_cluster(3))).unwrap();
+        cur.read_exact(&mut stored).unwrap();
+        assert_eq!(stored, expected);
+
+        let mut entry = [0u8; 32];
+        cur.seek(SeekFrom::Start(bc.byte_cluster(4) + 64)).unwrap();
+        cur.read_exact(&mut entry).unwrap();
+        assert_eq!(entry[0], 0x82);
+        assert_eq!(
+            u32::from_le_bytes(entry[4..8].try_into().unwrap()),
+            checksum_upcase(&expected)
+        );
+        assert_eq!(
+            u64::from_le_bytes(entry[24..32].try_into().unwrap()),
+            expected.len() as u64
+        );
     }
 
     /// Checksum boot **bo qua** byte 106,107,112 — doi chung khong doi ket qua.

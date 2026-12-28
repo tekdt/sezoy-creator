@@ -219,6 +219,21 @@ pub fn format<D: Write + Seek + std::io::Read>(
     fs: DataFs,
     label: &str,
 ) -> Result<(), DataFsError> {
+    format_partition(f, offset, offset, bytes, fs, label)
+}
+
+/// Như [`format`], nhưng tách offset seek cục bộ khỏi offset phân vùng thật.
+///
+/// Cần cho exFAT khi `f` là cửa sổ phân vùng: seek ghi bắt đầu tại `0` trong
+/// cửa sổ, trong khi BPB phải ghi LBA thật của phân vùng.
+pub fn format_partition<D: Write + Seek + std::io::Read>(
+    f: &mut D,
+    offset: u64,
+    partition_offset: u64,
+    bytes: u64,
+    fs: DataFs,
+    label: &str,
+) -> Result<(), DataFsError> {
     let (duoc, reason_do) = fs.co_the_write();
     if !duoc {
         return Err(DataFsError::KhongHoToNen {
@@ -228,7 +243,9 @@ pub fn format<D: Write + Seek + std::io::Read>(
     }
     match fs {
         DataFs::Raw => Ok(()),
-        DataFs::Exfat => crate::exfat::format(f, offset, bytes, 0x5345_5A4F)
+        DataFs::Exfat => {
+            crate::exfat::format_partition(f, offset, partition_offset, bytes, 0x5345_5A4F)
+        }
             .map(|_| ())
             .map_err(|e| DataFsError::DinhDang(e.to_string())),
         DataFs::Fat32 => determine_form_fat32(f, offset, bytes, label),
