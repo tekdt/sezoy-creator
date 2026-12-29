@@ -119,9 +119,14 @@ async function refreshStatus() {
   if (isFail(s)) return v;
   authState = v.state || 'idle';
   $('state').textContent = t('state_' + authState) || authState || '…';
-  $('state').className = 'pill ' + (authState === 'configured' ? 'ok' : authState === 'awaiting_approval' ? 'busy' : '');
+  // CH-1434: pill "ok" (xanh) khi da dang nhap (bat ky state nao trong isSignedIn),
+  // "busy" (vang) khi dang cho duyet, con lai (xam) khi chua dang nhap.
+  $('state').className = 'pill ' + (isSignedIn() ? 'ok' : authState === 'awaiting_approval' ? 'busy' : '');
   if (v.quota) { $('qtext').textContent = t('quota') + ' ' + (v.quota.remaining ?? '?') + '/' + (v.quota.limit ?? '?'); $('qbar').max = v.quota.limit || 1; $('qbar').value = v.quota.used || 0; }
   if (v.verification_uri && $('link')) { $('link').textContent = v.verification_uri; }
+  // CH-1434: an menu Account khi chua dang nhap (chi hien khi da co token).
+  const acctMenu = document.querySelector('.acct-menu');
+  if (acctMenu) acctMenu.hidden = !isSignedIn();
   renderAuth();
   // ngay khi đã đăng nhập, tải MỘT lần danh sách child token
   // (kèm trạng thái bind + quota) để đổ dropdown bước 4 và hiện số thiết
