@@ -61,16 +61,46 @@ function wireAuth() {
       try { localStorage.setItem('sezoy-remember', sv.checked ? '1' : '0'); } catch (e) { }
     });
   }
-  const submit = async (path, payload, clearId) => {
+  let authBusy = false;
+  const setAuthBusy = (btn, on) => {
+    authBusy = on;
+    const root = $('auth'); if (!root) return;
+    root.querySelectorAll('button, input').forEach(el => {
+      if (on) {
+        if (el.dataset.busyPrev === undefined) el.dataset.busyPrev = el.disabled ? '1' : '0';
+        el.disabled = true;
+        el.removeAttribute('aria-busy');
+      } else if (el.dataset.busyPrev !== undefined) {
+        el.disabled = el.dataset.busyPrev === '1';
+        delete el.dataset.busyPrev;
+      }
+    });
+    if (!btn) return;
+    btn.classList.toggle('is-loading', on);
+    if (on) {
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = t('btn_login_pending');
+    } else {
+      btn.removeAttribute('aria-busy');
+      const k = btn.getAttribute('data-i18n');
+      if (k) btn.textContent = t(k);
+    }
+  };
+  const submit = async (path, payload, clearId, btn) => {
+    if (authBusy) return;
     $('auth-msg').textContent = '';
-    const [s, v] = await j('POST', path, payload);
+    setAuthBusy(btn, true);
+    let s = 0, v = null;
+    try { [s, v] = await j('POST', path, payload); }
+    finally { setAuthBusy(btn, false); }
     if (clearId && $(clearId)) $(clearId).value = '';
     if (isFail(s)) { $('auth-msg').textContent = errLine(s, v); return; }
     await refreshStatus();
   };
+  const submitBtn = form => (form && form.querySelector('button[type=submit]')) || null;
   $('facc') && ($('facc').onsubmit = ev => {
     ev.preventDefault();
-    submit('/api/auth/login', { account: $('auth-acc').value, password: $('auth-pw').value, slug: $('auth-slug') ? $('auth-slug').value.trim() : '', save: $('auth-save').checked }, 'auth-pw');
+    submit('/api/auth/login', { account: $('auth-acc').value, password: $('auth-pw').value, slug: $('auth-slug') ? $('auth-slug').value.trim() : '', save: $('auth-save').checked }, 'auth-pw', submitBtn($('facc')));
   });
   // Tab parent token: doi truc tiep parent_token -> child -> (config o buoc sau).
   // Dung /api/auth/login voi token? Khong: token la parent san. Ta goi y qua
@@ -79,7 +109,7 @@ function wireAuth() {
   // token dung cung co che device/child o phan Account.
   $('ftok') && ($('ftok').onsubmit = ev => {
     ev.preventDefault();
-    submit('/api/auth/parent', { token: $('auth-tok').value, save: $('auth-save').checked }, 'auth-tok');
+    submit('/api/auth/parent', { token: $('auth-tok').value, save: $('auth-save').checked }, 'auth-tok', submitBtn($('ftok')));
   });
 }
 
@@ -422,7 +452,10 @@ function t(k, fallback) {
   return f[k] || b[k] || (fallback !== undefined ? fallback : k);
 }
 function applyI18n(root) {
-  (root || document).querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.getAttribute('data-i18n')); });
+  (root || document).querySelectorAll('[data-i18n]').forEach(el => {
+    if (el.classList && el.classList.contains('is-loading')) return;
+    el.textContent = t(el.getAttribute('data-i18n'));
+  });
 }
 
 async function j(method, path, body) {
@@ -984,6 +1017,13 @@ function applyJobPayload(v) {
   if (Array.isArray(v.log)) lastLog = v.log;
   else if (v.job && Array.isArray(v.job.log)) lastLog = v.job.log;
 }
+function setLogLines(logEl, lines) {
+  logEl.hidden = lines.length === 0;
+  const pane = logEl.closest('.apppane');
+  if (pane) pane.classList.toggle('has-log', lines.length > 0);
+  logEl.textContent = lines.join('\n');
+  logEl.scrollTop = logEl.scrollHeight;
+}
 function renderJob() {
   if (!jtext()) return;
   const job = lastJob;
@@ -999,19 +1039,14 @@ function renderJob() {
   if (!job) {
     jtext().textContent = t('job_no_job');
     jbar().value = 0;
-    const lines = (lastLog || []).slice();
-    logEl.hidden = lines.length === 0;
-    logEl.textContent = lines.join('\n');
-    logEl.scrollTop = logEl.scrollHeight;
+    setLogLines(logEl, (lastLog || []).slice());
     return;
   }
   jtext().textContent = jobStatusText(job);
   jbar().value = jobPct(job.progress);
   const lines = (lastLog && lastLog.length ? lastLog : (job.log || [])).slice();
   if (job.error && !lines.some(l => l.indexOf(job.error) >= 0)) lines.push(t('err_prefix') + ': ' + job.error);
-  logEl.hidden = lines.length === 0;
-  logEl.textContent = lines.join('\n');
-  logEl.scrollTop = logEl.scrollHeight;
+  setLogLines(logEl, lines);
   // buoc 4 "done" khi job xong => 4 xanh
   const st4 = document.querySelector('.step[data-step="4"]');
   if (st4) {

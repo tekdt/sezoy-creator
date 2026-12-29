@@ -3499,11 +3499,28 @@ mod tests {
             h.contains("id=\"jlog\" class=\"log\" hidden"),
             "khung log phai an khi chua co log"
         );
+        // `CH-1428`: khung log nam ngoai cac pane (sau stage, truoc footer) de
+        // sau khi tao xong van thay o buoc 1/2/3, khong chi o buoc 4.
+        let log_pos = h
+            .find("id=\"jlog\" class=\"log\" hidden")
+            .expect("thieu khung log");
+        assert!(
+            log_pos > h.find("</section>").expect("thieu dong stage"),
+            "khung log phai nam ngoai stage/pane"
+        );
+        assert!(
+            log_pos < h.find("<footer class=\"foot\">").expect("thieu footer"),
+            "khung log phai nam truoc footer"
+        );
         assert!(js.contains("function applyJobPayload"), "thieu applyJobPayload");
         assert!(js.contains("lastLog"), "thieu log phien o client");
         assert!(
             js.contains("logEl.hidden = lines.length === 0"),
             "khung log phai an khi rong"
+        );
+        assert!(
+            js.contains("classList.toggle('has-log'"),
+            "pane phai nhuong cho cho khung log khi hien"
         );
         assert!(js.contains("/api/job/start"), "thieu loi goi start");
         assert!(js.contains("/api/job/cancel"), "thieu loi goi cancel");
@@ -3575,6 +3592,28 @@ mod tests {
             h.contains("id=\"main\" class=\"wizard\" hidden"),
             "wizard phai an mac dinh"
         );
+        // `CH-1428`: bam dang nhap co phan hoi (spinner + chu dang nhap) va
+        // khoa nut/input trong luc cho SaaS de khong gui trung request.
+        let js = app_js();
+        let css = APP_CSS;
+        assert!(
+            js.contains("function setAuthBusy") || js.contains("const setAuthBusy"),
+            "thieu trang thai ban khi dang nhap"
+        );
+        assert!(
+            js.contains("btn_login_pending"),
+            "nut dang nhap phai doi chu khi dang cho"
+        );
+        assert!(
+            js.contains("is-loading"),
+            "nut dang nhap phai co hieu ung dang xu ly"
+        );
+        assert!(
+            js.contains("if (authBusy) return;"),
+            "phai chan submit lap khi request dang chay"
+        );
+        assert!(css.contains(".btn.is-loading::before"), "thieu spinner CSS");
+        assert!(css.contains(".btn:active:not(:disabled)"), "thieu phan hoi khi nhan nut");
     }
 
     /// Moi chuoi OD-190 phai co du en/cn/vi (khong ro ngon ngu).
@@ -3589,6 +3628,7 @@ mod tests {
             "auth_save_hint",
             "auth_save_warn",
             "btn_signout",
+            "btn_login_pending",
             // `CH-1245`: dropdown child token buoc 4 + hoi xoa phien khi dang xuat.
             "child_token_label",
             "child_token_new",

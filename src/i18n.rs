@@ -115,4 +115,25 @@ mod tests {
         assert!(is_supported("vi"));
         assert!(!is_supported("fr"));
     }
+
+    #[test]
+    fn signed_in_labels_do_not_expose_token_kind() {
+        // Nguoi dung dang nhap bang tai khoan/mat khau khong duoc thay chu
+        // "parent token"/"child token" trong nhan trang thai.
+        for (code, _) in LANGS {
+            let j = locale_json(code).unwrap();
+            let t = translations(j);
+            for key in [
+                "state_have_parent_token",
+                "state_have_child_token",
+                "state_configured",
+            ] {
+                let label = t[key].as_str().unwrap().to_lowercase();
+                assert!(
+                    !label.contains("token") && !label.contains("parent") && !label.contains("child"),
+                    "{code}.{key} lo loai token: {label}"
+                );
+            }
+        }
+    }
 }

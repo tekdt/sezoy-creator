@@ -91,7 +91,7 @@ img.brand-mark { background: none; object-fit: contain; }
 .apptab-label { font-weight: 650; font-size: 14px; }
 .apptab-sub { font-size: 12px; font-weight: 400; opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .apptab-badge { margin-left: 2px; min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--done); color: #fff; font-size: 12px; font-weight: 700; text-align: center; }
-.apppane { min-height: 0; display: grid; grid-template-rows: auto auto auto; align-content: start; gap: 10px; }
+.apppane { min-height: 0; display: grid; grid-template-rows: auto auto auto; align-content: start; gap: 10px; --log-max: clamp(96px, 24vh, 220px); }
 .apppane[hidden] { display: none !important; }
 .apppane--remote { grid-template-rows: auto auto minmax(0, 1fr); }
 .remote-bar { display: flex; align-items: center; gap: 10px; }
@@ -153,8 +153,10 @@ img.brand-mark { background: none; object-fit: contain; }
 .stage { position: relative; min-height: 0; }
 .pane { display: none; padding: 2px 2px 4px; }
 .pane:not([hidden]) { display: block; }
-/* Chi cuon BEN TRONG pane khi noi dung dai; trang van khong co thanh cuon. */
+/* Chi cuon BEN TRONG pane khi noi dung dai; trang van khong co thanh cuon.
+   Khi khung log dang hien, pane nhuong chieu cao cho log de footer khong bi day ra ngoai. */
 .pane { max-height: calc(100dvh - var(--topbar-h) - 210px); overflow: auto; }
+.apppane.has-log .pane { max-height: calc(100dvh - var(--topbar-h) - 210px - var(--log-max) - 10px); }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
 .hint { margin-top: 10px; }
@@ -189,9 +191,13 @@ img.brand-mark { background: none; object-fit: contain; }
 /* nut */
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
 .actions--center { justify-content: center; }
-.btn { font: inherit; font-weight: 600; padding: 8px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; transition: background var(--ease), border-color var(--ease), box-shadow var(--ease); }
+.btn { font: inherit; font-weight: 600; padding: 8px 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--surface); color: var(--fg); cursor: pointer; transition: background var(--ease), border-color var(--ease), box-shadow var(--ease), transform 80ms ease; }
 .btn:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
+.btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
+.btn.is-loading:disabled { opacity: .85; cursor: progress; }
+.btn.is-loading::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 7px; vertical-align: -2px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: btn-spin .7s linear infinite; }
+@keyframes btn-spin { to { transform: rotate(360deg); } }
 /* Khi job dang chay, moi input/select (tru #lang) bi khoa. */
 input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-allowed; }
 .acct-btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
@@ -215,7 +221,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-a
 .bar::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
 #pbar::-webkit-progress-value { background: var(--done); }
 #pbar::-moz-progress-bar { background: var(--done); }
-.log { margin: 10px 0 0; padding: 12px; min-height: 80px; max-height: 30vh; overflow: auto; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.log { margin: 0; padding: 12px; min-height: 80px; max-height: var(--log-max); overflow: auto; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
 /* Menu Account tren topbar: nut bam mo panel, khong chiem buoc 4. */
 .acct-menu { position: relative; }
 .acct-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); cursor: pointer; font: inherit; }
