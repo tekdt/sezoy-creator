@@ -29,6 +29,7 @@
     "remote_intro": "Các máy trong tài khoản SaaS của bạn. Danh sách tự làm mới khi tab này mở; máy được tính là đang kết nối nếu báo về trong 5 phút gần nhất.",
     "remote_refresh": "Làm mới",
     "remote_connected": "đang kết nối",
+    "remote_not_ready": "đang trực tuyến, chưa sẵn sàng kết nối",
     "remote_offline": "chưa kết nối",
     "remote_total": "máy",
     "remote_updated": "Cập nhật lúc",

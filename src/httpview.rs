@@ -631,6 +631,7 @@ impl<B: AuthBackend> HttpView<B> {
                         .map(|p| p.last_seen_at.clone())
                         .unwrap_or_else(|| t.last_seen_at.clone()),
                     "online": pres.map(|p| p.online).unwrap_or(false),
+                    "remote_ready": pres.map(|p| p.remote_ready).unwrap_or(false),
                     "reusable": reusable,
                 })
             })
@@ -2573,6 +2574,13 @@ mod tests {
                 && js.contains("remotePollDelayMs"),
             "js phai tu lam moi tab Remote + suy trang thai ket noi"
         );
+        // `CH-1431`: Connect chi bat khi remote_ready; online chi cho cham xanh.
+        assert!(
+            js.contains("function remoteReady")
+                && js.contains("conn.disabled = revoked || busy || !remoteReady(tok)")
+                && js.contains("t('remote_not_ready')"),
+            "nut Connect phai khoa khi chua remote_ready"
+        );
         assert!(
             js.contains("child_choice:"),
             "lua chon child token phai di len job/start"
@@ -3722,6 +3730,7 @@ mod tests {
             "remote_intro",
             "remote_refresh",
             "remote_connected",
+            "remote_not_ready",
             "remote_offline",
             "remote_total",
             "remote_updated",
@@ -3961,6 +3970,7 @@ mod tests {
             presence: Some(Ok(vec![crate::saas::ChildPresence {
                 child_token_id: "cid1".into(),
                 online: true,
+                remote_ready: false,
                 last_seen_at: "2027-01-18T10:00:00Z".into(),
             }])),
             ..Fake::default()
@@ -3975,6 +3985,8 @@ mod tests {
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
         let j = body_json(&r);
         assert_eq!(j["child_tokens"][0]["online"], true);
+        // `CH-1431`: online khong keo theo remote_ready (nut Connect khoa).
+        assert_eq!(j["child_tokens"][0]["remote_ready"], false);
         assert_eq!(j["child_tokens"][0]["last_seen_at"], "2027-01-18T10:00:00Z");
     }
 

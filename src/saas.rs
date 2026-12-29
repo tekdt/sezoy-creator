@@ -969,6 +969,7 @@ pub fn issue_vnc_ticket_client<T: Transport>(
 pub struct ChildPresence {
     pub child_token_id: String,
     pub online: bool,
+    pub remote_ready: bool,
     pub last_seen_at: String,
 }
 
@@ -997,6 +998,10 @@ pub fn parse_binary_heartbeat(status: u16, raw: &str) -> Result<Vec<ChildPresenc
             Some(ChildPresence {
                 child_token_id: id.to_string(),
                 online: r.get("online").and_then(Value::as_bool).unwrap_or(false),
+                remote_ready: r
+                    .get("remote_ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 last_seen_at: get_str(r, "last_seen_at").unwrap_or("").to_string(),
             })
         })
@@ -1883,7 +1888,7 @@ mod tests {
     fn binary_heartbeat_goi_dung_endpoint_va_parse() {
         let mut fake = Fake::new(vec![(
             200,
-            r#"{"status":"ok","server_time":"2027-01-18T10:00:00Z","child_tokens":[{"child_token_id":"c1","online":true,"last_seen_at":"2027-01-18T09:59:00Z"},{"child_token_id":"c2","online":false,"last_seen_at":""}]}"#
+            r#"{"status":"ok","server_time":"2027-01-18T10:00:00Z","child_tokens":[{"child_token_id":"c1","online":true,"remote_ready":true,"last_seen_at":"2027-01-18T09:59:00Z"},{"child_token_id":"c2","online":false,"last_seen_at":""}]}"#
                 .to_string(),
         )]);
         let rows = binary_heartbeat(
@@ -1894,7 +1899,9 @@ mod tests {
         .expect("parse ok");
         assert_eq!(rows.len(), 2);
         assert!(rows[0].online && rows[0].last_seen_at == "2027-01-18T09:59:00Z");
-        assert!(!rows[1].online && rows[1].last_seen_at.is_empty());
+        // `CH-1431`: remote_ready parse rieng; binary cu thieu field -> false.
+        assert!(rows[0].remote_ready);
+        assert!(!rows[1].online && !rows[1].remote_ready && rows[1].last_seen_at.is_empty());
         assert!(fake.calls.borrow()[0].contains("/api/creator/heartbeat"));
     }
 

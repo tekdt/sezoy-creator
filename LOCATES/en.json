@@ -29,6 +29,7 @@
     "remote_intro": "Machines from your SaaS account. The list refreshes automatically while this tab is open; a machine shows connected when it reported within the last 5 minutes.",
     "remote_refresh": "Refresh",
     "remote_connected": "connected",
+    "remote_not_ready": "online, not ready to connect yet",
     "remote_offline": "not connected",
     "remote_total": "machines",
     "remote_updated": "Updated",

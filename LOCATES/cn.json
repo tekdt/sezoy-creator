@@ -29,6 +29,7 @@
     "remote_intro": "来自您 SaaS 账户的机器。此标签页打开时列表自动刷新；最近 5 分钟内有上报的机器显示为已连接。",
     "remote_refresh": "刷新",
     "remote_connected": "已连接",
+    "remote_not_ready": "在线，尚未准备好连接",
     "remote_offline": "未连接",
     "remote_total": "台机器",
     "remote_updated": "更新时间",

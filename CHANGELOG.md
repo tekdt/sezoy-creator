@@ -16,6 +16,7 @@
 - The status pill now shows a plain `Signed in` label after signing in with an account and password instead of `Signed in (parent token)`.
 - The sign-in buttons now show a spinner and `Signing in...` text while the request is in flight, and the form controls are disabled until the response arrives so repeated clicks cannot send duplicate requests to the SaaS server.
 - Creating boot media now shows a toast notification in the bottom-right corner of the browser: green when the media is created successfully, red when the job fails, and yellow when it is cancelled. The toast dismisses itself after 5 seconds, can be closed by hand, and is translated in English, Vietnamese and Chinese.
+- On the Remote tab, a client machine now shows the green online dot as soon as it first reports, but the Connect button stays disabled until the machine is actually ready for a remote connection (after authentication, in WinPE or Windows). Until then the card says it is online but not ready to connect yet, instead of offering a Connect button that cannot work.
 
 ### Remote
 

@@ -234,6 +234,12 @@ function remoteOnline(tok) {
   if (isNaN(ts)) return false;
   return (Date.now() - ts) <= REMOTE_ONLINE_MS;
 }
+// San sang remote tach khoi online: chi khi binary bao remote_ready (poll
+// lenh da xac thuc o WinPE/Windows full) moi bat nut Connect. Cham xanh
+// van theo remoteOnline (online tu nhip bootloader dau tien).
+function remoteReady(tok) {
+  return !!tok && tok.status !== 'revoked' && tok.remote_ready === true;
+}
 function remoteSeenText(tok) {
   const raw = tok.last_seen_at || '';
   if (!raw) return t('remote_never_seen');
@@ -291,7 +297,7 @@ function renderRemote() {
     name.textContent = tok.label || tok.id;
     const st = document.createElement('span');
     st.className = 'remote-state';
-    st.textContent = revoked ? t('remote_status_revoked') : (on ? t('remote_connected') : t('remote_offline'));
+    st.textContent = revoked ? t('remote_status_revoked') : (!on ? t('remote_offline') : (remoteReady(tok) ? t('remote_connected') : t('remote_not_ready')));
     head.appendChild(dot); head.appendChild(name); head.appendChild(st);
     const meta = document.createElement('div');
     meta.className = 'remote-meta';
@@ -313,7 +319,7 @@ function renderRemote() {
     conn.type = 'button';
     conn.className = 'btn remote-connect';
     const busy = remoteConnecting.has(tok.id);
-    conn.disabled = revoked || busy;
+    conn.disabled = revoked || busy || !remoteReady(tok);
     conn.textContent = busy ? t('remote_connecting') : t('remote_connect');
     conn.setAttribute('aria-label', t('remote_connect') + ': ' + (tok.label || tok.id));
     conn.addEventListener('click', () => void connectRemote(tok.id, conn));
@@ -349,6 +355,8 @@ function renderRemote() {
    Loi hien o #remote-msg, khong nuot. */
 async function connectRemote(childTokenId, btn) {
   if (!childTokenId || remoteConnecting.has(childTokenId)) return;
+  const tok = (childTokensLoaded || []).find(x => x.id === childTokenId);
+  if (tok && !remoteReady(tok)) return;
   remoteConnecting.add(childTokenId);
   if (btn) { btn.disabled = true; btn.textContent = t('remote_connecting'); }
   const msg = $('remote-msg');
