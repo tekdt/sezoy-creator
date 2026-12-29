@@ -15,6 +15,7 @@
 - Job log lines now show clear stage headings (for example `== Formatting boot partition ==`, `== Writing media tree ==`) and no longer repeat the stage name or byte progress on every update.
 - The status pill now shows a plain `Signed in` label after signing in with an account and password instead of `Signed in (parent token)`.
 - The sign-in buttons now show a spinner and `Signing in...` text while the request is in flight, and the form controls are disabled until the response arrives so repeated clicks cannot send duplicate requests to the SaaS server.
+- Creating boot media now shows a toast notification in the bottom-right corner of the browser: green when the media is created successfully, red when the job fails, and yellow when it is cancelled. The toast dismisses itself after 5 seconds, can be closed by hand, and is translated in English, Vietnamese and Chinese.
 
 ### Remote
 

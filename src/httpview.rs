@@ -3550,6 +3550,60 @@ mod tests {
         assert!(js.contains("logEl.scrollTop = logEl.scrollHeight"), "log phai cuon xuong cuoi");
     }
 
+    #[test]
+    fn index_html_has_finish_toast_bottom_right_auto_dismiss() {
+        let h = index_html();
+        let js = app_js();
+        let css = APP_CSS;
+        let stack = "id=\"toast-stack\" class=\"toast-stack\"";
+        assert!(h.contains(stack), "thieu khay toast");
+        assert!(
+            h.find(stack).unwrap() > h.find("</main>").unwrap(),
+            "khay toast phai nam ngoai #main de hien o moi man hinh"
+        );
+        assert!(js.contains("function showToast"), "thieu showToast");
+        assert!(js.contains("const TOAST_MS = 5000"), "toast phai tu an sau 5 giay");
+        assert!(
+            js.contains("setTimeout(() => dismissToast(el), TOAST_MS)"),
+            "thieu hen gio tu an"
+        );
+        assert!(js.contains("showToast('success', 'toast_media_done')"), "thieu toast thanh cong");
+        assert!(js.contains("showToast('error', 'toast_media_error')"), "thieu toast loi");
+        assert!(js.contains("showToast('warn', 'toast_media_warn')"), "thieu toast canh bao");
+        assert!(js.contains("el.setAttribute('role', 'alert')"), "toast loi phai role=alert");
+        assert!(
+            js.contains("el.setAttribute('role', 'status')"),
+            "toast thanh cong/canh bao phai role=status"
+        );
+        assert!(js.contains("toast_close"), "thieu nut dong toast");
+        assert!(
+            css.contains(".toast-stack { position: fixed; right: 16px; bottom: 16px;"),
+            "khay toast phai neo goc phai duoi trinh duyet"
+        );
+        assert!(
+            css.contains(".toast--success { border-left-color: var(--done); background: var(--done-soft); color: var(--done); }"),
+            "thieu toast xanh"
+        );
+        assert!(
+            css.contains(".toast--error { border-left-color: var(--danger); background: var(--danger-soft); color: var(--danger); }"),
+            "thieu toast do"
+        );
+        assert!(
+            css.contains(".toast--warn { border-left-color: var(--warn); background: var(--warn-soft); color: var(--warn); }"),
+            "thieu toast vang"
+        );
+    }
+
+    #[test]
+    fn finish_toast_i18n_keys_present_in_all_langs() {
+        for k in ["toast_media_done", "toast_media_error", "toast_media_warn", "toast_close"] {
+            for lang in ["en", "cn", "vi"] {
+                let v = i18n::locale_json(lang).unwrap();
+                assert!(v.contains(&format!("\"{k}\"")), "{lang}:{k} thieu");
+            }
+        }
+    }
+
     // ---- OD-190: man hinh dang nhap ----
 
     /// HTML phai co man hinh dang nhap: 2 tab, o parent token type=password,

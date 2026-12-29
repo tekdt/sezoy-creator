@@ -246,6 +246,17 @@ input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-a
 .foot-progress span { font-size: 12.5px; white-space: nowrap; }
 .foot-nav { display: flex; gap: 8px; }
 
+/* thong bao: goc phai duoi trinh duyet, tu an sau 5 giay */
+.toast-stack { position: fixed; right: 16px; bottom: 16px; z-index: 80; display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 8px; width: min(360px, calc(100vw - 32px)); pointer-events: none; }
+.toast { width: 100%; display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); box-shadow: 0 8px 24px rgba(0, 0, 0, .16); pointer-events: auto; animation: toast-in 180ms cubic-bezier(.2, .7, .3, 1); }
+.toast--success { border-left-color: var(--done); background: var(--done-soft); color: var(--done); }
+.toast--error { border-left-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.toast--warn { border-left-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+.toast-msg { flex: 1 1 auto; margin: 0; font-size: 13.5px; font-weight: 550; line-height: 1.4; overflow-wrap: anywhere; }
+.toast-close { flex: 0 0 auto; display: inline-grid; place-items: center; width: 24px; height: 24px; margin: -2px -4px -2px 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 16px; line-height: 1; cursor: pointer; transition: background var(--ease), color var(--ease); }
+.toast-close:hover { background: color-mix(in srgb, currentColor 12%, transparent); color: var(--fg); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 
 /* ==== man hinh dang nhap (chan dau) ==== */

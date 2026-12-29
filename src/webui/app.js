@@ -974,6 +974,46 @@ function jobPct(p) { p = Number(p); return isFinite(p) ? Math.max(0, Math.min(10
 function jobActive(job) {
   return !!job && (job.state === 'queued' || job.state === 'running');
 }
+/* ---------- toast thong bao (goc phai duoi, tu an sau 5 giay) ---------- */
+const TOAST_MS = 5000;
+let toastSeq = 0;
+function dismissToast(el) {
+  if (!el) return;
+  if (el._timer) { clearTimeout(el._timer); el._timer = null; }
+  if (el.parentNode) el.parentNode.removeChild(el);
+}
+function showToast(kind, key) {
+  const stack = $('toast-stack'); if (!stack) return null;
+  // Mot toast moi thay toast cu de khong chong chat.
+  while (stack.firstChild) dismissToast(stack.firstChild);
+  const tone = kind === 'error' ? 'error' : (kind === 'warn' || kind === 'warning') ? 'warn' : 'success';
+  const el = document.createElement('div');
+  el.className = 'toast toast--' + tone;
+  el.dataset.toast = tone;
+  el.dataset.toastKey = key;
+  el.id = 'toast-' + (++toastSeq);
+  if (tone === 'error') {
+    el.setAttribute('role', 'alert');
+  } else {
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+  }
+  el.setAttribute('aria-atomic', 'true');
+  const msg = document.createElement('p');
+  msg.className = 'toast-msg';
+  msg.textContent = t(key);
+  el.appendChild(msg);
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.setAttribute('aria-label', t('toast_close'));
+  close.textContent = '\u00d7';
+  close.onclick = () => dismissToast(el);
+  el.appendChild(close);
+  stack.appendChild(el);
+  el._timer = setTimeout(() => dismissToast(el), TOAST_MS);
+  return el;
+}
 // Khoa moi input/button trong #main, tru nut Stop (#jcancel); #lang nam
 // ngoai #main nen van doi ngon ngu duoc. Luu trang thai disabled cu de tra lai
 // dung (Back bi disable o buoc 1, Next bi disable khi buoc chua xong...).
@@ -1117,10 +1157,14 @@ async function resetWizardAfterDone() {
 // (log loi) va lam moi danh sach dia.
 async function onJobFinished() {
   if (!lastJob) return;
-  if (lastJob.state === 'done') {
+  const finished = lastJob;
+  if (finished.state === 'done') {
     await resetWizardAfterDone();
+    showToast('success', 'toast_media_done');
     return;
   }
+  if (finished.state === 'error') showToast('error', 'toast_media_error');
+  else if (finished.state === 'cancelled') showToast('warn', 'toast_media_warn');
   await loadDevices();
   if (lastJob) {
     renderSteps();
@@ -1143,6 +1187,7 @@ async function restoreJobSnapshot() {
   lastJob = v.job;
   if (lastJob.state === 'done') {
     await resetWizardAfterDone();
+    showToast('success', 'toast_media_done');
     return;
   }
   S.step = 4;
@@ -1274,6 +1319,12 @@ function fillLangs() {
     // ngu luc render nen doi ngon ngu khong dich duoc.
     refreshConfirmLabels();
     paintAssetMsg();
+    document.querySelectorAll('#toast-stack .toast').forEach(el => {
+      const m = el.querySelector('.toast-msg');
+      if (m) m.textContent = t(el.dataset.toastKey || '');
+      const c = el.querySelector('.toast-close');
+      if (c) c.setAttribute('aria-label', t('toast_close'));
+    });
     renderJob();
     fillChildOptions(childTokensLoaded, ($('childsel') || {}).value || 'new');
     renderRemote();
