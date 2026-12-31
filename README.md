@@ -50,6 +50,8 @@ run.bat ex <name> [...]  REM run one example
 
 On Linux or in WSL, use `run.sh` in place of `run.bat`, for example `bash run.sh gui`.
 
+On Windows, `run.bat` runs the server in the terminal you already opened (no new console window); the server log stays in that terminal and `Ctrl+C` there stops it.
+
 `run.bat` reads defaults from environment variables. Override them when you need to:
 
 | Variable | Default |

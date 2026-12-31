@@ -27,7 +27,7 @@ bash run.sh ex <ten> [...] # chạy một example
 bash run.sh --debug ...    # profile debug (build nhanh hơn)
 ```
 
-Windows: `run.bat` cùng cú pháp. Ví dụ test đường ghi **không cần USB thật**:
+Windows: `run.bat` cùng cú pháp và giữ server chạy trong terminal đang mở; nhấn `Ctrl+C` ngay trong terminal đó để dừng. Ví dụ test đường ghi **không cần USB thật**:
 
 ```sh
 bash run.sh ex mediapipe-test /tmp/x.img 128 --gpt --fs exfat

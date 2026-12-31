@@ -111,11 +111,10 @@ echo [run]   assets=%SEZOY_ASSETS%
 dir /b "%SEZOY_ASSETS%" >nul 2>&1
 if errorlevel 1 echo [run]   WARNING: %SEZOY_ASSETS% is empty - wizard step 2 will report missing assets.
 set "A=serve --base-url %SEZOY_BASE_URL% --label %SEZOY_LABEL% --out-dir %SEZOY_OUT% --resource-id %SEZOY_RES% --bind %SEZOY_BIND% --assets-dir %SEZOY_ASSETS% --grub-toolkit %SEZOY_GRUB%"
-REM `start /b` starts the child in a NEW process group, and Windows then
-REM ignores Ctrl+C for it: closing the terminal left the server running and the
-REM next `cargo build` failed with error 5 (Access is denied) on the locked exe.
-REM The GUI now gets its own console window: that window is the foreground
-REM process group, so Ctrl+C is delivered and the server stops. A leftover
+REM CH-1478: keep the GUI server in THIS terminal instead of opening a new
+REM console with `start`. The process therefore shares the terminal's console
+REM and foreground process group, so its existing SetConsoleCtrlHandler gets
+REM Ctrl+C directly and the exe is released for the next build. A leftover
 REM instance is killed first so `cargo build` can always overwrite the exe.
 echo [run] stopping any previous sezoy-creator.exe
 taskkill /F /IM sezoy-creator.exe >nul 2>&1
@@ -124,6 +123,7 @@ cargo build %PROFILE% --bin sezoy-creator
 if errorlevel 1 ( echo [run:error] build failed & popd & exit /b 1 )
 set "EXE=%REPO%\target\debug\sezoy-creator.exe"
 if defined PROFILE set "EXE=%REPO%\target\release\sezoy-creator.exe"
-echo [run] GUI opens in the "SEZOY Creator" window - press Ctrl+C there to stop.
-start "SEZOY Creator" "%EXE%" %A%
-popd & exit /b 0
+echo [run] GUI runs in this terminal - press Ctrl+C here to stop.
+"%EXE%" %A%
+set "RC=%ERRORLEVEL%"
+popd & exit /b %RC%

@@ -50,6 +50,8 @@ run.bat ex <ten> [...]   REM chạy một example
 
 Linux hoặc WSL thay `run.bat` bằng `run.sh`, ví dụ `bash run.sh gui`.
 
+Trên Windows, `run.bat` chạy server ngay trong terminal đang mở (không mở cửa sổ mới); log của server hiện tại đó và nhấn `Ctrl+C` trong cùng terminal để dừng.
+
 `run.bat` lấy giá trị mặc định từ biến môi trường, ghi đè được khi cần:
 
 | Biến | Mặc định |
